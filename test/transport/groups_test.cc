@@ -2770,7 +2770,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 		std::atomic<std::uint64_t> on_loop{0};
 	};
 	std::array<Replies, 4> replies;
-	Cluster c("fetch-alongside", {g});
+	Cluster c(leader_sync ? "fetch-alongside-leader-sync" : "fetch-alongside", {g});  // a journal directory each: ctest runs both at once
 	c.options_of = [&reply, &replies](NodeId n) {
 		HostTransportOptions o;
 		o.rpc.outgoing_bytes = o.rpc.calling_bytes = o.rpc.serving_bytes = budget;

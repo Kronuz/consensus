@@ -18,3 +18,54 @@ jobs:
     uses: Kronuz/cpp-libraries/.github/workflows/cmake.yml@main
     with:
       nightly: ${{ inputs.nightly || false }}
+      failure_artifacts: build/spindump-*
+  # PROBE (consensus-macos-x86-loop-kernel-wait; removed before landing): CI's macos-x86_64 build and
+  # suite, four times, each uploading the spindumps a loop stuck in state U starts.
+  probe:
+    name: probe-macos-x86_64-${{ matrix.shard }}
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v5
+      - name: ccache
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          brew install ccache ninja
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos-x86_64-${{ github.sha }}
+          restore-keys: ccache-macos-x86_64-
+      - name: Configure
+        env: { CC: clang, CXX: clang++ }
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g" "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        timeout-minutes: 50
+        continue-on-error: true
+        run: |
+          sysctl hw.memsize hw.ncpu kern.ipc.nmbclusters kern.ipc.mb_uses_mcache vm.swapusage || true
+          ctest --test-dir build --output-on-failure --no-tests=ignore --parallel 2
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.shard }}
+          path: |
+            build/spindump-*
+            build/Testing/Temporary/LastTest.log
+          retention-days: 14
+          if-no-files-found: ignore

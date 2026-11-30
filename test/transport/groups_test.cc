@@ -773,6 +773,85 @@ class Spindump {
 	bool started_ = false;
 	std::string path_;
 };
+// The thread's program counter and up to 7 return addresses by its frame pointers, read while
+// it is suspended and named once it resumes (dladdr may take a lock the thread holds).
+std::string loop_stack(Loop &loop) {
+	std::string r;
+#ifdef __APPLE__
+	const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
+	std::uintptr_t pcs[8] = {}, pc = 0, fp = 0;
+	std::size_t n = 0;
+	if (thread_suspend(thread) != KERN_SUCCESS)
+		return r;
+#if defined(__x86_64__)
+	x86_thread_state64_t s{};
+	mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, x86_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
+		pc = s.__rip, fp = s.__rbp;
+#elif defined(__arm64__)
+	arm_thread_state64_t s{};
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
+		pc = arm_thread_state64_get_pc(s), fp = arm_thread_state64_get_fp(s);
+#endif
+	pcs[n++] = pc;
+	while (fp && n != 8) {
+		std::uintptr_t frame[2] = {};
+		mach_vm_size_t got = 0;
+		if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof frame, mach_vm_address_t(frame), &got) != KERN_SUCCESS ||
+			got != sizeof frame || frame[0] <= fp)
+			break;
+		pcs[n++] = frame[1];
+		fp = frame[0];
+	}
+	thread_resume(thread);
+	for (std::size_t i = 0; i != n && pcs[i]; ++i) {
+		Dl_info info{};
+		std::string name = "?";
+		std::uintptr_t base = 0;
+		if (dladdr(reinterpret_cast<void *>(pcs[i]), &info) && info.dli_sname) {
+			int status = 0;
+			char *plain = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+			name = plain ? plain : info.dli_sname;
+			std::free(plain);
+			base = reinterpret_cast<std::uintptr_t>(info.dli_saddr);
+		} else if (info.dli_fname) {
+			name = std::filesystem::path(info.dli_fname).filename().string();
+			base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+		}
+		if (name.size() > 72)
+			name.resize(72);
+		char at[24];
+		std::snprintf(at, sizeof at, "+0x%llx", (unsigned long long)(pcs[i] - base));
+		r += (i ? " < " : " pc ") + name + at;
+	}
+#else
+	(void)loop;
+#endif
+	return r;
+}
+// How a thread entered the kernel last (macOS): its trap number (x86_64: 14 a page fault, else a
+// syscall's class) and fault address, or (arm64) its exception syndrome and fault address.
+std::string kernel_entry(Loop &loop) {
+	char r[96] = "";
+#ifdef __APPLE__
+	const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
+#if defined(__x86_64__)
+	x86_exception_state64_t e{};
+	mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
+	if (thread_get_state(thread, x86_EXCEPTION_STATE64, thread_state_t(&e), &count) == KERN_SUCCESS)
+		std::snprintf(r, sizeof r, " trap %u err 0x%x addr 0x%llx", unsigned(e.__trapno), unsigned(e.__err), (unsigned long long)e.__faultvaddr);
+#elif defined(__arm64__)
+	arm_exception_state64_t e{};
+	mach_msg_type_number_t count = ARM_EXCEPTION_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_EXCEPTION_STATE64, thread_state_t(&e), &count) == KERN_SUCCESS)
+		std::snprintf(r, sizeof r, " esr 0x%x far 0x%llx", unsigned(e.__esr), (unsigned long long)e.__far);
+#endif
+#else
+	(void)loop;
+#endif
+	return r;
+}
 // Each loop of the hosts, every sample: how long the stamp posted to it last has waited (0 once
 // it ran), its thread's CPU ms since the last sample, its run state on macOS (R runnable, W
 // waiting, U uninterruptible, S stopped) and, once a stamp waits 250 ms, the thread's stack.
@@ -805,7 +884,7 @@ class LoopProbe {
 			if (age >= 250) {
 				if (state == 'U')
 					spindump_.start();
-				r += stack(*l.loop);
+				r += loop_stack(*l.loop);
 			}
 			r += "}";
 		}
@@ -823,63 +902,6 @@ class LoopProbe {
 		std::uint64_t cpu = 0;
 	};
 	static std::uint64_t cpu_us(Loop &loop, char &state) { return thread_cpu_us(loop.thread, state); }
-	// The thread's program counter and up to 7 return addresses by its frame pointers, read while
-	// it is suspended and named once it resumes (dladdr may take a lock the thread holds).
-	static std::string stack(Loop &loop) {
-		std::string r;
-#ifdef __APPLE__
-		const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
-		std::uintptr_t pcs[8] = {}, pc = 0, fp = 0;
-		std::size_t n = 0;
-		if (thread_suspend(thread) != KERN_SUCCESS)
-			return r;
-#if defined(__x86_64__)
-		x86_thread_state64_t s{};
-		mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
-		if (thread_get_state(thread, x86_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
-			pc = s.__rip, fp = s.__rbp;
-#elif defined(__arm64__)
-		arm_thread_state64_t s{};
-		mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-		if (thread_get_state(thread, ARM_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
-			pc = arm_thread_state64_get_pc(s), fp = arm_thread_state64_get_fp(s);
-#endif
-		pcs[n++] = pc;
-		while (fp && n != 8) {
-			std::uintptr_t frame[2] = {};
-			mach_vm_size_t got = 0;
-			if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof frame, mach_vm_address_t(frame), &got) != KERN_SUCCESS ||
-				got != sizeof frame || frame[0] <= fp)
-				break;
-			pcs[n++] = frame[1];
-			fp = frame[0];
-		}
-		thread_resume(thread);
-		for (std::size_t i = 0; i != n && pcs[i]; ++i) {
-			Dl_info info{};
-			std::string name = "?";
-			std::uintptr_t base = 0;
-			if (dladdr(reinterpret_cast<void *>(pcs[i]), &info) && info.dli_sname) {
-				int status = 0;
-				char *plain = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
-				name = plain ? plain : info.dli_sname;
-				std::free(plain);
-				base = reinterpret_cast<std::uintptr_t>(info.dli_saddr);
-			} else if (info.dli_fname) {
-				name = std::filesystem::path(info.dli_fname).filename().string();
-				base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
-			}
-			if (name.size() > 72)
-				name.resize(72);
-			char at[24];
-			std::snprintf(at, sizeof at, "+0x%llx", (unsigned long long)(pcs[i] - base));
-			r += (i ? " < " : " pc ") + name + at;
-		}
-#else
-		(void)loop;
-#endif
-		return r;
-	}
 	std::vector<Probed> loops_;
 	Spindump spindump_;
 };
@@ -2557,9 +2579,31 @@ struct LoopLags {
 	std::atomic<bool> done{false};
 	bool dumped = false;  // the sampler's own
 	Spindump spindump{"loop-lags"};  // a stuck loop in state U: its kernel stacks
+	KernelProbe kernel;  // the kernel's network memory and pages since the probe began
+	std::vector<std::int64_t> noted;  // per loop, the probe its U-state line was printed for
 	std::thread thread;
+	// A loop 250 ms without turning, once it is in U: its thread, user stack, kernel entry and the
+	// kernel's counters, and the spindump starts (its kernel stacks while the wait lasts).
+	void note(std::size_t i, std::int64_t waited) {
+		auto &loop = *nodes[i / L]->host.loops[i % L];
+		char state = '?';
+		(void)thread_cpu_us(loop.thread, state);
+		if (state != 'U')
+			return;
+		noted[i] = (*probes)[i].posted.load();
+		std::uint64_t tid = 0;
+#ifdef __APPLE__
+		(void)pthread_threadid_np(loop.thread.native_handle(), &tid);
+#endif
+		const auto stack = loop_stack(loop), entry = kernel_entry(loop);
+		spindump.start();
+		std::printf("loop-lags: node %llu loop %zu %lld ms without turning, in U (thread 0x%llx):%s;%s%s\n",
+					(unsigned long long)nodes[i / L]->host.node, i % L, (long long)waited, (unsigned long long)tid, stack.c_str(),
+					entry.c_str(), kernel.sample().c_str());
+		std::fflush(stdout);
+	}
 	LoopLags(std::vector<Node *> of, std::uint32_t loops)
-		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)) {
+		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)), noted(probes->size(), -1) {
 		thread = std::thread([this] {
 			while (!done) {
 				for (std::size_t i = 0; i != probes->size(); ++i) {
@@ -2567,6 +2611,8 @@ struct LoopLags {
 					const auto now = std::int64_t(ms_since(began));
 					if (const auto at = p.posted.load(); at >= 0) {
 						p.worst = std::max<std::uint64_t>(p.worst, std::uint64_t(now - at));
+						if (now - at >= 250 && noted[i] != at)
+							note(i, now - at);
 						if (now - at >= 1'500 && !std::exchange(dumped, true)) {
 							std::printf("node %llu loop %zu has not turned for %lld ms; every thread's stack:\n",
 										(unsigned long long)nodes[i / L]->host.node, i % L, (long long)(now - at));

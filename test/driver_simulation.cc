@@ -412,11 +412,16 @@ struct Simulation {
 		++appends_sent;
 		// An answer the leader already holds covers it: a resend its Worker emitted before it handled that answer.
 		if (a.previous + a.entries.size() <= chain.matched) { return; }
+		// Its depth: itself plus the unanswered flights it extends, back to the chain's oldest.
 		std::uint32_t depth = 1;
-		for (const auto& [rpc, f] : out) { if (f.through == a.previous) { depth = f.depth + 1; } }
+		for (auto at = a.previous;;) {
+			auto f = std::find_if(out.begin(), out.end(), [&](const auto& e) { return e.second.through == at; });
+			if (f == out.end() || depth > out.size()) { break; }
+			++depth; at = f->second.previous;
+		}
 		if (depth > 1) { ++appends_pipelined; seed_pipelined = true; } else { out.clear(); }
 		if (depth > replication_.flow.pipeline) { fail("node " + std::to_string(n.id) + " has " + std::to_string(depth) + " appends of group " + std::to_string(g) + " in flight to node " + std::to_string(peer) + " at pipeline " + std::to_string(replication_.flow.pipeline)); }
-		out[a.rpc] = {now_, a.previous + a.entries.size(), depth};
+		out[a.rpc] = {now_, a.previous, a.previous + a.entries.size()};
 		in_flight_max = std::max<std::uint64_t>(in_flight_max, depth);
 	}
 	// The leader pops the flights up to the most any success has matched (a heartbeat's too), and
@@ -916,7 +921,7 @@ private:
 	std::vector<GroupId> groups_;
 	std::set<GroupId> witnessed_;  // groups whose third member is a witness
 	std::map<NodeId, Node> nodes_;
-	struct Sent { std::uint64_t at; Index through; std::uint32_t depth; };
+	struct Sent { std::uint64_t at; Index previous, through; };
 	struct Chain { Term term = 0; Index matched = 0; std::map<Token, Sent> flights; };
 	struct Delivered { Term term = 0; Token rpc = 0; };
 	std::map<std::tuple<NodeId, NodeId, GroupId>, Chain> chains_;  // leader, peer, group

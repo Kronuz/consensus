@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Pipelined proposals' commits per second (docs/perf/driver-pipeline.md), from a checkout's root:
-#   driver-pipeline.sh build|macos|linux [BEFORE]
+#   driver-pipeline.sh build-macos|build-linux|macos|linux [BEFORE]
 # Builds consensus_driver_pipeline_bench twice: "after" from HEAD, "before" from HEAD with
 # include/ from BEFORE (default deb12f7, main when the quest started), so both run the same
 # bench. `macos` runs the rows here, `linux` in the Linux gate VM (real fdatasync on its virtio
-# disk); `build` builds both arms in both places, and a measuring job finds them built. Each row
+# disk); `build-*` builds both arms there (a light job), and a measuring job finds them built. Each row
 # runs the arms interleaved: before, after, then after again (the A/A).
 set -euo pipefail
 what=$1
@@ -32,23 +32,17 @@ build_here() {
 ROWS='
 for bytes in 4096 65536; do
 	for depth in 1 4 16; do
-		for arm in before after after; do
-			b=$BIN/${arm}/bin
-			[[ $arm == after && ${seen:-} == $depth$bytes ]] && label=aa || label=$arm
-			seen=$depth$bytes
-			echo -n "$label: "; $b bench $DATA $depth 3 $bytes 64
+		for arm in before after aa; do
+			echo -n "$arm: "; $BIN/${arm/aa/after}/bin bench $DATA $depth 3 $bytes 64
 		done
-		seen=
 	done
 done'
 
 case $what in
-build|macos)
-	build_here
-	[[ $what == build ]] || { echo "macOS $(sw_vers -productVersion) $(uname -m), key $key"; BIN=$work/$key DATA=$work/data bash -c "$ROWS"; }
-	[[ $what == build ]] || exit 0;;
-linux) ;;
-*) echo "usage: driver-pipeline.sh build|macos|linux [BEFORE]" >&2; exit 2;;
+build-macos) build_here; exit 0;;
+macos) build_here; echo "macOS $(sw_vers -productVersion) $(uname -m), key $key"; BIN=$work/$key DATA=$work/data bash -c "$ROWS"; exit 0;;
+build-linux|linux) ;;
+*) echo "usage: driver-pipeline.sh build-macos|build-linux|macos|linux [BEFORE]" >&2; exit 2;;
 esac
 
 # The VM: started if stopped, and stopped again by the job that started it.
@@ -68,5 +62,5 @@ for arm in before after; do
 		$VM ssh "set -e; cd ~/$remote/$arm; cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null; ninja -C build consensus_driver_pipeline_bench | tail -1; cp build/consensus_driver_pipeline_bench bin"
 	fi
 done
-[[ $what == build ]] && exit 0
+[[ $what == build-linux ]] && exit 0
 $VM ssh "echo \"Linux \$(uname -r) \$(nproc) CPUs, key $key\"; BIN=~/$remote DATA=~/pipeline-data bash -c '$ROWS'"

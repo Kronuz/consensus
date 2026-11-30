@@ -24,7 +24,7 @@
 // .pipeline) keeps up to N proposals accepted and not yet placed, the staged ones persisted with
 // the leader's next batch. On an inline_scheduler with every turn held, each case completes one
 // IO primitive at a time and checks the bound after each.
-//   driver_pipeline_test [lone|three]      the cases (none: both)
+//   driver_pipeline_test [lone|three|waits]  the cases (none: all)
 //   driver_pipeline_test bench DIR DEPTH SECONDS BYTES PROPOSERS
 //     three nodes on loop threads over real files (fdatasync), one group; commits per second
 //     at the leader with PROPOSERS callers each proposing and awaiting its commit in turn.
@@ -288,6 +288,53 @@ void three() {
 	}
 }
 
+// While a persistence is out, Core takes only a proposal its batch would place; any other waits
+// in the Driver as before pipelining. A candidate persisting its vote takes none; on a busy
+// leader, a follower's role, a transfer and an oversized command each refuse it.
+void waits() {
+	constexpr GroupId g = 7;
+	{
+		Loop loop;
+		loop.driver->open(g, options({1, 2, 3}, 4));
+		auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'P', 'W'}); };
+		task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+		Peers peers{loop, g};
+		loop.release();
+		const Core* core = nullptr;
+		for (int n = 0; n < 1000 && !(core && core->busy() && core->role_ == Role::Candidate); ++n) {
+			if (!peers.answer()) { loop.scheduler.advance(1'000'000); loop.run(); }
+			core = loop.driver->groups_.count(g) && loop.driver->groups_.at(g)->worker->core_ ? &loop.core(g) : nullptr;
+		}
+		check(core && core->busy() && core->role_ == Role::Candidate, "waits: a candidate persists its vote");
+		auto call = propose(loop, g, "early");
+		loop.run();
+		check(core && !core->takes(16) && !call->done, "waits: a busy candidate takes no proposal; it waits in the Driver");
+		peers.lead();
+		check(call->done, "waits: the waiting proposal is answered once the vote persists");
+	}
+	Loop loop;
+	loop.driver->open(g, options({1, 2, 3}, 4));
+	auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'P', 'B'}); };
+	task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+	Peers peers{loop, g};
+	peers.lead();
+	auto call = propose(loop, g, "held");
+	loop.run();
+	auto& core = const_cast<Core&>(loop.core(g));
+	check(core.busy() && core.role_ == Role::Leader && core.takes(16), "waits: a busy leader takes a proposal");
+	core.role_ = Role::Follower;
+	check(!core.takes(16), "waits: a busy follower takes none");
+	core.role_ = Role::Leader;
+	core.transfer_ = std::make_unique<Core::Transfer>(Core::Transfer{2, 1, 0});
+	check(!core.takes(16), "waits: a busy leader transferring takes none");
+	core.transfer_.reset();
+	check(!core.takes(4097), "waits: a busy leader takes no command above command_bytes");
+	check(core.takes(16), "waits: and takes one within it");
+	loop.release(); while (peers.answer()) { loop.release(); }
+	loop.apply(g);
+	check(call->done && !call->error, "waits: the held proposal is placed");
+}
+
 #else
 namespace bench {
 
@@ -446,6 +493,7 @@ int main(int argc, char** argv) {
 #else
 	if (which.empty() || which == "lone") { lone(); }
 	if (which.empty() || which == "three") { three(); }
+	if (which.empty() || which == "waits") { waits(); }
 	std::cout << "driver_pipeline_test: " << checks << " checks, " << failures << " failures\n";
 	return failures ? 1 : 0;
 #endif

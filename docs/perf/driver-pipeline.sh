@@ -24,7 +24,7 @@ build_here() {
 		[[ -x $work/$key/$arm/bin ]] && continue
 		tree $arm "$work/$key/$arm/src"
 		cmake -S "$work/$key/$arm/src" -B "$work/$key/$arm/build" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
-		ninja -C "$work/$key/$arm/build" consensus_driver_pipeline_bench | tail -1
+		ninja -C "$work/$key/$arm/build" consensus_driver_pipeline_bench >"$work/$key/$arm/ninja.log" 2>&1 || { tail -40 "$work/$key/$arm/ninja.log"; exit 1; }
 		cp "$work/$key/$arm/build/consensus_driver_pipeline_bench" "$work/$key/$arm/bin"
 	done
 }
@@ -59,7 +59,7 @@ for arm in before after; do
 	if ! $VM ssh "test -x ~/$remote/$arm/bin"; then
 		tree $arm "$work/vm-src"
 		tar -C "$work/vm-src" -cf - . | $VM ssh "rm -rf ~/$remote/$arm && mkdir -p ~/$remote/$arm/src && tar -xf - -C ~/$remote/$arm/src"
-		$VM ssh "set -e; cd ~/$remote/$arm; cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null; ninja -C build consensus_driver_pipeline_bench | tail -1; cp build/consensus_driver_pipeline_bench bin"
+		$VM ssh "set -e; cd ~/$remote/$arm; cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null; ninja -C build consensus_driver_pipeline_bench >ninja.log 2>&1 || { tail -40 ninja.log; exit 1; }; cp build/consensus_driver_pipeline_bench bin"
 	fi
 done
 [[ $what == build-linux ]] && exit 0

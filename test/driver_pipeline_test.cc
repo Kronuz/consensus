@@ -56,6 +56,8 @@ namespace fl = kronuz::faultlab;
 
 namespace {
 
+// The bench build compiles the bench alone, so it builds against the before arm's include/ too.
+#if !defined(CONSENSUS_PIPELINE_BENCH)
 int checks = 0, failures = 0;
 void check(bool value, const std::string& what) {
 	++checks;
@@ -286,7 +288,7 @@ void three() {
 	}
 }
 
-#if defined(CONSENSUS_PIPELINE_BENCH)
+#else
 namespace bench {
 
 using Clock = std::chrono::steady_clock;
@@ -439,9 +441,12 @@ int main(int argc, char** argv) {
 	const std::string which = argc > 1 ? argv[1] : "";
 #if defined(CONSENSUS_PIPELINE_BENCH)
 	if (which == "bench") { return bench::run(argc, argv); }
-#endif
+	std::fprintf(stderr, "usage: consensus_driver_pipeline_bench bench DIR DEPTH SECONDS BYTES PROPOSERS\n");
+	return 2;
+#else
 	if (which.empty() || which == "lone") { lone(); }
 	if (which.empty() || which == "three") { three(); }
 	std::cout << "driver_pipeline_test: " << checks << " checks, " << failures << " failures\n";
 	return failures ? 1 : 0;
+#endif
 }

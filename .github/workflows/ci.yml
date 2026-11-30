@@ -57,8 +57,11 @@ jobs:
         timeout-minutes: 50
         continue-on-error: true
         run: |
-          sysctl hw.memsize hw.ncpu kern.ipc.nmbclusters kern.ipc.mb_uses_mcache vm.swapusage || true
-          ctest --test-dir build --output-on-failure --no-tests=ignore --parallel 2
+          sysctl hw.memsize hw.ncpu kern.ipc.nmbclusters kern.ipc.njcl kern.ipc.maxsockbuf kern.ipc.mb_uses_mcache net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax net.inet.tcp.sendspace net.inet.tcp.recvspace vm.swapusage || true
+          netstat -m > build/spindump-netstat-before.txt 2>&1 || true
+          rc=0; ctest --test-dir build --output-on-failure --no-tests=ignore --parallel 2 || rc=$?
+          netstat -m > build/spindump-netstat-after.txt 2>&1 || true
+          exit $rc
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4

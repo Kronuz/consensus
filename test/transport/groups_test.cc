@@ -694,8 +694,11 @@ class Spindump {
 			return;
 		started_ = true;
 		path_ = named && *named ? named : "spindump-" + label_ + "-" + std::to_string(::getpid()) + ".txt";
-		// .build: the OS build; .text: the on-disk kernel's unslid __TEXT address.
-		const std::string command = "(sudo -n spindump " + std::to_string(::getpid()) + " 3 10 -o '" + path_ + "' > /dev/null 2>&1; sw_vers -buildVersion > '" +
+		// .build: the OS build; .text: the on-disk kernel's unslid __TEXT address; .netstat: the
+		// kernel's network memory as the wait begins and 3 s on; .kernel: the kernel, to symbolicate.
+		const std::string command = "(netstat -m > '" + path_ + ".netstat' 2>&1; sudo -n spindump " + std::to_string(::getpid()) + " 3 10 -o '" + path_ +
+									"' > /dev/null 2>&1; echo --- >> '" + path_ + ".netstat'; netstat -m >> '" + path_ + ".netstat' 2>&1; cp /System/Library/Kernels/kernel '" +
+									path_ + ".kernel' 2> /dev/null; sw_vers -buildVersion > '" +
 									path_ + ".build' 2> /dev/null; otool -l /System/Library/Kernels/kernel 2> /dev/null | awk '/segname __TEXT$/{f=1} f&&/vmaddr/{print $2; exit}' > '" +
 									path_ + ".text'; touch '" + path_ + ".done') &";
 		(void)std::system(command.c_str());

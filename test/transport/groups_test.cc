@@ -2575,6 +2575,7 @@ struct LoopLags {
 	struct Probe {
 		std::atomic<std::int64_t> posted{-1};  // ms since `began`, -1 when none waits
 		std::atomic<std::uint64_t> worst{0};
+		std::atomic<std::uint64_t> kernel{0};  // the longest run of U samples while it waits
 	};
 	std::vector<Node *> nodes;
 	std::uint32_t L;
@@ -2584,6 +2585,7 @@ struct LoopLags {
 	Spindump spindump{"loop-lags"};  // a stuck loop in state U: its kernel stacks
 	KernelProbe kernel;  // the kernel's network memory and pages since the probe began
 	std::vector<std::int64_t> noted;  // per loop, the probe its U-state line was printed for
+	std::vector<std::int64_t> in_u;   // per loop, when its current run of U samples began, or -1
 	std::thread thread;
 	// A loop 250 ms without turning, once it is in U: its thread, user stack, kernel entry and the
 	// kernel's counters, and the spindump starts (its kernel stacks while the wait lasts).
@@ -2606,7 +2608,8 @@ struct LoopLags {
 		std::fflush(stdout);
 	}
 	LoopLags(std::vector<Node *> of, std::uint32_t loops)
-		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)), noted(probes->size(), -1) {
+		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)), noted(probes->size(), -1),
+		  in_u(probes->size(), -1) {
 		thread = std::thread([this] {
 			while (!done) {
 				for (std::size_t i = 0; i != probes->size(); ++i) {
@@ -2614,6 +2617,12 @@ struct LoopLags {
 					const auto now = std::int64_t(ms_since(began));
 					if (const auto at = p.posted.load(); at >= 0) {
 						p.worst = std::max<std::uint64_t>(p.worst, std::uint64_t(now - at));
+						if (now - at >= 20 && state(i) == 'U') {
+							if (in_u[i] < 0)
+								in_u[i] = now;
+							p.kernel = std::max<std::uint64_t>(p.kernel, std::uint64_t(now - in_u[i]));
+						} else
+							in_u[i] = -1;
 						if (now - at >= 250 && noted[i] != at)
 							note(i, now - at);
 						if (now - at >= 1'500 && !std::exchange(dumped, true)) {
@@ -2633,6 +2642,7 @@ struct LoopLags {
 						}
 						continue;
 					}
+					in_u[i] = -1;
 					p.posted = now;
 					nodes[i / L]->host.post(std::uint32_t(i % L), [probes = probes, i] {
 						auto &q = (*probes)[i];
@@ -2652,6 +2662,18 @@ struct LoopLags {
 		return r;
 	}
 	std::uint64_t worst(std::size_t node, std::uint32_t loop) const { return (*probes)[node * L + loop].worst; }
+	// The longest a loop of any node sat in an uninterruptible kernel wait (U) without turning.
+	std::uint64_t kernel() const {
+		std::uint64_t r = 0;
+		for (auto &p : *probes)
+			r = std::max<std::uint64_t>(r, p.kernel);
+		return r;
+	}
+	char state(std::size_t i) const {
+		char r = '?';
+		(void)thread_cpu_us(nodes[i / L]->host.loops[i % L]->thread, r);
+		return r;
+	}
 	void stop() {
 		if (!done.exchange(true)) {
 			thread.join();
@@ -2732,10 +2754,12 @@ void slow_sync() {
 // loop (the native completion), so a runner's slow sync holds the Driver, never the links. Each round's
 // replies are built before its fetches go out and the readers move them out, so no connection's
 // loop builds 8 MiB: a host serves from memory (docs/mechanisms/peer-fetch.md). The 2 s allows
-// what the host took: the longest journal operation plus the longest process stall. The term
-// allows a process stall past the 1,000 ms election timeout, or the leader's own journal
-// operation past it: a Core whose persistence is out does not drive (ARCHITECTURE.md, Core), so
-// that leader sends nothing until its sync completes. A follower's slow sync keeps the term.
+// what the host took: the longest journal operation, process stall and loop's uninterruptible
+// kernel wait (a runner short of network memory sleeps a non-blocking send in its mbuf
+// allocator). The term allows a stall or kernel wait past the 1,000 ms election timeout, or the
+// leader's own journal operation past it: a Core whose persistence is out does not drive
+// (ARCHITECTURE.md, Core), so that leader sends nothing until its sync completes. A follower's
+// slow sync keeps the term.
 // FETCH_ALONGSIDE_SLOW_SYNC=ms makes one follower's next sync that slow;
 // FETCH_ALONGSIDE_SLOW_READ=ms makes building each of node 2's first two replies (round 1's)
 // that slow. fetch-alongside-leader-sync makes the leader's next sync 6 s slow.
@@ -2943,15 +2967,16 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	const auto elapsed = ms_since(start);
 	const auto stalled = stalls.stop();
 	lags.stop();
+	const auto kernel = lags.kernel();
 	auto s = c.nodes[leader]->state(g);
 	const bool kept = s && s->role == Role::Leader && s->term == term;
 	std::uint64_t held = 0;
 	for (auto *n : all)
 		for (auto &p : n->per)
 			held = std::max<std::uint64_t>(held, p->io.longest);
-	const auto host = held + stalled, bound = 2'000 + host;
+	const auto host = held + stalled + kernel, bound = 2'000 + host;
 	const auto led = c.nodes[leader]->per[group_loop]->io.longest.load();  // the leader's own longest journal operation
-	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || led >= 1'000;
+	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || kernel >= 1'000 || led >= 1'000;
 	for (auto &m : misses)
 		std::printf("fetch-alongside: %s\n", m.c_str());
 	std::printf("fetch-alongside: links to nodes 1, 2 and 3 on loops %u, %u and %u of %u; the group on loop %u\n",
@@ -2980,11 +3005,13 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	std::printf("fetch-alongside: the host stalled this process at most %llu ms (a stack dump, not counted: %llu ms); replies built on a loop (asked again): %llu\n",
 				(unsigned long long)stalled, (unsigned long long)dump_stall.load(), (unsigned long long)(replies[1].on_loop + replies[2].on_loop + replies[3].on_loop));
 	std::printf("fetch-alongside: %u rounds of %zu x 8 MiB fetched through 1 MiB lane budgets in %llu ms, %u of %u exact; %u commits "
-				"beside them, each on all three within %llu ms (2,000 plus the host's %llu: a journal operation's %llu, a stall's %llu): %s "
+				"beside them, each on all three within %llu ms (2,000 plus the host's %llu: a journal operation's %llu, a stall's %llu, a "
+				"loop's kernel wait %llu): %s "
 				"(slowest %llu ms; 4 quiet ones before, slowest %llu ms); node %llu leads in term %llu throughout "
 				"(its own longest journal operation %llu ms): %s\n",
 				round, pairs.size(), (unsigned long long)elapsed, exact, rounds * unsigned(pairs.size()), commits, (unsigned long long)bound,
-				(unsigned long long)host, (unsigned long long)held, (unsigned long long)stalled, timely ? "yes" : "NO", (unsigned long long)slowest,
+				(unsigned long long)host, (unsigned long long)held, (unsigned long long)stalled, (unsigned long long)kernel, timely ? "yes" : "NO",
+				(unsigned long long)slowest,
 				(unsigned long long)quiet, (unsigned long long)leader, (unsigned long long)term, (unsigned long long)led,
 				kept ? "yes" : leads ? "no, allowed: the host or its own journal operation held it past the election timeout" : "NO");
 	assert(round == rounds && exact == rounds * pairs.size() && timely && leads);

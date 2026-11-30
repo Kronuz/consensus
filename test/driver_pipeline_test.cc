@@ -24,7 +24,7 @@
 // .pipeline) keeps up to N proposals accepted and not yet placed, the staged ones persisted with
 // the leader's next batch. On an inline_scheduler with every turn held, each case completes one
 // IO primitive at a time and checks the bound after each.
-//   driver_pipeline_test [lone|three|waits]  the cases (none: all)
+//   driver_pipeline_test [lone|three|waits|depth_one]  the cases (none: all)
 //   driver_pipeline_test bench DIR DEPTH SECONDS BYTES PROPOSERS
 //     three nodes on loop threads over real files (fdatasync), one group; commits per second
 //     at the leader with PROPOSERS callers each proposing and awaiting its commit in turn.
@@ -335,6 +335,39 @@ void waits() {
 	check(call->done && !call->error, "waits: the held proposal is placed");
 }
 
+// Depth 1 is the behavior before pipelining (lead ruling): Core stages nothing, and a proposal
+// that arrives while the commit index persists waits for it, then persists alone. A lone voter
+// pays two barriers per proposal however many arrive at once, as on main (driver_close's
+// reopen_barriers pins the same for a reopen).
+void depth_one() {
+	constexpr GroupId g = 8;
+	Loop loop;
+	loop.driver->open(g, options({1}, 1));
+	auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'P', '1'}); };
+	task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+	loop.release(); loop.apply(g);
+	auto& log = loop.host->driver(0).log();
+	for (std::size_t count : {1u, 2u, 4u}) {
+		const std::string when = "depth one, " + std::to_string(count) + " at once";
+		const auto before = log.stats().barriers;
+		std::vector<std::shared_ptr<Proposal>> calls;
+		for (std::size_t i = 0; i < count; ++i) { calls.push_back(propose(loop, g, when + "-" + std::to_string(i))); }
+		std::size_t most = 0;
+		for (int n = 0; n < 100000; ++n) {
+			most = std::max(most, loop.core(g).staged());
+			if (!loop.complete_one()) { break; }
+			loop.apply(g);
+		}
+		loop.apply(g);
+		bool placed = true;
+		for (const auto& c : calls) { placed &= c->done && !c->error; }
+		check(placed, when + ": every proposal is placed");
+		check(most == 0, when + ": Core stages none, not " + std::to_string(most));
+		const auto barriers = log.stats().barriers - before;
+		check(barriers == 2 * count, when + ": " + std::to_string(2 * count) + " barriers, not " + std::to_string(barriers));
+	}
+}
+
 #else
 namespace bench {
 
@@ -494,6 +527,7 @@ int main(int argc, char** argv) {
 	if (which.empty() || which == "lone") { lone(); }
 	if (which.empty() || which == "three") { three(); }
 	if (which.empty() || which == "waits") { waits(); }
+	if (which.empty() || which == "depth_one") { depth_one(); }
 	std::cout << "driver_pipeline_test: " << checks << " checks, " << failures << " failures\n";
 	return failures ? 1 : 0;
 #endif

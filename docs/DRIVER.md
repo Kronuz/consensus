@@ -386,14 +386,15 @@ persists one batch at a time; a proposal that arrives while one persists joins t
 batch instead of waiting in the Driver, and the leader's next batch carries every staged
 proposal. Nothing staged is in the log: it has no index until a batch takes it, so a leader that
 steps down, fences or retires refuses its staged proposals (`rejected{NotLeader}`) and no other
-state sees them. At depth 1 a proposal is staged only while a batch without proposals persists
-(the commit index), so a group still writes one proposal per batch, as before.
+state sees them. Depth 1 stages nothing: a
+proposal persists alone once nothing persists and waits in the Driver otherwise, exactly as
+before pipelining. Above depth 1, a busy Core takes only a proposal its batch would place.
 
 | Event at the leader | Staged proposals | What persists |
 |---|---|---|
 | `Propose`, nothing persisting | joins, then all go | one batch: the staged proposals, at the log's end, in arrival order |
-| `Propose`, a batch persisting, fewer than N in flight and within the window | joins | nothing yet |
-| `Propose`, N in flight or the window full | unchanged | nothing; the Driver keeps the call and admits it after the batch |
+| `Propose`, a batch persisting, depth above 1, fewer than N in flight and within the window | joins | nothing yet |
+| `Propose`, a batch persisting at depth 1, N in flight, the window full, or one Core would refuse | unchanged | nothing; the Driver keeps the call and admits it after the batch |
 | an acknowledgement that advances the commit | all go | one batch: the commit index and the staged proposals |
 | the batch's completion | unchanged | nothing: the leader sends the batch's entries first, then its inbox answers |
 | a `Tick` with nothing persisting | all go, after the Tick's sends | one batch |

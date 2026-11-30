@@ -8,13 +8,13 @@ include(FetchContent)
 # at journal's pins, with their Asio targets, made available before journal turns them off.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	FetchContent_Declare(task GIT_REPOSITORY https://github.com/Kronuz/task.git GIT_TAG 477a7d3f15a8951f2047616b834753177d838a8b)
-	FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 30615161bebf6adb8297a8a16b338cb1952ce692)
+	FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 7df657dd2eadab29102c41adf966108163ab4560)
 	set(TASK_ASIO ON)
 	set(COMPLETION_TASK ON)
 	set(COMPLETION_ASIO ON)
 	FetchContent_MakeAvailable(task completion)
 endif()
-FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG f66c16e48c1b53a433c01917ad4680c79213deff)
+FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG a9c2dc48da1308b406082703dc7536ece0f92510)
 FetchContent_MakeAvailable(journal)
 
 add_library(consensus INTERFACE)
@@ -48,7 +48,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.scratch")  # the tests' state
 	# faultlab's faultfs, the crash model the journal tests run on; test-only. It reuses the
 	# completion target declared above.
-	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 1ac0b17a7930a509896983244f9cf3ce5163fb04)
+	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 15f3cfaee5498f87f7d80c44eac586f2df6bf9b5)
 	FetchContent_MakeAvailable(faultlab)
 	foreach(t consensus checkpoint_encoder retained_log retirement simulation membership pipeline retained_state follower_read core_deadline)
 		add_executable(consensus_${t}_test test/${t}_test.cc)

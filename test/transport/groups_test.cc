@@ -2568,6 +2568,8 @@ void owe_order() {
 // 1.5 s late prints every thread's stack, between two readings of each loop's run state and CPU
 // time: a late loop that ran its CPU runs a long handler, one runnable without CPU is a thread the
 // host does not run, one in U waits in the kernel.
+// The probe LoopLags reads as in U, or -1: FETCH_ALONGSIDE_STALL's stand-in for a kernel wait.
+std::atomic<long> forced_u{-1};
 struct LoopLags {
 	struct Probe {
 		std::atomic<std::int64_t> posted{-1};  // ms since `began`, -1 when none waits
@@ -2614,7 +2616,8 @@ struct LoopLags {
 					const auto now = std::int64_t(ms_since(began));
 					if (const auto at = p.posted.load(); at >= 0) {
 						p.worst = std::max<std::uint64_t>(p.worst, std::uint64_t(now - at));
-						if (now - at >= 20 && state(i) == 'U') {
+						const char run = now - at >= 20 ? state(i) : '?';
+						if (run == 'U') {
 							if (in_u[i] < 0)
 								in_u[i] = now;
 							p.kernel = std::max<std::uint64_t>(p.kernel, std::uint64_t(now - in_u[i]));
@@ -2622,7 +2625,9 @@ struct LoopLags {
 							in_u[i] = -1;
 						if (now - at >= 250 && noted[i] != at)
 							note(i, now - at);
-						if (now - at >= 1'500 && !std::exchange(dumped, true)) {
+						// A loop in U has its user stack in its U line and its kernel stacks in the
+						// spindump; the dump would freeze the process and this count with it.
+						if (now - at >= 1'500 && run != 'U' && !std::exchange(dumped, true)) {
 							std::printf("node %llu loop %zu has not turned for %lld ms; every thread's stack:\n",
 										(unsigned long long)nodes[i / L]->host.node, i % L, (long long)(now - at));
 							const auto before = threads();
@@ -2659,14 +2664,11 @@ struct LoopLags {
 		return r;
 	}
 	std::uint64_t worst(std::size_t node, std::uint32_t loop) const { return (*probes)[node * L + loop].worst; }
-	// The longest a loop of any node sat in an uninterruptible kernel wait (U) without turning.
-	std::uint64_t kernel() const {
-		std::uint64_t r = 0;
-		for (auto &p : *probes)
-			r = std::max<std::uint64_t>(r, p.kernel);
-		return r;
-	}
+	// The longest a node's loop sat in an uninterruptible kernel wait (U) without turning.
+	std::uint64_t kernel_wait(std::size_t node, std::uint32_t loop) const { return (*probes)[node * L + loop].kernel; }
 	char state(std::size_t i) const {
+		if (forced_u.load() == long(i))
+			return 'U';
 		char r = '?';
 		(void)thread_cpu_us(nodes[i / L]->host.loops[i % L]->thread, r);
 		return r;
@@ -2751,12 +2753,12 @@ void slow_sync() {
 // loop (the native completion), so a runner's slow sync holds the Driver, never the links. Each round's
 // replies are built before its fetches go out and the readers move them out, so no connection's
 // loop builds 8 MiB: a host serves from memory (docs/mechanisms/peer-fetch.md). The 2 s allows
-// what the host took: the longest journal operation, process stall and loop's uninterruptible
-// kernel wait (a runner short of network memory sleeps a non-blocking send in its mbuf
-// allocator). The term allows a stall or kernel wait past the 1,000 ms election timeout, or the
-// leader's own journal operation past it: a Core whose persistence is out does not drive
-// (ARCHITECTURE.md, Core), so that leader sends nothing until its sync completes. A follower's
-// slow sync keeps the term.
+// what the host took: the longest journal operation, process stall and uninterruptible kernel
+// wait of a loop that carries the group (a runner short of network memory sleeps a non-blocking
+// send in its mbuf allocator). The term allows a stall or such a wait past the 1,000 ms
+// election timeout, or the leader's own journal operation past it: a Core whose persistence is
+// out does not drive (ARCHITECTURE.md, Core), so that leader sends nothing until its sync
+// completes. A follower's slow sync keeps the term.
 // FETCH_ALONGSIDE_SLOW_SYNC=ms makes one follower's next sync that slow;
 // FETCH_ALONGSIDE_SLOW_READ=ms makes building each of node 2's first two replies (round 1's)
 // that slow. fetch-alongside-leader-sync makes the leader's next sync 6 s slow.
@@ -2925,6 +2927,45 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 		std::printf("fetch-alongside: node %llu's (the leader's) next sync takes %llu ms longer\n", (unsigned long long)leader,
 					(unsigned long long)leader_sync);
 	}
+	// The loops that carry the group: each node's group loop and the links between the leader
+	// and its followers. Only their kernel waits are the host's for the commit bound and the term.
+	auto carries = [&](NodeId n, std::uint32_t k) {
+		auto &t = *c.nodes[n]->host.transport;
+		if (k == group_loop)
+			return true;
+		if (n != leader)
+			return k == t.loop_of_node(leader);
+		return k == t.loop_of_node(leader == 1 ? 2 : 1) || k == t.loop_of_node(leader == 3 ? 2 : 3);
+	};
+	// FETCH_ALONGSIDE_STALL=kind:ms blocks loops at round 2 for ms, LoopLags reading one as in a
+	// kernel wait (U): kernel, the leader's group loop in U; follower-kernel, a follower's; user,
+	// the leader's group loop in user space while a loop that carries no group is in U.
+	std::string stall_kind;
+	std::uint64_t stall_ms = 0;
+	if (const char *v = std::getenv("FETCH_ALONGSIDE_STALL"); v && std::strchr(v, ':')) {
+		stall_kind.assign(v, std::strchr(v, ':'));
+		stall_ms = std::strtoull(std::strchr(v, ':') + 1, nullptr, 10);
+	}
+	auto stall = [&] {
+		const NodeId at = stall_kind == "follower-kernel" ? (leader == 2 ? 3 : 2) : leader;
+		std::uint32_t k = group_loop;
+		if (stall_kind == "user") {
+			c.nodes[at]->host.post(group_loop, [stall_ms] { std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms)); });
+			k = 0;
+			while (k != L && carries(at, k))
+				++k;
+			assert(k != L && "a loop without the group");
+		} else
+			assert((stall_kind == "kernel" || stall_kind == "follower-kernel") && "FETCH_ALONGSIDE_STALL=kernel|follower-kernel|user:ms");
+		const long probe = long((at - 1) * L + k);
+		c.nodes[at]->host.post(k, [probe, stall_ms] {
+			forced_u = probe;
+			std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+			forced_u = -1;
+		});
+		std::printf("fetch-alongside: node %llu's loop %u reads as in a kernel wait for %llu ms (%s)\n", (unsigned long long)at, k,
+					(unsigned long long)stall_ms, stall_kind.c_str());
+	};
 	Stalls stalls;
 	LoopLags lags(all, L);
 	bool changed = false;
@@ -2938,6 +2979,8 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 			if (round == rounds)
 				break;
 			++round;
+			if (stall_ms && round == 2)
+				stall();
 			for (auto [from, peer] : pairs) {
 				auto bytes = reply(peer);
 				std::lock_guard hold(replies[peer].mutex);
@@ -2964,7 +3007,11 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	const auto elapsed = ms_since(start);
 	const auto stalled = stalls.stop();
 	lags.stop();
-	const auto kernel = lags.kernel();
+	std::uint64_t kernel = 0;  // the longest kernel wait of a loop that carries the group
+	for (NodeId n = 1; n <= 3; ++n)
+		for (std::uint32_t k = 0; k != L; ++k)
+			if (carries(n, k))
+				kernel = std::max(kernel, lags.kernel_wait(n - 1, k));
 	auto s = c.nodes[leader]->state(g);
 	const bool kept = s && s->role == Role::Leader && s->term == term;
 	std::uint64_t held = 0;

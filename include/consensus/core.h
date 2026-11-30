@@ -177,7 +177,7 @@ public:
 	void begin_retirement() noexcept {
 		if (retiring_) { return; }
 		retiring_ = true; capture_owner_->core = nullptr;
-		entries_.clear(); log_bytes_ = 0;
+		entries_.clear(); log_bytes_ = 0; staged_.clear(); staged_bytes_ = 0;
 	}
 	bool retirement_step(detail::RetirementBudget& budget) noexcept {
 		if (!retiring_) { return false; }
@@ -233,6 +233,19 @@ public:
 		return snapshot_active(peer, key) && found->second.snapshot->phase == SnapshotPhase::Sending;
 	}
 	bool busy() const noexcept { return pending_.has_value() || install_; }
+	// Pipelined proposals (docs/DRIVER.md): those accepted and not yet placed, staged or in the
+	// batch persisting, at most Flow::pipeline; the staged ones and their command bytes.
+	std::size_t proposals_in_flight() const noexcept { return staged_.size() + (pending_ ? pending_->proposals : 0); }
+	std::size_t staged() const noexcept { return staged_.size(); }
+	std::size_t staged_bytes() const noexcept { return staged_bytes_; }
+	// Whether a proposal of `bytes` fits the staged batch: fewer than Flow::pipeline in flight,
+	// within one storage batch, and within Flow::window_bytes unless it is the only one staged.
+	bool takes(std::size_t bytes) const noexcept {
+		if (install_ || proposals_in_flight() >= flow_.pipeline || staged_.size() >= retained_.batch_entries) { return false; }
+		if (staged_.empty()) { return true; }
+		const auto cap = std::min<std::uint64_t>(flow_.window_bytes, retained_.batch_bytes);
+		return staged_bytes_ <= cap && bytes <= cap - staged_bytes_;
+	}
 	bool transferring() const noexcept { return transfer_ != nullptr; }
 	// The incarnations a leader replicates to (every member, and removed ones until their
 	// removal commits); empty otherwise.
@@ -310,7 +323,7 @@ public:
 	// there (docs/mechanisms/quiescence.md). Rest is not required: closing an awake group is
 	// safe, and its reopen may cost an election.
 	std::optional<ClosedState> closed_state() const {
-		if (!started_ || retiring_ || role_ == Role::Fenced || busy() || delivered_through_ || reinstall_ || applied_ != durable_.commit_index ||
+		if (!started_ || retiring_ || role_ == Role::Fenced || busy() || !staged_.empty() || delivered_through_ || reinstall_ || applied_ != durable_.commit_index ||
 			base_index_ != applied_ || membership().members.empty()) { return std::nullopt; }
 		return ClosedState{durable_, {last_index(), log_term(last_index())}, membership(), membership_index(), leader_};
 	}
@@ -342,7 +355,7 @@ public:
 	// a leader's heartbeat may be past; a leader's others count only while ahead of the clock.
 	std::uint64_t next_deadline() const {
 		if (!started_ || retiring_ || role_ == Role::Fenced || busy()) { return maximum; }
-		if (entries_.retired_entries()) { return now_; }  // each step retires a slice of erased entries
+		if (entries_.retired_entries() || !staged_.empty()) { return now_; }  // a step retires a slice of erased entries; a Tick persists staged proposals
 		if (resting_) { return maximum; }
 		if (role_ != Role::Leader) { return std::min({is_voter(configuration_.local) && hard_.term != maximum ? election_deadline_ : maximum, acknowledge_at_, install_deadline(), forwarded_deadline()}); }
 		// D3, D9: no clock, only a drive. A removal is due once its entry fits: nothing is left to
@@ -433,7 +446,7 @@ public:
 	}
 
 private:
-	struct Pending { Token token; HardState hard; Actions deferred; bool elected = false; std::optional<std::pair<Index, Term>> checkpoint; };
+	struct Pending { Token token; HardState hard; Actions deferred; bool elected = false; std::optional<std::pair<Index, Term>> checkpoint; std::size_t proposals = 0; };
 	struct PendingInstall {
 		Token token, prepared; RequestId request; LogBoundary boundary; HardState hard;
 		Actions deferred; bool retain_suffix, published = false;
@@ -602,7 +615,7 @@ private:
 	// commit index, its term's entry is committed, the membership in force is committed and
 	// settled, and no read, transfer or snapshot is in progress.
 	bool leader_at_rest() const {
-		if (!timing_.quiesce || !started_ || role_ != Role::Leader || busy() || !reads_.empty() || transfer_ || peers_.empty() || witness_self()) { return false; }
+		if (!timing_.quiesce || !started_ || role_ != Role::Leader || busy() || !staged_.empty() || !reads_.empty() || transfer_ || peers_.empty() || witness_self()) { return false; }
 		if (durable_.commit_index != last_index() || log_term(last_index()) != hard_.term) { return false; }
 		const auto& committed = committed_membership();
 		if (committed != membership() || committed.leaving || !votes_in(committed, configuration_.local) || peers_.size() != replicas().size()) { return false; }
@@ -673,12 +686,14 @@ private:
 	void fence(std::string reason, Actions& output) {
 		output.clear(); release_snapshots(SnapshotReleaseReason::Fenced, output);
 		role_ = Role::Fenced; pending_.reset(); install_.reset(); reinstall_.reset(); peers_.clear(); reads_.clear(); forwarded_.clear();
+		staged_.clear(); staged_bytes_ = 0;
 		output.emplace_back(Fenced{std::move(reason)});
 	}
 	void follower(NodeId leader, Actions& deferred) {
 		if (role_ != Role::Follower || leader_ != leader) { deferred.emplace_back(RoleChanged{Role::Follower, hard_.term, leader}); }
 		if (reinstall_ && (reinstall_->leader != leader || reinstall_->term != hard_.term)) { drop_install(RejectReason::NotLeader, deferred); }
 		release_snapshots(SnapshotReleaseReason::LeadershipLost, deferred);
+		drop_staged(RejectReason::NotLeader, deferred);
 		role_ = Role::Follower; leader_ = leader; peers_.clear(); grants_.clear(); prevote_ = 0; prevotes_.clear(); answered_.clear(); transfer_.reset(); resting_ = false;
 		for (const auto& read : reads_) { refuse(read, ReadIndexReply::NotLeader, deferred); }
 		reads_.clear(); reset_election();
@@ -693,12 +708,38 @@ private:
 		if (read.from) { output.emplace_back(Send{read.from, ReadIndexResponse{hard_.term, read.start, read.token, reason, 0}}); return; }
 		output.emplace_back(Reject{read.request, reason == ReadIndexReply::Busy ? RejectReason::Busy : reason == ReadIndexReply::NotReady ? RejectReason::NotReady : RejectReason::NotLeader});
 	}
+	// A leader's batch with no log mutation of its own carries the staged proposals (Flow::pipeline).
 	void persist(StorageBatch batch, Actions deferred, Actions& output, bool elected = false) {
 		if (busy()) { throw std::logic_error("overlapping persistence"); }
+		const auto proposals = batch.log || role_ != Role::Leader ? 0 : take_staged(batch, deferred, output);
+		if (!batch.hard && !batch.log) { return; }  // a flush whose proposals were all refused
 		if (std::exchange(term_record_, false) && !batch.hard) { batch.hard = hard_; }
 		auto id = token();
-		pending_.emplace(Pending{id, hard_, std::move(deferred), elected, std::nullopt});
+		pending_.emplace(Pending{id, hard_, std::move(deferred), elected, std::nullopt, proposals});
 		output.emplace_back(Persist{id, std::move(batch)});
+	}
+	// Places the staged proposals at the log's end, in order, each checked as a lone proposal
+	// would be; returns how many the batch carries.
+	std::size_t take_staged(StorageBatch& batch, Actions& deferred, Actions& output) {
+		std::vector<Entry> placed;
+		for (auto& proposal : staged_) {
+			if (auto refused = proposal_refusal(proposal.command.size(), 0, 0)) { output.emplace_back(Reject{proposal.request, *refused}); continue; }
+			Entry entry{last_index() + 1, hard_.term, EntryKind::Command, std::move(proposal.command)};
+			log_bytes_ += entry.payload.size(); entries_.push_back(entry); note_append(entry);
+			deferred.emplace_back(ProposalPlaced{proposal.request, hard_.term, entry.index});
+			placed.push_back(std::move(entry));
+		}
+		staged_.clear(); staged_bytes_ = 0;
+		if (placed.empty()) { return 0; }
+		if (hard_ != durable_) { batch.hard = hard_; }
+		const Index first = placed.front().index; const std::size_t count = placed.size();
+		batch.log = LogMutation{first, std::move(placed)};
+		return count;
+	}
+	// Refuses the staged proposals, which no batch carries: the node no longer leads.
+	void drop_staged(RejectReason reason, Actions& output) {
+		for (const auto& proposal : staged_) { output.emplace_back(Reject{proposal.request, reason}); }
+		staged_.clear(); staged_bytes_ = 0;
 	}
 	void handle(Start start, Actions& output) {
 		if (started_) { return; }
@@ -719,6 +760,7 @@ private:
 		if (tick.now < now_ || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
 		now_ = tick.now; election_delay_ = tick.election_delay;
 		if (started_ && !busy()) { drive(output, true); }
+		if (!busy() && !staged_.empty()) { persist(StorageBatch{}, {}, output); }  // after drive's sends
 	}
 	void handle(Persisted completion, Actions& output) {
 		if (install_) {
@@ -1050,26 +1092,33 @@ private:
 		transfer_->sent = true;
 		output.emplace_back(Send{transfer_->target, TimeoutNow{hard_.term, last_index(), transfer_->token}});
 	}
+	// A proposal joins the staged batch (docs/DRIVER.md, Pipelined proposals): persisted at once
+	// when nothing persists, else with the leader's next batch.
 	void handle(Propose proposal, Actions& output) {
-		if (busy()) { output.emplace_back(Reject{proposal.request, RejectReason::Busy}); return; }
-		if (!started_ || role_ != Role::Leader) { output.emplace_back(Reject{proposal.request, RejectReason::NotLeader}); return; }
-		if (witness_self()) { output.emplace_back(Reject{proposal.request, RejectReason::NotLeader}); return; }  // D9
-		if (transfer_) { output.emplace_back(Reject{proposal.request, RejectReason::Busy}); return; }
-		const auto& limits = limits_in_force();
-		if (proposal.command.size() > wire_limits().command_bytes) { output.emplace_back(Reject{proposal.request, RejectReason::TooLarge}); return; }
-		if (last_index() - durable_.commit_index >= limits.uncommitted_entries) {
-			output.emplace_back(Reject{proposal.request, RejectReason::Busy}); return;
+		if (!takes(proposal.command.size())) {
+			output.emplace_back(Reject{proposal.request, RejectReason::Busy});
+			if (!busy()) { persist(StorageBatch{}, {}, output); }
+			return;
 		}
+		if (auto refused = proposal_refusal(proposal.command.size(), staged_.size(), staged_bytes_)) { output.emplace_back(Reject{proposal.request, *refused}); return; }
+		staged_bytes_ += proposal.command.size(); staged_.push_back(std::move(proposal));
+		if (!busy()) { persist(StorageBatch{}, {}, output); }
+	}
+	// Why a proposal of `bytes` is refused with `entries` and `bytes_before` placed ahead of it.
+	std::optional<RejectReason> proposal_refusal(std::size_t bytes, std::size_t entries, std::size_t bytes_before) const {
+		if (!started_ || role_ != Role::Leader || witness_self()) { return RejectReason::NotLeader; }  // D9: a witness never proposes
+		if (transfer_) { return RejectReason::Busy; }
+		const auto& limits = limits_in_force();
+		if (bytes > wire_limits().command_bytes) { return RejectReason::TooLarge; }
+		if (last_index() - durable_.commit_index + entries >= limits.uncommitted_entries) { return RejectReason::Busy; }
 		// A lowered retained-log limit blocks proposals until checkpoints bring usage under it.
 		auto entry_cap = std::min(limits.log_entries, retained_.log_entries);
 		auto byte_cap = std::min(limits.log_bytes, retained_.log_bytes);
-		if (last_index() >= maximum - 1 || limits.control_entries >= entry_cap || entries_.charged_entries() >= entry_cap - limits.control_entries || entries_.charged_bytes() > byte_cap || proposal.command.size() > byte_cap - entries_.charged_bytes()) {
-			output.emplace_back(Reject{proposal.request, RejectReason::LogFull}); return;
+		const auto charged_entries = entries_.charged_entries() + entries, charged_bytes = entries_.charged_bytes() + bytes_before;
+		if (last_index() + entries >= maximum - 1 || limits.control_entries >= entry_cap || charged_entries >= entry_cap - limits.control_entries || charged_bytes > byte_cap || bytes > byte_cap - charged_bytes) {
+			return RejectReason::LogFull;
 		}
-		Entry entry{last_index() + 1, hard_.term, EntryKind::Command, std::move(proposal.command)};
-		log_bytes_ += entry.payload.size(); entries_.push_back(entry); note_append(entry);
-		Actions deferred; deferred.emplace_back(ProposalPlaced{proposal.request, hard_.term, entry.index});
-		persist(StorageBatch{std::nullopt, LogMutation{entry.index, {std::move(entry)}}}, std::move(deferred), output);
+		return std::nullopt;
 	}
 	void handle(Read read, Actions& output) {
 		if (busy()) { output.emplace_back(Reject{read.request, RejectReason::Busy}); return; }
@@ -1694,6 +1743,8 @@ private:
 	std::unique_ptr<FrozenCheckpoint> captured_;  // rare state off the idle object: a checkpoint's capture
 	std::shared_ptr<CaptureOwner> capture_owner_ = std::make_shared<CaptureOwner>(CaptureOwner{this});
 	std::optional<Pending> pending_;
+	std::vector<Propose> staged_;  // proposals for the leader's next batch, in arrival order
+	std::size_t staged_bytes_ = 0;
 	std::unique_ptr<PendingInstall> install_;  // rare state off the idle object: an installation
 	std::map<NodeId, Peer> peers_;
 	std::set<NodeId> grants_;

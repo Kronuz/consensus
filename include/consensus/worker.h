@@ -555,11 +555,11 @@ private:
 			if (persist_) {
 				auto encoded = encode_storage_batch(persist_->batch);
 				if (scheduling_.async_appends) {
-					io_job_ = store_.begin_append(std::move(*pack_[pack_next_]), encoded); pack_[pack_next_++].reset();
+					io_job_ = store_.begin_append(std::move(*persist_permit_), encoded); persist_permit_.reset();
 					io_persist_token_ = persist_->token; persist_.reset(); io_dispatched_ = false;
 					return TurnResult::IOPending;
 				}
-				store_.append(*pack_[pack_next_], encoded); pack_[pack_next_++].reset();
+				store_.append(*persist_permit_, encoded); persist_permit_.reset();
 				completion_ = Persisted{persist_->token}; persist_.reset(); ++foreground_; return TurnResult::Stored;
 			}
 			if (!output_.empty()) {
@@ -661,7 +661,7 @@ private:
 			}
 			source_.reset(); snapshot_result_.reset(); published_.reset(); pending_publication_.reset();
 			completion_.reset(); application_.reset(); activation_completion_.reset(); initialization_.clear();
-			release_pack(); delivered_ = 0;
+			release_permits(); delivered_ = 0;
 			detail::RetirementBudget budget{32, limits_.command_bytes};
 			if (persist_) {
 				if (persist_->batch.log && !detail::retire_entries(persist_->batch.log->entries, budget)) { return TurnResult::Maintenance; }
@@ -757,17 +757,34 @@ private:
 		if (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }
 		if (fenced()) { return SubmitResult::Fenced; }
 		if (!maintenance_tick && hold(event)) { return SubmitResult::Accepted; }
-		if (!ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || core_->busy() || completion_ || application_) { return SubmitResult::Busy; }
+		// A proposal joins Core's staged batch, even while a persistence is out, when the batch takes
+		// it (docs/DRIVER.md, Pipelined proposals); otherwise it waits with the caller.
+		auto* proposal = std::get_if<Propose>(&event);
+		if (!ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || completion_ || application_ ||
+			(proposal ? !core_->takes(proposal->command.size()) : core_->busy())) { return SubmitResult::Busy; }
 		// A repair or an install request waits for a checkpoint or image in flight, and for a
 		// delivered range: the capture predates it, and the request stops delivery.
 		if ((std::holds_alternative<Repair>(event) || std::holds_alternative<RequestInstall>(event)) && (checkpoint_ || delivered_)) { return SubmitResult::Busy; }
 		try {
+			// A proposal pays into the staged batch, not the event's pack: the batch's one permit
+			// grows to hold it, and its first proposal reserves the batch's commit continuation.
+			if (proposal) {
+				auto staged = store_.reserve_append(kronuz::journal::AdmissionClass::Normal,
+					storage_batch_size(true, true, core_->staged() + 1, checked_add(core_->staged_bytes(), proposal->command.size())));
+				if (!staged) { return SubmitResult::Pressure; }
+				if (!staged_continuation_) {
+					staged_continuation_ = store_.reserve_append(kronuz::journal::AdmissionClass::Control, storage_batch_size(true, false));
+					if (!staged_continuation_) { return SubmitResult::Pressure; }
+				}
+				staged_permit_ = std::move(staged);
+				plan.count = 0;
+			}
 			std::array<std::optional<kronuz::journal::AppendReservation>, 3> acquired;
 			for (std::size_t i = 0; i < plan.count; ++i) {
 				acquired[i] = store_.reserve_append(plan.appends[i].kind, plan.appends[i].encoded_bytes);
 				if (!acquired[i]) { return SubmitResult::Pressure; }
 			}
-			pack_ = std::move(acquired); pack_count_ = plan.count; pack_next_ = 0;
+			if (!proposal) { pack_ = std::move(acquired); pack_count_ = plan.count; pack_next_ = 0; }
 			started_ |= std::holds_alternative<Start>(event);
 			ingest(core_->step(std::move(event))); if (!maintenance_tick) { ++foreground_; }
 			return fenced() ? SubmitResult::Fenced : SubmitResult::Accepted;
@@ -1127,6 +1144,7 @@ private:
 	bool maintenance_due() const noexcept { return foreground_ >= scheduling_.foreground_burst; }
 	void unopened() const { if (core_ || failed_) { throw std::logic_error("worker already opened or fenced"); } }
 	void release_pack() { for (auto& permit : pack_) { permit.reset(); } pack_count_ = pack_next_ = 0; }
+	void release_permits() { release_pack(); staged_permit_.reset(); staged_continuation_.reset(); persist_permit_.reset(); }
 	void ingest_capture(Core::CapturedActions result) {
 		ingest(std::move(result.actions));
 		if (result.capture) {
@@ -1153,7 +1171,18 @@ private:
 		if (payload > output_payload_ || entries > output_entries_) { throw std::length_error("worker action payload bound"); }
 		for (auto& action : actions) {
 			if (auto value = std::get_if<Persist>(&action)) {
-				if (persist_ || completion_ || pack_next_ >= pack_count_ || !pack_[pack_next_]) { throw std::logic_error("persistence lacks preowned reservation"); }
+				// A batch that carries proposals is paid by the staged batch's permit, any other by the event's pack.
+				if (persist_ || completion_) { throw std::logic_error("persistence lacks preowned reservation"); }
+				if (core_->proposals_in_flight() > core_->staged()) {
+					if (!staged_permit_ || !staged_continuation_) { throw std::logic_error("persistence lacks preowned reservation"); }
+					persist_permit_ = std::move(staged_permit_); staged_permit_.reset();
+					// The batch's commit continuation, unless the pack still holds one.
+					if (pack_next_ >= pack_count_) { release_pack(); pack_[0] = std::move(staged_continuation_); pack_count_ = 1; }
+					staged_continuation_.reset();
+				} else {
+					if (pack_next_ >= pack_count_ || !pack_[pack_next_]) { throw std::logic_error("persistence lacks preowned reservation"); }
+					persist_permit_ = std::move(pack_[pack_next_]); pack_[pack_next_++].reset();
+				}
 				persist_ = std::move(*value);
 				if (checkpoint_ && checkpoint_->phase == Phase::Cutover) {
 					if (auto incoming = std::get_if<Incoming>(&checkpoint_->mode); incoming && !incoming->cutover_permit) { incoming->admitted = true; checkpoint_->phase = Phase::AwaitRejection; }
@@ -1192,6 +1221,7 @@ private:
 		}
 		if (!external.empty()) { output_ = std::move(external); }
 		if (!core_->busy()) { release_pack(); }
+		if (!core_->staged()) { staged_permit_.reset(); staged_continuation_.reset(); }  // held only while Core stages a proposal
 		refresh_source();
 	}
 	void finish_snapshot(RequestId request, Token prepared, SnapshotReason reason, std::optional<InstallRejectReason> rejection = {}) {
@@ -1213,7 +1243,7 @@ private:
 		if (failed_) { return; } failed_ = true;
 		store_.fence_storage(); if (core_) { core_->step(StorageFault{reason}); }
 		io_job_.reset(); maintenance_io_.reset(); io_persist_token_.reset(); io_dispatched_ = false;
-		persist_.reset(); completion_.reset(); application_.reset(); activation_completion_.reset(); checkpoint_.reset(); source_.reset(); published_.reset(); pending_publication_.reset(); release_pack(); terminal_ = Fenced{std::move(reason)};
+		persist_.reset(); completion_.reset(); application_.reset(); activation_completion_.reset(); checkpoint_.reset(); source_.reset(); published_.reset(); pending_publication_.reset(); release_permits(); terminal_ = Fenced{std::move(reason)};
 	}
 	FixedConfiguration configuration_;
 	std::unique_ptr<Membership> founding_;  // before create: the founding roles, off the idle object
@@ -1226,6 +1256,8 @@ private:
 	std::unique_ptr<Core> core_;
 	std::string initialization_;
 	std::array<std::optional<kronuz::journal::AppendReservation>, 3> pack_;
+	// The staged proposals' batch, sized for all of them, and its commit continuation; the batch persist_ writes.
+	std::optional<kronuz::journal::AppendReservation> staged_permit_, staged_continuation_, persist_permit_;
 	std::size_t pack_count_ = 0, pack_next_ = 0, foreground_ = 0, output_count_ = 0, output_payload_ = 0, output_entries_ = 0;
 	std::shared_ptr<kronuz::journal::StoreAppend> io_job_;
 	std::optional<Token> io_persist_token_;

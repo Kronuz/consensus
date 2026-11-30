@@ -380,6 +380,15 @@ struct Simulation {
 	std::uint64_t boots_by_loops[5] = {};
 	std::map<GroupId, std::uint64_t> snapshots_needed;
 	std::uint64_t transfer_frames = 0, validations = 0, refusals = 0, activations = 0, installs = 0;
+	// Pipelined proposals: those placed in the same step as another of their group's at the same node
+	// and term (one leader batch carried them, or several completed in that step), and the most.
+	std::uint64_t placed_together = 0, placed_together_max = 0;
+	std::map<std::tuple<NodeId, GroupId, Term, std::uint64_t>, std::uint64_t> placed_in_step_;
+	void on_placed(NodeId node, GroupId g, Placement at) {
+		auto& count = placed_in_step_[{node, g, at.term, trace_step}];
+		if (++count == 2) { placed_together += 2; } else if (count > 2) { ++placed_together; }
+		placed_together_max = std::max(placed_together_max, count);
+	}
 	std::uint64_t appends_sent = 0, appends_pipelined = 0, appends_reordered = 0, in_flight_max = 0;  // appends with entries
 	bool seed_pipelined = false;                                                                      // an append extended a flight still unanswered
 	Replication replication_;
@@ -721,7 +730,7 @@ private:
 				trace("node %llu propose %s: %s %llu:%llu", (unsigned long long)call->node, call->command.c_str(), error ? "error" : "placed",
 					value ? (unsigned long long)value->term : 0ull, value ? (unsigned long long)value->index : 0ull);
 			}
-			if constexpr (std::is_same_v<T, Placement>) { call->placed = value; }
+			if constexpr (std::is_same_v<T, Placement>) { call->placed = value; if (value) { on_placed(call->node, call->group, *value); } }
 			if constexpr (std::is_same_v<T, ReadReady>) { call->ready = value; }
 			if constexpr (std::is_same_v<T, RepairCompleted>) {
 				call->repaired = value;
@@ -945,7 +954,7 @@ bool run(std::uint64_t seeds, std::uint64_t steps, std::uint64_t first) {
 	std::uint64_t proposals = 0, placed = 0, commits = 0, superseded_count = 0, reads = 0, cancelled = 0, crashes = 0, transfers = 0, elections = 0, repartitions = 0;
 	std::uint64_t checkpoints = 0, restored = 0, repairs = 0, below = 0, repaired = 0, refused = 0, repairs_cancelled = 0, pending = 0, wait_total = 0, wait_max = 0, boots[5] = {};
 	std::uint64_t needed = 0, frames = 0, validations = 0, refusals = 0, activations = 0, installs = 0;
-	std::uint64_t sent = 0, pipelined = 0, reordered = 0, deepest = 0, deep_seeds = 0, deep_seeds_pipelined = 0;
+	std::uint64_t sent = 0, pipelined = 0, reordered = 0, deepest = 0, deep_seeds = 0, deep_seeds_pipelined = 0, together = 0, together_max = 0;
 	auto one = [&](std::uint64_t seed, std::uint64_t length) {
 		current_seed = seed;
 		Simulation sim(seed);
@@ -957,6 +966,7 @@ bool run(std::uint64_t seeds, std::uint64_t steps, std::uint64_t first) {
 		repairs_cancelled += sim.repairs_cancelled; pending += sim.repairs_pending; wait_total += sim.repair_wait_total; wait_max = std::max(wait_max, sim.repair_wait_max);
 		for (int l = 0; l < 5; ++l) { boots[l] += sim.boots_by_loops[l]; }
 		for (auto [g, k] : sim.snapshots_needed) { needed += k; }
+		together += sim.placed_together; together_max = std::max(together_max, sim.placed_together_max);
 		sent += sim.appends_sent; pipelined += sim.appends_pipelined; reordered += sim.appends_reordered; deepest = std::max(deepest, sim.in_flight_max);
 		if (sim.replication_.flow.pipeline > 1) { ++deep_seeds; deep_seeds_pipelined += sim.seed_pipelined; }
 		frames += sim.transfer_frames; validations += sim.validations; refusals += sim.refusals; activations += sim.activations; installs += sim.installs;
@@ -978,6 +988,8 @@ bool run(std::uint64_t seeds, std::uint64_t steps, std::uint64_t first) {
 		(unsigned long long)needed, (unsigned long long)frames, (unsigned long long)validations, (unsigned long long)refusals, (unsigned long long)activations, (unsigned long long)installs);
 	std::printf("  %llu appends with entries sent, %llu of them extending a flight still unanswered to the same peer (at most %llu in flight); %llu delivered after a later one; %llu of %llu seeds at pipeline depth above 1 had a pipelined append\n",
 		(unsigned long long)sent, (unsigned long long)pipelined, (unsigned long long)deepest, (unsigned long long)reordered, (unsigned long long)deep_seeds_pipelined, (unsigned long long)deep_seeds);
+	std::printf("  %llu of %llu placed proposals placed in one step with another of their group, node and term (at most %llu together)\n",
+		(unsigned long long)together, (unsigned long long)placed, (unsigned long long)together_max);
 	return failures == 0;
 }
 

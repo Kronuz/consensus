@@ -178,6 +178,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_worker_test test/worker_test.cc)
 	target_link_libraries(consensus_worker_test PRIVATE consensus::consensus)
 	add_test(NAME consensus_worker COMMAND consensus_worker_test)
+	# Pipelined proposals (docs/DRIVER.md): the depth bound, white-box on the group's Core.
+	add_executable(consensus_driver_pipeline_test test/driver_pipeline_test.cc)
+	target_link_libraries(consensus_driver_pipeline_test PRIVATE consensus::consensus)
+	set_source_files_properties(test/driver_pipeline_test.cc PROPERTIES COMPILE_OPTIONS -fno-access-control)
+	add_test(NAME consensus_driver_pipeline COMMAND consensus_driver_pipeline_test)
+	set_tests_properties(consensus_driver_pipeline PROPERTIES TIMEOUT 120)
 	# Each seeded fault in tools/mutants.sh must fail the simulation (it reads Ninja's commands and
 	# needs bash). One test per mutant, so ctest -j runs them in parallel; the TIMEOUT is four
 	# times the slowest of the macOS, Linux and FreeBSD gate hosts' time (floor 600 s).
@@ -294,10 +300,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		set_tests_properties(consensus_completion_asio PROPERTIES TIMEOUT 30)
 		add_executable(consensus_worker_completion_bench EXCLUDE_FROM_ALL bench/worker_completion_bench.cc)
 		target_link_libraries(consensus_worker_completion_bench PRIVATE consensus::consensus completion::asio reactor::reactor)
+		# Pipelined proposals' commits per second, three nodes on real files (docs/perf/driver-pipeline.md).
+		add_executable(consensus_driver_pipeline_bench EXCLUDE_FROM_ALL test/driver_pipeline_test.cc)
+		target_compile_definitions(consensus_driver_pipeline_bench PRIVATE CONSENSUS_PIPELINE_BENCH)
+		target_link_libraries(consensus_driver_pipeline_bench PRIVATE consensus::consensus faultlab::faultlab completion::asio reactor::reactor)
 	endif()
 
 	# The tests that build a journal run it on faultfs.
-	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_pressure recovered_over_limit worker)
+	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_pressure driver_pipeline recovered_over_limit worker)
 		target_link_libraries(consensus_${t}_test PRIVATE faultlab::faultlab)
 	endforeach()
 

@@ -48,6 +48,8 @@ struct GroupOptions {
 // `Flow::pipeline` and `window_bytes` must be above 0, or the Worker refuses the group with
 // std::invalid_argument. The leader's per-follower append pacing (docs/mechanisms/append-pacing.md)
 // applies within the Flow. At 10 ms round trip, one 256 KiB flight moves 16 MB/s; four move 64.
+// Flow::pipeline is also the group's proposal depth (Pipelined proposals, below): a leader keeps up
+// to that many proposals accepted and not yet placed, and persists them as one batch.
 
 // The loop's seams. The host's journal (journal/host.h) holds every group's Store and the
 // loop's turn driver, host.driver(loop), which the host runs (TurnDriver::run) on the same
@@ -375,6 +377,44 @@ loops:
 membership has a voting member (voter or witness) other than this node throw `needs_peer` and
 submit nothing, and so does `reinstall`, which asks the leader; `create`, `recover`,
 `checkpoint`, `repair` and `close` need no peer.
+
+## Pipelined proposals
+
+A group at depth N (`GroupOptions::scheduling.flow.pipeline`) keeps up to N proposals in flight:
+accepted by its Core and not yet placed (`ProposalPlaced`, durable at the leader). A leader
+persists one batch at a time; a proposal that arrives while one persists joins the *staged*
+batch instead of waiting in the Driver, and the leader's next batch carries every staged
+proposal. Nothing staged is in the log: it has no index until a batch takes it, so a leader that
+steps down, fences or retires refuses its staged proposals (`rejected{NotLeader}`) and no other
+state sees them. At depth 1 a proposal is staged only while a batch without proposals persists
+(the commit index), so a group still writes one proposal per batch, as before.
+
+| Event at the leader | Staged proposals | What persists |
+|---|---|---|
+| `Propose`, nothing persisting | joins, then all go | one batch: the staged proposals, at the log's end, in arrival order |
+| `Propose`, a batch persisting, fewer than N in flight and within the window | joins | nothing yet |
+| `Propose`, N in flight or the window full | unchanged | nothing; the Driver keeps the call and admits it after the batch |
+| an acknowledgement that advances the commit | all go | one batch: the commit index and the staged proposals |
+| the batch's completion | unchanged | nothing: the leader sends the batch's entries first, then its inbox answers |
+| a `Tick` with nothing persisting | all go, after the Tick's sends | one batch |
+| step-down, fence, retirement | refused `NotLeader` (fence, retirement: dropped with the group) | nothing |
+
+The window bounds the staged bytes: `min(Flow::window_bytes, the retained batch bound)`, a lone
+proposal always fits, and at most `retained.batch_entries` stage. Each staged proposal is still
+checked when its batch takes it (`TooLarge`, `LogFull`, `Busy` for the uncommitted bound or a
+transfer in progress), as a proposal persisted alone would be. The Worker funds the staged batch
+with one append permit sized for every staged proposal and the hard state, regrown as each
+proposal joins (`Pressure` when the store cannot fund it, which leaves the call with the Driver);
+the event's pack keeps only its commit continuation. `Core::proposals_in_flight()`, `staged()`
+and `takes(bytes)` expose the state.
+
+**Depth and the sync rule.** Pipelining changes what waits while the leader's own sync is out,
+not what is sent: staged proposals are outside the log, so the leader still sends no heartbeat
+or append while it persists (Where syncs run, below), and at each completion it sends what that
+batch made durable before it persists the next. Depth N lets a batch carry up to N proposals,
+so the leader's barrier rate, not its proposal rate, bounds the group: under steady load every
+barrier carries the commit index of the batch before and the proposals staged during it. A
+sync past the election timeout still costs the term, at any depth.
 
 ## Where syncs run
 

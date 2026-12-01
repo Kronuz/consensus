@@ -25,9 +25,8 @@ struct superseded : std::runtime_error;         // committed(): another term's e
 struct compacted : std::runtime_error;          // committed(): the index is below the retained log, its term unknown
 struct transfer_failed : std::runtime_error;    // transfer_leadership(): deadline passed, or another node leads
 struct needs_peer : std::runtime_error;         // consensus::run only: the call needs another voting member
-struct close_in_doubt : std::runtime_error;     // create(), recover(): the host holds the id in doubt after a failed close, until it reopens
+struct close_in_doubt : std::runtime_error;     // create(), recover(), leave(): the host holds the id in doubt after a failed close or delete, until it reopens
 struct recover_refused : fenced { LogBoundary base; Index last; Membership membership; };  // recover() with accept: the log retains none (Recover gate)
-struct not_at_rest : std::runtime_error;        // leave(): the group did not close into the host's table; nothing was deleted
 using stalled = kronuz::journal::stalled;       // consensus::run only: a lost wake
 
 struct GroupOptions {
@@ -180,7 +179,7 @@ T run(Driver<Sink>& driver, task::blocking_scheduler& scheduler, task::task<T> w
 | `repair` | `RepairCompleted` | `task::cancelled`; Core carries on, the Sink gets `RepairCompleted` | `closed` |
 | `reinstall` | `RepairCompleted` once the leader's image is activated; `rejected` with `Current`, `NotLeader`, `Busy`, `LeaderMustTransfer` or `InvalidRepair` (docs/mechanisms/install-request.md) | `task::cancelled`; Core keeps the request until its image activates or it fails, and the Sink gets `RepairCompleted` | `closed` |
 | `checkpoint` | `CheckpointPublished` | before publication starts it is cancelled and its reservation reclaimed; after, publication finishes and the Sink gets `CheckpointPublished`; the caller gets `task::cancelled` either way | started publication: completes when published; else `closed` |
-| `leave` | as `close`, and then the host keeps nothing of the group (Leave and rejoin); `not_at_rest` when it did not close into the host's table | no token | - |
+| `leave` | as `close`, and then the host keeps nothing of the group (Leave and rejoin); after a turn that writes the group's staged records; `close_in_doubt` when the host holds the group in doubt or its loop's turn driver failed | no token | - |
 | `close` | the group's state is freed and its row erased: `groups()` no longer counts it, and the id opens again on this Driver; a late plain call is dropped and counted with the ids not open. Close completes on an open, fenced or never-created row, and on an id the Driver never held. The drained Worker hands its group back to the host: a row whose last record is a checkpoint covering every batch closes into the host's table, which then keeps nothing of it; any other row (fenced, or with records after its checkpoint) is released, its records durable in the log and its in-memory state evicted. Either way the id recovers again in the same live host. A close whose table commit fails fences the row, which is then released; the host keeps the group in doubt (journal's `Host::hold` refuses it with EIO), so `create` and `recover` of that id on any Driver over that host complete with `close_in_doubt` until the host reopens and recovers it from its disk | no token | - |
 
 Every call completes with `fenced` once its group fences, and with `task::cancelled`
@@ -289,26 +288,42 @@ its removal commits (`Core::peers`), so the removed replica may never see that c
 of a member still in the committed membership loses that member's vote and log, as a lost disk
 would.
 
-**What it needs.** The journal deletes only a group closed into its table, and a group closes
-there only when its last record is a checkpoint covering every batch: the host checkpoints the
-replica (`checkpoint`) and calls `leave` before anything else reaches it. A group with records
-past its checkpoint, or fenced, is released instead, as `close` releases it, and `leave` fails
-with `not_at_rest`: nothing is deleted and the replica recovers intact.
+**Closed or released.** The drained Worker hands the group back as `close` does: closed into the
+host's table when its last record is a checkpoint covering every batch, released otherwise (records
+past its checkpoint, or fenced). The journal deletes either (journal's host-delete): a released
+group's deleted entry keeps a floor past its last record in the loop's log, so no later recovery
+reads those records back.
 
 **The steps,** on the group's loop:
 
 1. Close: calls end as `close` ends them; the drained Worker closes the Store into the host's
-   table (one shard commit).
-2. Delete, in the same step, with nothing between: the host commits the group's entry
-   `deleted`, removes its checkpoint artifacts and commits again.
+   table (one shard commit) or releases it (no write).
+2. Delete, in the same step, or once the turn of records the host waits for completes (Refusals):
+   the host commits the group's entry `deleted`, removes its checkpoint artifacts and commits
+   again. The group's row stays until then, so nothing reopens the id between the steps.
 
-On an id that is not open, `leave` does step 2 alone for a group closed into the table, and
-nothing for an id the host does not hold, so a host that lost track of a leave repeats it.
+On an id that is not open, `leave` does step 2 alone, and nothing for an id the host does not
+hold, so a host that lost track of a leave repeats it. While a leave runs, `open` of the id fails as
+on an open group.
 
-**A crash** keeps the whole old replica or none of it. Before step 1's commit the group is still
-in the host's log (its last record the checkpoint); after it, closed in the table; both recover
-the old replica, whose `leave` the host repeats. From step 2's first commit on, the group is gone:
-the host's open finishes a recorded delete (journal's host-delete).
+**Refusals.** Step 2 writes nothing when the host refuses it:
+
+| Host's refusal | When | `leave` |
+|---|---|---|
+| `std::system_error(EWOULDBLOCK)`, records staged or in flight | the group's last records wait for a turn (a fenced Worker's, or a released group's) | waits for the turn that writes them (`TurnDriver::durable`), then runs step 2 again |
+| `std::system_error(EWOULDBLOCK)`, a hold | a Store outside this Driver holds the group | fails with that error; nothing is deleted |
+| `std::system_error(EIO)` | the group is in doubt (a failed close or a failed first delete commit), or the loop's turn driver failed | fails with `close_in_doubt`; every leave fails so until the host reopens, which finds the group whole or gone; `leave` then deletes what is left |
+| `std::logic_error` | the group is lost | fails with that error |
+
+A failure after step 2's first commit (removing artifacts, the second commit) leaves the group
+deleted: `leave` fails with the IO error, the host's next open or create removes what is left,
+and a repeated `leave` completes. A shutdown while `leave` waits completes it with
+`task::cancelled` and deletes nothing; a later `leave` deletes the group.
+
+**A crash** keeps the whole old replica or none of it. Before step 2's first commit is durable the
+group recovers as it was: closed in the table (its checkpoint), or released (its checkpoint and
+every record past it in the log); the host repeats its `leave`. From that commit on, the group is
+gone: the host's open finishes a recorded delete (journal's host-delete).
 
 **Rejoin.** The leader adds the node back as a learner under a new incarnation (a witness's or a
 removed incarnation never returns, D3). The node's host opens the group with that incarnation as
@@ -317,9 +332,12 @@ starts its records past the deleted incarnation's (`Journal::create_shared`). It
 the leader's log, or, when the leader's checkpoint compacted the log it needs, by its image
 (Install). Without the delete, `create` fails: the host still holds the closed group.
 
-`driver_leave_test` checks it: `log` and `snapshot` rejoin by value, `refused` leaves a group with
-records past its checkpoint and an id not open, and `crash` cuts power at every disk operation of
-the leave. `test/driver_mutants.py leave-skips-delete` deletes nothing, and `log` fails.
+`driver_leave_test` checks it: `log` and `snapshot` rejoin by value from a closed group, `released`
+from a released one, `not_open` leaves an id not open, `busy` waits for a staged record's turn,
+`in_doubt` fails a delete's first commit, and `crash` and `crash_released` cut power at every disk
+operation of the leave of a closed and of a released group. `test/driver_mutants.py
+leave-skips-delete` deletes nothing, and `log` fails; `leave-no-retry` fails on EWOULDBLOCK, and
+`busy` fails.
 
 ## Install
 

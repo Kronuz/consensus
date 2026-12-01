@@ -79,9 +79,6 @@ struct compacted : std::runtime_error { compacted() : std::runtime_error("the pl
 struct transfer_failed : std::runtime_error { transfer_failed() : std::runtime_error("leadership transfer failed") {} };
 struct needs_peer : std::runtime_error { needs_peer() : std::runtime_error("the call needs another voting member") {} };
 struct close_in_doubt : std::runtime_error { using std::runtime_error::runtime_error; };
-// leave(): the host keeps the group open, its records past its last checkpoint (or fenced), so
-// it did not close into the host's table and nothing was deleted; the replica recovers intact.
-struct not_at_rest : std::runtime_error { using std::runtime_error::runtime_error; };
 using stalled = kronuz::journal::stalled;
 
 struct GroupOptions {
@@ -209,8 +206,7 @@ public:
 		on_loop();
 		if (groups_.contains(id)) { throw std::logic_error("the group is open on this Driver"); }
 		if (host_.loop(id) != loop_) { throw std::invalid_argument("the group is placed on another loop"); }
-		auto group = std::make_unique<Group>();
-		group->driver = this; group->id = id; group->fire = &Driver::fired;
+		auto group = row(id);
 		group->timing = options.timing; group->inbox_limit = options.inbox;
 		group->worker = std::make_unique<Worker>(host_, id, std::move(options.configuration), options.admission, options.limits, options.timing, options.scheduling, options.snapshots);
 		if (options.founding) { group->founding = std::make_unique<Membership>(std::move(*options.founding)); }
@@ -292,12 +288,12 @@ public:
 	// voter has matched, as its current leader reports it; absent for a group not open.
 	std::optional<Index> witness_bound(GroupId id) const {
 		auto found = groups_.find(id);
-		if (found == groups_.end()) { return std::nullopt; }
+		if (found == groups_.end() || !found->second->worker) { return std::nullopt; }
 		return found->second->worker->witness_bound();
 	}
 	std::optional<GroupState> state(GroupId id) const {
 		auto found = groups_.find(id);
-		if (found == groups_.end()) { return std::nullopt; }
+		if (found == groups_.end() || !found->second->worker) { return std::nullopt; }
 		const auto& w = *found->second->worker;
 		return GroupState{w.role(), w.term(), w.leader(), w.committed(), w.applied_index(), w.last_index(), w.membership().value_or(Membership{}), w.resting()};
 	}
@@ -453,45 +449,34 @@ public:
 		co_await call;
 		co_return ReadReady{call.waiter.request, *call.waiter.read_index};
 	}
-	task::task<void> close(GroupId id) {
+	task::task<void> close(GroupId id) { return closing(id, false); }
+	// Closes the group as close() does, then deletes what the host keeps of it, closed or released
+	// (Host::delete_group), so a later create starts it empty (docs/DRIVER.md, Leave and rejoin).
+	task::task<void> leave(GroupId id) { return closing(id, true); }
+
+private:
+	template <class S, class T> friend T consensus::run(Driver<S>&, task::blocking_scheduler&, task::task<T>);
+	enum class Holder : std::uint8_t { none, reactor, entry };
+
+	// close and leave. A leave of an id not open gets a row with no Worker, which only deletes.
+	task::task<void> closing(GroupId id, bool leaving) {
 		Call call(*this, Kind::close, {});
 		co_await call.enter();
 		// After shutdown nothing steps the loop: close completes as every other call does.
 		if (stopping_) { call.fail(std::make_exception_ptr(task::cancelled{})); co_await call; co_return; }
 		auto found = groups_.find(id);
-		if (found == groups_.end()) { co_await call.leave(); co_return; }
-		auto& g = *found->second;
-		call.waiter.admitted = true;
-		call.link(g);
-		if (!g.closing) { begin_close(g); }
-		mark_ready(g);
-		co_await call;
-	}
-	// Closes the group as close() does, then deletes its log, checkpoint and image from the host
-	// (Host::delete_group), so a later create starts it empty (docs/DRIVER.md, Leave and rejoin).
-	// not_at_rest when it did not close into the host's table: nothing is deleted.
-	task::task<void> leave(GroupId id) {
-		Call call(*this, Kind::close, {});
-		co_await call.enter();
-		if (stopping_) { call.fail(std::make_exception_ptr(task::cancelled{})); co_await call; co_return; }
-		auto found = groups_.find(id);
 		if (found == groups_.end()) {
-			if (host_.loop(id) != loop_) { call.fail(std::make_exception_ptr(std::invalid_argument("the group is placed on another loop"))); }
-			else if (auto error = remove(id)) { call.fail(std::move(error)); }
-			if (call.failed) { co_await call; } else { co_await call.leave(); }
-			co_return;
+			if (!leaving) { co_await call.leave(); co_return; }
+			if (host_.loop(id) != loop_) { call.fail(std::make_exception_ptr(std::invalid_argument("the group is placed on another loop"))); co_await call; co_return; }
+			found = groups_.emplace(id, row(id)).first;
 		}
 		auto& g = *found->second;
-		call.waiter.admitted = true; call.waiter.leaving = true;
+		call.waiter.admitted = true; call.waiter.leaving = leaving;
 		call.link(g);
 		if (!g.closing) { begin_close(g); }
 		mark_ready(g);
 		co_await call;
 	}
-
-private:
-	template <class S, class T> friend T consensus::run(Driver<S>&, task::blocking_scheduler&, task::task<T>);
-	enum class Holder : std::uint8_t { none, reactor, entry };
 
 	// A group's install state, from its first transfer to its close (docs/DRIVER.md, Install).
 	struct Install {
@@ -669,6 +654,11 @@ private:
 	void on_loop() const {
 		assert((!task::current() || task::current() == scheduler_) && "a Driver's plain calls run on its loop");
 	}
+	std::unique_ptr<Group> row(GroupId id) {
+		auto group = std::make_unique<Group>();
+		group->driver = this; group->id = id; group->fire = &Driver::fired;
+		return group;
+	}
 	Group* live(GroupId id) {
 		auto found = groups_.find(id);
 		return found == groups_.end() ? nullptr : found->second.get();
@@ -841,7 +831,8 @@ private:
 	// any IO to the completion seam, dispatches actions, resolves waiters, and re-arms its
 	// wheel entry at Core's next deadline.
 	void step(Group& g) {
-		if (g.closed || !g.worker) { return; }
+		if (g.closed) { return; }
+		if (!g.worker) { if (!g.watching) { finish_close(g); } return; }  // leave's delete, its Worker gone
 		if (!g.opened) {  // created or recovered by neither call yet: only close moves it
 			if (g.closing) { close_step(g); }
 			return;
@@ -1158,23 +1149,39 @@ private:
 		disarm(g);
 		// The channel goes first, once drained: the closing Worker ended its transfer.
 		if (g.install) { g.install->channel.run_one(tick(g)); g.install.reset(); }
-		g.worker.reset(); g.closed = true;
-		// leave's delete runs here, right after the Store closed into the host's table.
+		g.worker.reset();
+		finish_close(g);
+	}
+	// The close's end, its Worker gone. leave's delete runs here, before anything can reopen the
+	// id; refused while the group's records wait for a turn, it runs again once that turn completes.
+	void finish_close(Group& g) {
 		bool leaving = false;
 		for (auto* x = g.head; x; x = x->next) { leaving |= x->leaving; }
 		const auto left = leaving ? remove(g.id) : nullptr;
+		if (left && !stopping_ && settling(g.id, left)) { watch(g); return; }
+		g.closed = true;
 		for (auto* x = g.head; x;) { auto* next = x->next; complete(g, *x, x->leaving ? left : nullptr); x = next; }
 	}
-	// leave's delete, on the group's loop with no Store holding it: a group closed into the host's
-	// table goes; one the host does not hold (never held, or deleted) needs nothing.
+	// leave's delete, on the group's loop with no Store of this Driver holding it: a closed or
+	// released group goes; one the host does not hold (never held, or deleted) needs nothing. EIO
+	// (the group in doubt, or the loop's turn driver failed) is close_in_doubt.
 	std::exception_ptr remove(GroupId id) noexcept {
 		try {
-			const auto status = host_.status(id);
-			if (status == kronuz::journal::GroupStatus::none) { return nullptr; }
-			if (status != kronuz::journal::GroupStatus::closed) { return std::make_exception_ptr(not_at_rest("consensus: the group did not close into the host's table; nothing was deleted")); }
+			if (host_.status(id) == kronuz::journal::GroupStatus::none) { return nullptr; }
 			host_.delete_group(id);
 			return nullptr;
+		} catch (const std::system_error& e) {
+			if (e.code() == std::errc::io_error) { return std::make_exception_ptr(close_in_doubt(e.what())); }
+			return std::current_exception();
 		} catch (...) { return std::current_exception(); }
+	}
+	// delete_group's EWOULDBLOCK while the group's records are staged or in flight: a turn ends it.
+	// A hold, by a Store outside this Driver, does not: the leave fails with it.
+	bool settling(GroupId id, const std::exception_ptr& error) const {
+		try { std::rethrow_exception(error); }
+		catch (const std::system_error& e) { return e.code() == std::errc::operation_would_block && turns_.staged(id); }
+		catch (...) {}
+		return false;
 	}
 
 	Install& installing(Group& g) {

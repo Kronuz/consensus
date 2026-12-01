@@ -48,6 +48,12 @@ MUTANTS = {
         "\t\t\thost_.delete_group(id);\n",
         "",
     ),
+    # leave() fails with delete_group's EWOULDBLOCK instead of waiting for the staged records'
+    # turn: driver_leave_test busy fails.
+    "leave-no-retry": ("driver.h",
+        "\t\tif (left && !stopping_ && settling(g.id, left)) { watch(g); return; }\n",
+        "",
+    ),
     # A local checkpoint captures none of the retained log above its boundary (msg-1).
     "checkpoint-drops-suffix": ("core.h",
         "\t\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, entries_.size() - first)); }\n",

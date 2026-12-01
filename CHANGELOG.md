@@ -10,7 +10,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
-- `Driver::leave(id)` ([docs/DRIVER.md](docs/DRIVER.md), Leave and rejoin): closes the group as `close` does and then, on its loop in the same step, deletes what the host keeps of it, its log records, checkpoint and image (journal's `Host::delete_group`), so the node rejoins as a new learner incarnation whose `create` starts the group empty. A group that did not close into the host's table (records past its checkpoint, or fenced) fails it with `not_at_rest` and keeps everything; on an id not open it deletes a closed group, and completes for one the host does not hold. A power cut keeps the whole old replica or none (`driver_leave_test`, mutant `leave-skips-delete`).
+- `Driver::leave(id)` ([docs/DRIVER.md](docs/DRIVER.md), Leave and rejoin): closes the group as `close` does and then, on its loop, deletes what the host keeps of it, closed into the table or released, its log records, checkpoint and image (journal's `Host::delete_group`, journal pinned at `cf2bebb`), so the node rejoins as a new learner incarnation whose `create` starts the group empty. While the group's records wait for a turn, the delete waits for that turn; a group in doubt, or a failed turn driver, fails it with `close_in_doubt` until the host reopens. On an id not open it deletes the group the host keeps, and completes for one it does not hold. A power cut keeps the whole old replica or none (`driver_leave_test`, mutants `leave-skips-delete` and `leave-no-retry`).
 
 ## 2026-11-30
 

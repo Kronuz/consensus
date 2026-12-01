@@ -26,11 +26,17 @@
 // incarnation, and node 3 creates the group fresh and catches up. `driver_leave_test [case]`:
 //   log        node 3 catches up from the leader's log, its first range from index 1
 //   snapshot   the leader checkpointed past the log node 3 needs: node 3 installs its image
-//   refused    a leave whose group has records past its checkpoint fails with not_at_rest and
-//              deletes nothing; node 3 recovers intact; leave on an id not open deletes a closed one
-//   crash      node 3's disk loses power at each of its operations through the leave (`crash
-//              STRIDE`: every STRIDE-th): it restarts with the whole old replica or none of it,
-//              then leaves and rejoins (A2)
+//   released   node 3's group has records past its checkpoint: its close releases it, and leave
+//              deletes it all the same; node 3 rejoins by log
+//   not_open   leave on an id not open deletes a closed group, and on one the host does not hold,
+//              nothing
+//   busy       a record of the released group is staged: leave waits for its turn, then deletes
+//   in_doubt   the delete's first commit fails: leave fails with close_in_doubt until a restart,
+//              which finds the group whole or gone; a leave then deletes what is left
+//   crash, crash_released
+//              node 3's disk loses power at each of its operations through the leave of a closed
+//              (a released) group (`crash STRIDE`: every STRIDE-th): it restarts with the whole
+//              old replica or none of it, then leaves and rejoins (A2)
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
@@ -138,7 +144,7 @@ struct Node {
 	std::unique_ptr<j::Host> host;
 	Sink sink;
 	std::unique_ptr<Driver<Sink>> driver;
-	std::unique_ptr<task::cancel_source> stop;
+	std::unique_ptr<task::cancel_source> stop, turns_stop;
 	bool turns_done = true, driver_done = true;
 	std::vector<std::string> applied;
 	std::optional<Index> applying;
@@ -155,7 +161,7 @@ struct Node {
 		if (!budget) { check(false, "node " + std::to_string(id) + "'s loop spins"); std::exit(1); }
 	}
 	void halt() {
-		stop->request(task::cancel_reason::shutdown);
+		stop->request(task::cancel_reason::shutdown); turns_stop->request(task::cancel_reason::shutdown);
 		run();
 		check(turns_done && driver_done, "node " + std::to_string(id) + "'s loop stops");
 		driver.reset(); host.reset();
@@ -167,6 +173,18 @@ struct Node {
 		run();
 		check(closed, "node " + std::to_string(id) + "'s group closes");
 		halt();
+	}
+	// Stops the loop's turn driver, so staged records stay staged; resume_turns runs it again.
+	void pause_turns() {
+		turns_stop->request(task::cancel_reason::shutdown);
+		run();
+		check(turns_done, "node " + std::to_string(id) + "'s turn driver stops");
+	}
+	void resume_turns() {
+		turns_stop = std::make_unique<task::cancel_source>();
+		turns_done = false;
+		task::spawn(task::scheduler_ref::of(scheduler), host->driver(0).run(j::completion_ref::of(io), turns_stop->token()), [this](std::exception_ptr) { turns_done = true; });
+		run();
 	}
 	std::optional<Driver<Sink>::GroupState> state() const { return driver ? driver->state(group) : std::nullopt; }
 	j::GroupStatus status() const { return host->status(group); }
@@ -342,11 +360,9 @@ void Node::boot(Cluster& c, std::uint64_t now) {
 	scheduler.advance(now * ms - std::min(now * ms, scheduler.now()));
 	driver = std::make_unique<Driver<Sink>>(Seams{task::scheduler_ref::of(scheduler), j::completion_ref::of(io), *host, 0, 31 + id}, sink);
 	stop = std::make_unique<task::cancel_source>();
-	turns_done = driver_done = false;
-	auto ref = task::scheduler_ref::of(scheduler);
-	task::spawn(ref, host->driver(0).run(j::completion_ref::of(io), stop->token()), [this](std::exception_ptr) { turns_done = true; });
-	task::spawn(ref, driver->run(stop->token()), [this](std::exception_ptr) { driver_done = true; });
-	run();
+	driver_done = false;
+	task::spawn(task::scheduler_ref::of(scheduler), driver->run(stop->token()), [this](std::exception_ptr) { driver_done = true; });
+	resume_turns();
 }
 
 void Sink::operator()(GroupId, Send s) { cluster->network.push_back({node->incarnation, s.peer, std::move(s.message)}); }
@@ -397,40 +413,119 @@ void by_snapshot() {
 	check(three.activations == 1 && three.first > 1, "node 3 caught up by the leader's image, then its log: first range " + std::to_string(three.first));
 }
 
-// A leave that cannot close into the table deletes nothing; the replica recovers intact. Leave on
-// an id not open deletes a closed group, and on one the host does not hold, nothing.
-void refused() {
+template <class E> bool is(std::exception_ptr error) {
+	try { if (error) { std::rethrow_exception(error); } } catch (const E&) { return true; } catch (...) {}
+	return false;
+}
+
+// Node 3 checkpoints, then takes the commands and the removal of remove_three: its group's records
+// pass its checkpoint, so a close releases it rather than closing it into the host's table.
+void remove_past_checkpoint(Cluster& c) {
+	c.commit("early");
+	check(c.checkpoint(c.nodes.at(3)), "node 3 checkpoints");
+	c.remove_three();
+}
+
+// A1: leave deletes a released group: node 3 rejoins fresh by log, from index 1.
+void released() {
+	Cluster c;
+	remove_past_checkpoint(c);
+	auto& three = c.nodes.at(3);
+	const auto before = three.applied;
+	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::stored, "node 3's close releases its group");
+	check(!c.recover(three), "node 3 recovers its released group");
+	c.until([&] { return three.applied.size() >= before.size(); }, 100);
+	check(!three.restored.empty() && three.restored.size() < before.size() && three.applied == before, "node 3 holds its image and the records past it: " + std::to_string(three.restored.size()) + " and " + std::to_string(three.applied.size()) + " of " + std::to_string(before.size()));
+	const auto error = three.call(three.driver->leave(group));
+	check(!error, "node 3 leaves its released group: " + what(error));
+	check(!three.state() && three.driver->groups() == 0, "the Driver holds no row of the group");
+	c.rejoin();
+	check(three.first == 1 && three.activations == 0, "node 3 caught up by log from index 1, with no image: first " + std::to_string(three.first));
+}
+
+// Leave on an id not open deletes a closed group, and on one the host does not hold, nothing.
+void not_open() {
 	Cluster c;
 	c.remove_three();
 	auto& three = c.nodes.at(3);
-	const auto before = three.applied;
-	auto error = three.call(three.driver->leave(group));  // records past any checkpoint
-	check(error && what(error).find("did not close") != std::string::npos, "a leave with records past the checkpoint fails with not_at_rest: " + what(error));
-	try { if (error) { std::rethrow_exception(error); } } catch (const not_at_rest&) {} catch (...) { check(false, "the error is not_at_rest"); }
-	check(three.status() != j::GroupStatus::none, "the host keeps the group");
-	check(!c.recover(three) && three.state() && three.state()->last >= before.size(), "node 3 recovers its log intact");
-	c.until([&] { return three.applied.size() >= before.size(); }, 100);
-	check(three.applied == before, "node 3 applies its log again: " + std::to_string(three.applied.size()) + " of " + std::to_string(before.size()));
 	check(c.checkpoint(three), "node 3 checkpoints");
 	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::closed, "node 3 closes into its host's table");
 	const auto files = three.files();
 	check(files > 0, "the closed group keeps its checkpoint's artifacts: " + std::to_string(files));
-	error = three.call(three.driver->leave(group));
+	const auto error = three.call(three.driver->leave(group));
 	check(!error && three.status() == j::GroupStatus::none && three.files() == 0, "leave on an id not open deletes the closed group: " + what(error));
 	check(!three.call(three.driver->leave(group)), "leave on an id the host does not hold completes");
+	check(three.driver->groups() == 0, "the Driver holds no row of the group");
+	c.rejoin();
+}
+
+// EWOULDBLOCK: a record of the released group is staged, so the delete is refused until its turn
+// completes; leave waits for that turn, deleting nothing, then deletes the group.
+void busy() {
+	Cluster c;
+	remove_past_checkpoint(c);
+	auto& three = c.nodes.at(3);
+	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::stored, "node 3's close releases its group");
+	three.pause_turns();
+	auto& turns = three.host->driver(0);
+	turns.stage(j::TurnRecord{group, turns.sequence(group) + 1, j::TurnRecordKind::Batch, "staged"});
+	bool done = false; std::exception_ptr error;
+	task::spawn(task::scheduler_ref::of(three.scheduler), three.driver->leave(group), [&](std::exception_ptr e) { done = true; error = e; });
+	three.run();
+	check(!done && turns.staged(group) && three.status() == j::GroupStatus::stored && three.driver->groups() == 1, "the leave waits for the staged record's turn and deletes nothing");
+	three.resume_turns();
+	check(done && !error, "the leave completes once the turn does: " + what(error));
+	check(!turns.staged(group) && three.status() == j::GroupStatus::none && three.files() == 0, "the leave deleted the group");
+	check(three.driver->groups() == 0, "the Driver holds no row of the group");
+	c.rejoin();
+}
+
+// EIO: the delete's first commit fails at its directory sync, so the group is in doubt: leave
+// fails with close_in_doubt, again until the host reopens. A clean restart finds the group whole
+// or gone; whole, it recovers intact and leaves.
+void in_doubt() {
+	Cluster c;
+	remove_past_checkpoint(c);
+	auto& three = c.nodes.at(3);
+	const auto before = three.applied;
+	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::stored, "node 3's close releases its group");
+	three.disk.add_fault(fl::fault{fl::op::sync_directory, 1, EIO, false});
+	auto error = three.call(three.driver->leave(group));
+	three.disk.clear_faults();
+	check(is<close_in_doubt>(error), "the leave whose commit fails ends with close_in_doubt: " + what(error));
+	const auto mutations = three.disk.mutations();
+	error = three.call(three.driver->leave(group));
+	check(is<close_in_doubt>(error) && three.disk.mutations() == mutations, "a second leave ends with close_in_doubt and writes nothing: " + what(error));
+	check(three.driver->groups() == 0, "the Driver holds no row of the group");
+	c.reboot(three, false);
+	const auto status = three.status();
+	if (status == j::GroupStatus::none) {
+		check(three.files() == 0, "a group gone leaves no file");
+	} else {
+		check(status == j::GroupStatus::stored, "a group whole is released: " + std::to_string(int(status)));
+		check(!c.recover(three), "node 3 recovers its whole group");
+		c.until([&] { return three.applied.size() >= before.size(); }, 100);
+		check(three.applied == before, "node 3 holds every record: " + std::to_string(three.applied.size()) + " of " + std::to_string(before.size()));
+		error = three.call(three.driver->leave(group));
+		check(!error, "node 3 leaves after the restart: " + what(error));
+	}
+	std::cerr << "in_doubt: the restart finds the group " << (status == j::GroupStatus::none ? "gone" : "whole") << '\n';
 	c.rejoin();
 }
 
 // A2: node 3's disk fails at its k-th operation from the leave's start, for every k through the
-// whole leave (or every stride-th); it restarts with the whole old replica or none of it.
+// whole leave (or every stride-th); it restarts with the whole old replica or none of it. A closed
+// replica checkpointed through its last record; a released one has records past its checkpoint.
 std::uint64_t stride = 1;
-void crash() {
+void crash(bool released) {
+	auto setup = [released](Cluster& c) {
+		if (released) { remove_past_checkpoint(c); } else { c.remove_three(); check(c.checkpoint(c.nodes.at(3)), "node 3 checkpoints"); }
+	};
 	std::uint64_t span = 0;
 	{
 		Cluster c;
-		c.remove_three();
+		setup(c);
 		auto& three = c.nodes.at(3);
-		check(c.checkpoint(three), "node 3 checkpoints");
 		const auto from = three.disk.mutations();
 		check(!three.call(three.driver->leave(group)), "the uncut leave");
 		span = three.disk.mutations() - from;
@@ -438,9 +533,8 @@ void crash() {
 	std::uint64_t cuts = 0, old_replica = 0, none = 0, closed = 0;
 	for (std::uint64_t k = 1; k <= span && !failures; k += stride) {
 		Cluster c;
-		c.remove_three();
+		setup(c);
 		auto& three = c.nodes.at(3);
-		check(c.checkpoint(three), "node 3 checkpoints");
 		const auto before = three.applied;
 		three.cut_at(k);
 		bool done = false;
@@ -455,23 +549,34 @@ void crash() {
 			check(three.files() == 0, at + " leaves no file of the deleted group");
 		} else {
 			++old_replica; closed += status == j::GroupStatus::closed;
-			check(status == j::GroupStatus::closed || status == j::GroupStatus::stored, at + " keeps the group closed or stored, not " + std::to_string(int(status)));
+			check(released ? status == j::GroupStatus::stored : (status == j::GroupStatus::closed || status == j::GroupStatus::stored), at + " keeps the group " + (released ? "released" : "closed or stored") + ", not " + std::to_string(int(status)));
 			const auto recovered = c.recover(three);
-			check(!recovered && three.restored == before, at + " recovers the whole old replica: " + std::to_string(three.restored.size()) + " of " + std::to_string(before.size()) + " entries, " + what(recovered));
+			check(!recovered, at + " recovers the old replica: " + what(recovered));
+			if (released) {
+				c.until([&] { return three.applied.size() >= before.size(); }, 100);
+				check(!three.restored.empty() && three.restored.size() < before.size() && three.applied == before, at + " recovers the whole old replica, its image and every record past it: " + std::to_string(three.applied.size()) + " of " + std::to_string(before.size()));
+			} else {
+				check(three.restored == before, at + " recovers the whole old replica: " + std::to_string(three.restored.size()) + " of " + std::to_string(before.size()) + " entries");
+			}
 			const auto again = three.call(three.driver->leave(group));
 			check(!again, at + ": the old replica leaves: " + what(again));
 		}
 		c.rejoin();
 	}
-	check(cuts > 0 && old_replica > 0 && none > 0 && closed > 0, "cuts land before the close, between the close and the delete, and after the delete");
-	std::cerr << "crash: " << span << " operations, " << cuts << " cuts: " << old_replica << " old replicas (" << closed << " closed), " << none << " deleted\n";
+	check(cuts > 0 && old_replica > 0 && none > 0, "cuts land before the delete and after it");
+	if (!released) { check(closed > 0, "cuts land between the close and the delete"); }
+	std::cerr << (released ? "crash_released: " : "crash: ") << span << " operations, " << cuts << " cuts: " << old_replica << " old replicas (" << closed << " closed), " << none << " deleted\n";
 }
 
 const std::map<std::string, void (*)()> cases{
 	{"log", &by_log},
 	{"snapshot", &by_snapshot},
-	{"refused", &refused},
-	{"crash", &crash},
+	{"released", &released},
+	{"not_open", &not_open},
+	{"busy", &busy},
+	{"in_doubt", &in_doubt},
+	{"crash", [] { crash(false); }},
+	{"crash_released", [] { crash(true); }},
 };
 
 }  // namespace

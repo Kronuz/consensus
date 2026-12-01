@@ -71,11 +71,11 @@ Events (each runs on the loop named; nothing crosses loops but a post):
 A host constructs `HostTransport(loops, bulk, ...)`; an empty `bulk` is refused, so every host
 runs Bulk off its group loops.
 
-`rpc_host_test bulk-loops` checks these tables row by row as values (rpc-lane.md's `rpc_host_test` table): which
-loop each end's links, a call's events, the handler and the reader run on; a call outstanding
-when the peer stops; node gone on group loops only; `remove_node` mid fetch and then
-`admit_node`; group frames
-re-queued after a Bulk link ends; `stop()` and `drain()` while a bulk loop is held in a send.
+`rpc_host_test bulk-loops` checks these tables row by row as values (rpc-lane.md's
+`rpc_host_test` table): which loop each end's links, a call's events, the handler and the reader
+run on; a call outstanding when the peer stops; node gone on group loops only; `remove_node` mid
+fetch and then `admit_node`; group frames re-queued after a Bulk link ends; `stop()` and
+`drain()` while a bulk loop is held in a send.
 `rpc_host_test fetch-stall` holds one Bulk record 3 s inside `SSL_write` and heartbeats keep
 their bound; with Bulk back on the group loop (mutant `bulk-on-group-loops`) they do not.
 

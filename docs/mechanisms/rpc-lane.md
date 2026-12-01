@@ -170,7 +170,7 @@ within `fetch_deadline`.
 |---|---|
 | The peer is silent for `dead_after`, a write is stuck, a socket or TLS failure, the peer's process is gone, a frame breaks a rule, a new Bulk connection replaces it, or a `reload` whose CAs no longer verify the peer's chain | asked again: the second table (`fetches_asked_again` counts it) |
 | This host drains past `drain_deadline` | `connection_aborted` at `drain_deadline`; not asked again |
-| `remove_node` | `connection_aborted` at once; not asked again |
+| `remove_node` | `connection_aborted` at once; not asked again unless an `admit_node` follows |
 | `stop()` | `connection_aborted` at once; not asked again (a first ask still waiting for its connection ends `not_connected`) |
 | The fetcher's oversize refusal | not an end: a `Cancel` of that call alone, `message_size` |
 | The second connection ends too | `connection_aborted` at its end |

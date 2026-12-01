@@ -43,6 +43,10 @@ every Control link there, so heartbeats stop. On a bulk loop it holds only Bulk:
 transfers wait, consensus does not. The fetch reader runs on the bulk loop too, so a reader that
 reads from disk holds Bulk, never a group.
 
+Measured (rpc_host_test `fetch-stall`: a fetch reply's send held 3 s in `SSL_write` beside group
+uploads, heartbeats every 100 ms, a 1,001 ms bound): with fetch replies on the group loops the
+longest heartbeat gap was 3,042-3,053 ms; on bulk loops it is 102-109 ms.
+
 What runs where:
 
 | Work | Loop |

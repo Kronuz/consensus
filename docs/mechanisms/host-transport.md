@@ -24,6 +24,51 @@ change loops while nothing waits on them) and the hellos and the tie-break run t
 (`Links::adopt`). The peer's `Links` counts the move from the moment it is posted, so it is
 not `drained()` while one is on its way.
 
+### Bulk loops: what a kernel wait on a bulk send can hold
+
+A host also runs B bulk loops (B >= 1) that carry no group. A peer node's Control connection
+runs on its group loop, `loop_of_node(node)`; its Bulk connection on its bulk loop,
+`bulk_loop_of_node(node)` = L + `(slot x B) >> 12`. Indexes 0..L-1 are group loops and L..L+B-1
+bulk loops wherever a loop index is taken (`stats`, `link_stats`, `lane_stats`, `drained`,
+`lanes_drained`); `loops()` is L, what groups place by.
+
+Why: a send can wait in the kernel whatever the socket's mode. On macOS, `sosend` allocates its
+16 KB clusters with `M_WAIT`, so a non-blocking `sendto` sleeps while the pool grows: 3.5 s on
+macos-15-intel CI (consensus-macos-x86-loop-kernel-wait, spindump in `__sendto <
+SSL_write < Connection::flush`). Bulk carries the large sends (fetch replies, snapshot
+transfers, the RPC lane's 64 KiB chunks). On a group loop such a wait holds every group there and
+every Control link there, so heartbeats stop. On a bulk loop it holds only Bulk: fetches and
+transfers wait, consensus does not. The fetch reader runs on the bulk loop too, so a reader that
+reads from disk holds Bulk, never a group.
+
+What runs where:
+
+| Work | Loop |
+|---|---|
+| a group, its journal turn, `Deliver`, `on_peer_limits`, `on_node_gone` | its group loop |
+| a node's Control link: hellos, reads, writes, keepalive, `dead_after` | `loop_of_node(node)` |
+| a node's Bulk link, its call table (`call`, `fetch`, `hold`, `handle`'s events), the fetch reader and reply | `bulk_loop_of_node(node)` |
+| a group's frame for Bulk (`send(loop, Bulk, ...)`) | queued on its group loop, posted once per flush to the Bulk link's loop |
+| a Bulk frame for a group | read on the bulk loop, batched and posted to the group loop; its credit posted back |
+| accepting | loop 0 reads the TLS handshake and the hello, then moves the connection to its lane's loop |
+
+Events (each runs on the loop named; nothing crosses loops but a post):
+
+| Event | Group loop of the node | Bulk loop of the node |
+|---|---|---|
+| `admit_node(node, address, pin)` (on `loop_of_node`) | pin and route | route, posted |
+| `remove_node(node)` (on `loop_of_node`) | pin gone, Control aborts | posted: route gone, Bulk aborts, its calls end `not_connected` or `connection_aborted` |
+| accept of a Control hello | adopt and tie-break here | - |
+| accept of a Bulk hello | - | adopt and tie-break here |
+| dial | Control, when a group frame waits | Bulk, when a call, a hold or a group frame waits |
+| Control link ends (not at `stop()`) | `on_node_gone` on every group loop | - |
+| Bulk link ends | - | its calls asked again or ended (rpc-lane.md), group frames re-queued |
+| `reload(tls)`, `boot(id, directory)` | posted to every loop | posted to every loop |
+| `drain()`, `stop()` | posted to every loop | posted to every loop |
+
+A host constructs `HostTransport(loops, bulk, ...)`; an empty `bulk` is refused, so every host
+runs Bulk off its group loops.
+
 ## Frames
 
 Every frame on a host connection starts with its kind:

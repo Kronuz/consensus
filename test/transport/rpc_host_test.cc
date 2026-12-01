@@ -1577,10 +1577,11 @@ bool removed_mid_fetch() {
 	return ok;
 }
 
-// remove_node(2) and admit_node(2) on host 1's Control loop while its bulk loop is busy, then a
-// call: the bulk loop runs the remove, the admit's route and the call back to back, before its
-// aborted link's end, and the call still dials a new link and completes, as a call does after a
-// remove and an admit on one loop.
+// remove_node(2) and admit_node(2) at its pin on host 1's Control loop while its bulk loop is
+// busy, then a call: the bulk loop runs the remove, the admit's route and the call back to back,
+// before its aborted link's end, and the call still dials a new link and completes, as a call
+// does after a remove and an admit on one loop. Without the pin node 2 stays unpinned (pins
+// policy, NodePins::admit) and no link of it is ever reserved.
 bool readmitted() {
 	Host one(1, 2), two(2, 2);
 	Server server;
@@ -1597,7 +1598,7 @@ bool readmitted() {
 	const auto address = addresses({&two}).at(2);
 	one.control(2, [&] {
 		one.transport->remove_node(2);
-		one.transport->admit_node(2, address);
+		one.transport->admit_node(2, address, pin_of("two"));
 		return 0;
 	});
 	auto again = call_of(one, 2, echo, "again", 10s);

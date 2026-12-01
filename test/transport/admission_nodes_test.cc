@@ -635,8 +635,15 @@ void redial_case() {
 // the link node 2 started at its reply ends with node 1's refusal, and so does the call node 2
 // bound to it; node 2 as boot B then links. Node 3's hello names directory version 8 while node
 // 1 holds 5: node 1 fetches, finds boot D admitted, and links.
+//
+// Node 2 hears a refusal only through its own dial, so its call goes first, alone: a call node 2
+// binds to a link node 1's dial started at node 2's reply ends with that link and is not sent
+// again, and node 2 then dials nothing (hello.md). `crossed` is the other order, node 1's dial
+// landing first and held: node 2 hears nothing, node 1's refused dials stop with its call, and
+// the rest of the case links as in any order. `hears` expects the hearing there as well, which
+// the contract refuses: the old test's check, kept for a job that must fail.
 constexpr std::uint32_t duplicate = 1;
-void boot_case() {
+void boot_case(bool crossed, bool hears) {
 	const auto boot = [](char c) {
 		Identity id{};
 		id.fill(c);
@@ -690,8 +697,27 @@ void boot_case() {
 	one.start();
 	two.start();
 	pair(one, two);
-	auto c = two.call(1, echo, "a copy", 1500ms);
-	auto d = one.call(2, echo, "a copy", 1500ms);
+	// A call is bound to its connection: one node 2 places on the link node 1's held check is
+	// about to refuse ends with that link, at once, and is not sent again (rpc-lane.md).
+	const auto linked_here = [&] {
+		return two.at(1, [&] { return two.transport->linked(two.transport->loop_of_node(1), 1, LinkLane::Bulk); });
+	};
+	std::shared_ptr<Seen> c, d;
+	if (crossed) {
+		gate = true;
+		d = one.call(2, echo, "a copy", 1500ms);
+		check(until([&] { return holding.load() && linked_here(); }, 4000ms), "node 1's dial lands first, held in its check");
+		c = two.call(1, echo, "a copy", 1500ms);  // binds to that link
+		gate = false;
+		released = true;
+		check(until([&] { return c->done.load(); }, 4000ms), "node 2's call ends with the link node 1 refuses");
+		holding = false;
+		released = false;
+	} else {
+		c = two.call(1, echo, "a copy", 1500ms);
+		check(until([&] { return c->done.load(); }, 4000ms), "node 2's call to a node that refuses its boot ends");
+		d = one.call(2, echo, "a copy", 1500ms);
+	}
 	check(until([&] { return c->done.load() && d->done.load(); }, 4000ms) && c->status.outcome != rpc::Outcome::ok &&
 			  d->status.outcome != rpc::Outcome::ok,
 		  "a boot the directory did not admit neither calls nor answers");
@@ -702,23 +728,50 @@ void boot_case() {
 		return sum;
 	};
 	bool named = false;
+	std::size_t refusals = 0;
 	{
 		std::lock_guard hold(heard_mutex);
+		refusals = heard.size();
 		for (auto [peer, reason] : heard)
 			named |= peer == 1 && reason == duplicate;
 	}
-	std::printf("  node 1 refused %llu hellos; node 2 heard %zu refusals\n", (unsigned long long)refused_here(), heard.size());
+	std::printf("  node 1 refused %llu hellos; node 2 heard %zu refusals\n", (unsigned long long)refused_here(), refusals);
+	for (auto *h : {&one, &two}) {
+		LinkStats sum{};
+		for (std::uint32_t k = 0; k != h->loops.size(); ++k) {
+			const auto s = h->loops[k]->at([&] { return h->transport->link_stats(k); });
+			sum.established += s.established;
+			sum.refused += s.refused;
+			sum.abandoned += s.abandoned;
+			sum.boot_refused += s.boot_refused;
+		}
+		std::printf("  node %llu: established %llu refused %llu abandoned %llu boot_refused %llu\n", (unsigned long long)h->node,
+					(unsigned long long)sum.established, (unsigned long long)sum.refused, (unsigned long long)sum.abandoned,
+					(unsigned long long)sum.boot_refused);
+	}
 	// Node 2 has no check of its own: it starts node 1's dial at its reply, which node 1 then
 	// closes on reading node 2's boot.
 	check(!one.established(), "node 1 links to node 2 neither way");
-	check(named, "node 2 hears node 1's refusal and its reason: duplicate");
-	// A call is bound to its connection: one node 2 places on the link node 1's held check is
-	// about to refuse ends with that link, at once, and is not sent again (rpc-lane.md).
+	if (crossed && !hears)
+		check(!refusals, "node 2 hears nothing of a refusal on a dial it did not make");
+	else
+		check(named, "node 2 hears node 1's refusal and its reason: duplicate");
+	// A redial in flight when its call ended still finishes (and is refused); none starts after,
+	// since nothing waits for one: the count settles, then holds.
+	const auto ended = refused_here();
+	auto settled = ended;
+	for (auto since = steady::now(), limit = since + 3000ms; steady::now() - since < 150ms && steady::now() < limit;) {
+		std::this_thread::sleep_for(10ms);
+		if (const auto now = refused_here(); now != settled) {
+			settled = now;
+			since = steady::now();
+		}
+	}
+	std::this_thread::sleep_for(300ms);  // six redial spacings
+	std::printf("  %llu refusals after the calls ended\n", (unsigned long long)(settled - ended));
+	check(refused_here() == settled, "node 1's refused dials stop with the calls that wanted them");
 	gate = true;
 	auto e = one.call(2, echo, "dialed across the change", 6000ms);
-	const auto linked_here = [&] {
-		return two.at(1, [&] { return two.transport->linked(two.transport->loop_of_node(1), 1, LinkLane::Bulk); });
-	};
 	check(until([&] { return holding.load() && linked_here(); }, 4000ms),
 		  "node 1's dial holds its check of boot C on a link node 2 started at its reply");
 	two.transport->boot(boot('B'), 5);
@@ -743,6 +796,13 @@ void boot_case() {
 	one.stop();
 	two.stop();
 	three.stop();
+}
+
+// Both orders in turn; `only_crossed` runs the crossed one alone.
+void boot_cases(bool only_crossed, bool hears) {
+	if (!only_crossed)
+		boot_case(false, false);
+	boot_case(true, hears);
 }
 
 // An expired certificate is refused on the shared port, by accept and by dial, before any hello.
@@ -1432,7 +1492,7 @@ int main(int argc, char **argv) {
 	}
 	fixture = argv[1];
 	const std::string which = argv[2];
-	by_ca = argc < 4 || std::string(argv[3]) == "ca";
+	by_ca = argc < 4 || std::string(argv[3]) == "ca" || std::string(argv[3]) == "crossed";
 	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged";
 	std::printf("%s (%s)\n", which.c_str(), one_policy || by_ca ? "cluster CA" : "pre-approved pins");
 	watchdog(120s);
@@ -1459,7 +1519,7 @@ int main(int argc, char **argv) {
 	else if (which == "flood")
 		flood_case();
 	else if (which == "boot")
-		boot_case();
+		boot_cases(argc > 3 && std::string(argv[3]) == "crossed", argc > 4 && std::string(argv[4]) == "hears");
 	else if (which == "redial")
 		redial_case();
 	else if (which == "forged")

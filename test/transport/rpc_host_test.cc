@@ -1808,7 +1808,7 @@ bool reader() {
 
 int main(int argc, char **argv) {
 	if (argc != 3 && argc != 4) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|reader|stop-drain\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|reader|stop-drain\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE

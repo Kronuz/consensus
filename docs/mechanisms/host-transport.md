@@ -9,24 +9,26 @@ it queues. `Peers` stays beside it until worker-pump-removal deletes that.
 
 ## Placement
 
-A host runs L loops. A group runs on loop `(slot x L) >> 12`, `slot` being its id hashed into
-4,096 slots (journal's `host_detail::slot`, the one the journal host places its turn logs by),
-and a peer node's connections run on the loop its node id places on by the same rule. Each
-loop has its own `Links`, which holds the connections of the peers placed on it. Nothing is
-looked up: both placements are arithmetic on the id. So a group shares its loop with some
-peers' links by design, and its journal syncs off the loop (docs/DRIVER.md, Where syncs run):
-a sync on the loop would hold those links.
+A host runs L group loops and B bulk loops. A group runs on group loop `(slot x L) >> 12`,
+`slot` being its id hashed into 4,096 slots (journal's `host_detail::slot`, the one the journal
+host places its turn logs by), and a peer node's Control connection runs on the group loop its
+node id places on by the same rule; its Bulk connection runs on a bulk loop (below). Each loop
+has its own `Links`, which holds the connections placed on it. Nothing is looked up: every
+placement is arithmetic on the id. So a group shares its loop with some peers' Control links by
+design, and its journal syncs off the loop (docs/DRIVER.md, Where syncs run): a sync on the loop
+would hold those links.
 
-A dial starts on the peer's loop, so a dialed connection is born there. An accept arrives on
-loop 0's listener before the peer is known; once its TLS handshake authenticates the peer, the
-connection moves to the peer's loop (`Connection::rehome`: the descriptor and its SSL state
-change loops while nothing waits on them) and the hellos and the tie-break run there
-(`Links::adopt`). The peer's `Links` counts the move from the moment it is posted, so it is
-not `drained()` while one is on its way.
+A dial starts on its connection's loop, so a dialed connection is born there. An accept arrives
+on loop 0's listener before the peer is known; loop 0 runs its TLS handshake, which
+authenticates the peer, and reads its hello, which names the lane. The connection then moves to
+that lane's loop (`Connection::rehome`: the descriptor and its SSL state change loops while
+nothing waits on them), where the tie-break and the reply run (`Links::adopt`). The receiving
+`Links` counts the move from the moment it is posted, so it is not `drained()` while one is on
+its way.
 
 ### Bulk loops: what a kernel wait on a bulk send can hold
 
-A host also runs B bulk loops (B >= 1) that carry no group. A peer node's Control connection
+A host runs B bulk loops (B >= 1) that carry no group. A peer node's Control connection
 runs on its group loop, `loop_of_node(node)`; its Bulk connection on its bulk loop,
 `bulk_loop_of_node(node)` = L + `(slot x B) >> 12`. Indexes 0..L-1 are group loops and L..L+B-1
 bulk loops wherever a loop index is taken (`stats`, `link_stats`, `lane_stats`, `drained`,

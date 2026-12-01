@@ -1001,7 +1001,7 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 		return got;
 	};
 	// Uploads start 200 ms before the fetch, heartbeats throughout. With a stall the uploads stop
-	// at 256 MiB in total, so they stay finite: the uploader shares host 2's Control loop and,
+	// at 256 MiB, as a group's window bounds them: the uploader shares host 2's Control loop and,
 	// no longer held by the stall, would otherwise queue a burst every 200 ms for the whole fetch.
 	const auto start = steady::now();
 	std::shared_ptr<Got> big;

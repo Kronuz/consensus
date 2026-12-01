@@ -77,6 +77,8 @@ MUTANTS = {
     # rpc_host_test bulk-loops placement: an accepted Bulk connection stays on the node's group loop
     "accept-by-node": [(HOST, "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };",
                         "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane) { return loops_[loop_of_node(node)].links.get(); };")],
+    # rpc_host_test bulk-loops readmitted: remove_node leaves the call table on the aborted Bulk link until it ends
+    "remove-table-late": [(HOST, "\t\t\t\tclose_rpc(it->second);  // now, so a call posted before the aborted link ends dials anew\n", "")],
     # rpc_host_test bulk-loops remove-node: remove_node leaves the bulk loop's route, Bulk link and calls
     "remove-control-only": [(HOST, "\t\t\tthere.links->unroute(node);\n", "")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE

@@ -59,7 +59,7 @@ Events (each runs on the loop named; nothing crosses loops but a post):
 | Event | Group loop of the node | Bulk loop of the node |
 |---|---|---|
 | `admit_node(node, address, pin)` (on `loop_of_node`) | pin and route | route, posted |
-| `remove_node(node)` (on `loop_of_node`) | pin gone, Control aborts | posted: route gone, Bulk aborts, its calls end `not_connected` or `connection_aborted` |
+| `remove_node(node)` (on `loop_of_node`) | pin gone, Control aborts | posted: route gone, Bulk aborts, its call table closes at once (its calls end `not_connected` or `connection_aborted`), so a call after an `admit_node` dials anew |
 | accept of a Control hello | adopt and tie-break here | - |
 | accept of a Bulk hello | - | adopt and tie-break here |
 | dial | Control, when a group frame waits | Bulk, when a call, a hold or a group frame waits |
@@ -73,7 +73,8 @@ runs Bulk off its group loops.
 
 `rpc_host_test bulk-loops` checks these tables row by row as values (rpc-lane.md's `rpc_host_test` table): which
 loop each end's links, a call's events, the handler and the reader run on; a call outstanding
-when the peer stops; node gone on group loops only; `remove_node` mid fetch; group frames
+when the peer stops; node gone on group loops only; `remove_node` mid fetch and then
+`admit_node`; group frames
 re-queued after a Bulk link ends; `stop()` and `drain()` while a bulk loop is held in a send.
 `rpc_host_test fetch-stall` holds one Bulk record 3 s inside `SSL_write` and heartbeats keep
 their bound; with Bulk back on the group loop (mutant `bulk-on-group-loops`) they do not.

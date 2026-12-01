@@ -514,8 +514,10 @@ class HostTransport {
 		on(bulk_loop_of_node(node), [this, node] {
 			auto &there = loops_[bulk_loop_of_node(node)];
 			there.links->unroute(node);
-			if (auto it = there.rpc.find(node); it != there.rpc.end())
+			if (auto it = there.rpc.find(node); it != there.rpc.end()) {
+				close_rpc(it->second);  // now, so a call posted before the aborted link ends dials anew
 				fail(it->second, rpc::Outcome::not_connected);
+			}
 		});
 	}
 

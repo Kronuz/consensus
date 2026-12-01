@@ -113,12 +113,15 @@ constexpr std::uint32_t image_format = 5;
 // SIM_DRIVER_PIPELINE=N fixes every seed at depth N; otherwise the seeds cycle through depth 1,
 // depth 4 under a window and frame cap that bind (4 x 2 KiB frames against 16 KiB), depth 16
 // and depth 4. A pipelined seed's followers hold appends that arrive while a batch persists,
-// except the last cycle's.
-struct Replication { Flow flow; bool follower_batching; };
+// except the last cycle's. Above depth 1, SIM_DRIVER_PIPELINE also bursts: every 32nd proposal
+// brings 3N more to the same leader, and odd seeds frame one entry per append, so a group fills
+// N proposals and N appends in flight.
+struct Replication { Flow flow; bool follower_batching; std::uint32_t burst = 0; };
 Replication replication_for(std::uint64_t seed) {
 	if (const auto* depth = std::getenv("SIM_DRIVER_PIPELINE")) {
 		const auto pipeline = std::uint32_t(std::strtoul(depth, nullptr, 10));
-		return {Flow{pipeline, 4u << 20, 0}, pipeline > 1};
+		if (pipeline == 1) { return {Flow{1, 4u << 20, 0}, false}; }
+		return {Flow{pipeline, 4u << 20, seed % 2 ? std::size_t{1} : 0}, true, 3 * pipeline};
 	}
 	switch (seed % 4) {
 	case 0: return {Flow{1, 4u << 20, 0}, false};
@@ -760,6 +763,9 @@ private:
 		if (!n.up) { return; }
 		++proposals;
 		start_propose(n, g, "c" + std::to_string(++commands_));
+		if (replication_.burst && commands_ % 32 == 0) {
+			for (std::uint32_t k = 0; k < replication_.burst && n.up; ++k) { ++proposals; start_propose(n, g, "c" + std::to_string(++commands_)); }
+		}
 	}
 	void await_commit(Node& n, GroupId g) {
 		if (!n.up) { return; }
@@ -885,6 +891,12 @@ private:
 		return true;
 	}
 	// Each completed call against its group's one committed sequence.
+	const std::set<std::string>& committed_payloads(GroupId g) {
+		auto [at, fresh] = payloads_.try_emplace(g);
+		if (fresh) { for (const auto& [index, e] : sequences_[g]) { at->second.emplace(e.payload.begin(), e.payload.end()); } }
+		return at->second;
+	}
+	std::map<GroupId, std::set<std::string>> payloads_;  // check_final's committed commands, per group
 	void check_final() {
 		calls_.insert(calls_.end(), checked_.begin(), checked_.end());
 		for (const auto& c : calls_) {
@@ -897,6 +909,10 @@ private:
 					if (e == sequence.end() || e->second.term == c->target.term) { fail("committed() superseded though its entry committed with its term"); }
 				}
 				catch (const task::cancelled&) { repairs_cancelled += c->kind == Call::repair; }
+				catch (const rejected&) {
+					// A refused proposal (staged ones refused at a step-down included) never commits; "healed" repeats.
+					if (c->kind == Call::propose && c->command != "healed" && committed_payloads(c->group).count(c->command)) { fail("a proposal refused with rejected committed: " + c->command); }
+				}
 				catch (const std::exception&) { refused += c->kind == Call::repair; }
 				continue;
 			}

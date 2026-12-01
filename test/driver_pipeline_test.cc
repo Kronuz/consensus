@@ -24,7 +24,7 @@
 // .pipeline) keeps up to N proposals accepted and not yet placed, the staged ones persisted with
 // the leader's next batch. On an inline_scheduler with every turn held, each case completes one
 // IO primitive at a time and checks the bound after each.
-//   driver_pipeline_test [lone|three|waits|depth_one]  the cases (none: all)
+//   driver_pipeline_test [lone|three|waits|depth_one|staged]  the cases (none: all)
 //   driver_pipeline_test bench DIR DEPTH SECONDS BYTES PROPOSERS
 //     three nodes on loop threads over real files (fdatasync), one group; commits per second
 //     at the leader with PROPOSERS callers each proposing and awaiting its commit in turn.
@@ -34,6 +34,7 @@
 #include "completion/asio_completion.h"
 #include "completion/native_completion.h"
 #include "completion/posix.h"
+#include <sys/stat.h>
 #endif
 
 #include <algorithm>
@@ -47,6 +48,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -368,6 +370,136 @@ void depth_one() {
 	}
 }
 
+// Proposals staged behind a persisting batch at depth 4 when the group stops leading: a
+// step-down refuses the staged ones NotLeader, and none is ever logged or committed; a lost
+// quorum and a close place them all; a storage fault fails them all. Every call completes once.
+namespace staged_ends {
+
+struct Outcome { std::size_t placed = 0, not_leader = 0, other = 0, pending = 0; };
+
+bool logged(const Core& core, const std::string& command) {
+	for (Index i = core.base_index_ + 1; i <= core.last_index(); ++i) {
+		const auto& e = core.log_entry(i);
+		if (std::string(e.payload.begin(), e.payload.end()) == command) { return true; }
+	}
+	return false;
+}
+bool committed(const Sink& sink, GroupId g, const std::string& command) {
+	for (const auto& [id, c] : sink.committed) {
+		if (id != g) { continue; }
+		for (const auto& e : c.entries) { if (std::string(e.payload.begin(), e.payload.end()) == command) { return true; } }
+	}
+	return false;
+}
+
+Outcome judge(Loop& loop, GroupId g, const std::vector<std::shared_ptr<Proposal>>& calls, const std::vector<std::string>& commands, const std::string& when, bool core_alive) {
+	Outcome o;
+	std::set<Index> indices;
+	for (std::size_t i = 0; i < calls.size(); ++i) {
+		const auto& c = calls[i];
+		if (!c->done) { ++o.pending; check(false, when + ": " + commands[i] + " never completes"); continue; }
+		if (!c->error) {
+			++o.placed;
+			check(indices.insert(c->placed.index).second, when + ": two placements at one index");
+			if (core_alive && c->placed.index > loop.core(g).base_index_ && c->placed.index <= loop.core(g).last_index()) {
+				const auto& e = loop.core(g).log_entry(c->placed.index);
+				check(std::string(e.payload.begin(), e.payload.end()) == commands[i] || e.term != c->placed.term, when + ": " + commands[i] + "'s placement names another command's entry");
+			}
+			continue;
+		}
+		try { std::rethrow_exception(c->error); }
+		catch (const rejected& r) {
+			if (r.reason != RejectReason::NotLeader) { ++o.other; continue; }
+			++o.not_leader;
+			if (core_alive) { check(!logged(loop.core(g), commands[i]), when + ": " + commands[i] + " refused NotLeader yet logged"); }
+			check(!committed(loop.sink, g, commands[i]), when + ": " + commands[i] + " refused NotLeader yet committed");
+		} catch (const std::exception&) { ++o.other; }
+	}
+	return o;
+}
+void expect(const Outcome& o, std::size_t placed, std::size_t not_leader, std::size_t other, const std::string& when) {
+	check(o.placed == placed && o.not_leader == not_leader && o.other == other && o.pending == 0,
+		when + ": placed " + std::to_string(o.placed) + ", NotLeader " + std::to_string(o.not_leader) + ", other " + std::to_string(o.other) + ", pending " + std::to_string(o.pending) +
+		"; expected " + std::to_string(placed) + ", " + std::to_string(not_leader) + ", " + std::to_string(other) + ", 0");
+}
+std::vector<std::shared_ptr<Proposal>> stage(Loop& loop, GroupId g, std::size_t count, const std::string& when, std::vector<std::string>& commands) {
+	std::vector<std::shared_ptr<Proposal>> calls;
+	for (std::size_t i = 0; i < count; ++i) { commands.push_back(when + "-" + std::to_string(i)); calls.push_back(propose(loop, g, commands.back())); }
+	loop.run();
+	check(loop.core(g).busy() && loop.core(g).staged() == count - 1, when + ": " + std::to_string(count - 1) + " staged behind the persisting batch");
+	return calls;
+}
+void open_three(Loop& loop, GroupId g, Peers& peers) {
+	loop.driver->open(g, options({1, 2, 3}, 4));
+	auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'S', 'E'}); };
+	task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+	peers.lead();
+}
+void idle(Loop& loop, int rounds) { for (int n = 0; n < rounds; ++n) { loop.release(); loop.scheduler.advance(1'000'000); loop.run(); } }
+
+// A higher term arrives with three staged: it waits in the inbox for the batch, then steps down.
+void stepdown() {
+	constexpr GroupId g = 11;
+	Loop loop; Peers peers{loop, g};
+	open_three(loop, g, peers);
+	std::vector<std::string> commands;
+	auto calls = stage(loop, g, 4, "stepdown", commands);
+	const auto& core = loop.core(g);
+	const Term term = core.hard_.term;
+	loop.driver->receive(g, Receive{2, VoteRequest{term + 1, core.last_index() + 100, term, true}});
+	idle(loop, 200);
+	check(loop.core(g).role_ != Role::Leader && loop.core(g).staged() == 0, "stepdown: the node follows, nothing stays staged");
+	expect(judge(loop, g, calls, commands, "stepdown", true), 1, 3, 0, "stepdown");
+}
+// The peers stop answering with three staged: the batches still persist, so all four place.
+void quorum() {
+	constexpr GroupId g = 12;
+	Loop loop; Peers peers{loop, g};
+	open_three(loop, g, peers);
+	std::vector<std::string> commands;
+	auto calls = stage(loop, g, 4, "quorum", commands);
+	idle(loop, 400);
+	check(loop.core(g).role_ != Role::Leader && loop.core(g).staged() == 0, "quorum: the leader steps down, nothing stays staged");
+	expect(judge(loop, g, calls, commands, "quorum", true), 4, 0, 0, "quorum");
+}
+// close() with three staged and the first batch's IO held: the close waits for every batch.
+void close() {
+	constexpr GroupId g = 13;
+	Loop loop; Peers peers{loop, g};
+	open_three(loop, g, peers);
+	std::vector<std::string> commands;
+	auto calls = stage(loop, g, 4, "close", commands);
+	auto closed = std::make_shared<int>(0);
+	auto closing = [](Driver<Sink>* d, GroupId g, std::shared_ptr<int> closed) -> task::task<void> {
+		try { co_await d->close(g); *closed = 1; } catch (...) { *closed = 2; }
+	};
+	task::spawn(task::scheduler_ref::of(loop.scheduler), closing(loop.driver.get(), g, closed), [](std::exception_ptr) {});
+	loop.run();
+	for (int n = 0; n < 400 && !*closed; ++n) { loop.release(); loop.scheduler.advance(1'000'000); loop.run(); }
+	check(*closed == 1, "close: the close completes");
+	expect(judge(loop, g, calls, commands, "close", false), 4, 0, 0, "close");
+}
+// The persisting batch's IO fails with three staged: the group fences and every call fails.
+void fence() {
+	constexpr GroupId g = 14;
+	Loop loop;
+	loop.driver->open(g, options({1}, 4));
+	auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'S', 'F'}); };
+	task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+	loop.release(); loop.apply(g);
+	std::vector<std::string> commands;
+	auto calls = stage(loop, g, 4, "fence", commands);
+	check(loop.held.held(), "fence: the batch's IO is held");
+	if (loop.held.held()) { loop.held.fail(loop.held.tickets().front(), std::make_exception_ptr(std::system_error(EIO, std::generic_category(), "staged_ends: EIO"))); }
+	loop.run();
+	idle(loop, 50);
+	expect(judge(loop, g, calls, commands, "fence", false), 0, 0, 4, "fence");
+}
+
+}  // namespace staged_ends
+
+void staged() { staged_ends::stepdown(); staged_ends::quorum(); staged_ends::close(); staged_ends::fence(); }
+
 #else
 namespace bench {
 
@@ -457,6 +589,7 @@ int run(int argc, char** argv) {
 	const auto bytes = std::size_t(std::strtoull(argv[5], nullptr, 10));
 	const auto proposers = std::size_t(std::strtoull(argv[6], nullptr, 10));
 	std::filesystem::remove_all(directory);
+	::umask(077);  // PosixIO refuses a group- or world-writable journal directory (a 002 umask's)
 	Cluster cluster;
 	for (NodeId n = 1; n <= 3; ++n) { cluster.nodes.push_back(std::make_unique<Node>(n, &cluster, directory / ("node" + std::to_string(n)))); }
 	for (auto& node : cluster.nodes) {
@@ -528,6 +661,7 @@ int main(int argc, char** argv) {
 	if (which.empty() || which == "three") { three(); }
 	if (which.empty() || which == "waits") { waits(); }
 	if (which.empty() || which == "depth_one") { depth_one(); }
+	if (which.empty() || which == "staged") { staged(); }
 	std::cout << "driver_pipeline_test: " << checks << " checks, " << failures << " failures\n";
 	return failures ? 1 : 0;
 #endif

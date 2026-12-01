@@ -22,22 +22,33 @@
 
 // Track C, C1 regressions from the architect's review (M1-M6, condition 5): a small
 // deterministic cluster of Cores in which disk batches complete at once, applications apply
-// at once, messages travel through one FIFO, and links can be cut in one direction.
+// at once, messages travel through one FIFO, and links can be cut in one direction. Each event
+// the cluster admits is audited against its Worker admission plan (admission.h). The lone-voter
+// handoff also runs on Workers over PosixIO, where an unfunded Persist fences.
+#include "consensus/admission.h"
 #include "consensus/checkpoint.h"
 #include "consensus/core.h"
 #include "consensus/membership.h"
 #include "consensus/snapshot.h"
 #include "consensus/storage.h"
 #include "consensus/transport/codec.h"
+#include "consensus/worker.h"
+#include "completion/posix.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace kronuz::consensus;
 
@@ -79,6 +90,36 @@ struct ProbeNode {
 };
 struct ProbeEnvelope { NodeId from, to; Message message; };
 
+// The admission row an event is planned under (admission.h's plan_event).
+const char* admission_row(const Event& event) {
+	if (auto receive = std::get_if<Receive>(&event)) {
+		return std::visit([](const auto& message) -> const char* {
+			using M = std::decay_t<decltype(message)>;
+			if constexpr (std::is_same_v<M, AppendRequest>) { return "AppendRequest"; }
+			else if constexpr (std::is_same_v<M, AppendResponse>) { return "AppendResponse"; }
+			else if constexpr (std::is_same_v<M, VoteRequest>) { return "VoteRequest"; }
+			else if constexpr (std::is_same_v<M, VoteResponse>) { return "VoteResponse"; }
+			else if constexpr (std::is_same_v<M, PreVoteRequest>) { return "PreVoteRequest"; }
+			else if constexpr (std::is_same_v<M, PreVoteResponse>) { return "PreVoteResponse"; }
+			else if constexpr (std::is_same_v<M, TimeoutNow>) { return "TimeoutNow"; }
+			else if constexpr (std::is_same_v<M, Gone>) { return "Gone"; }
+			else if constexpr (std::is_same_v<M, SnapshotResponse>) { return "SnapshotResponse"; }
+			else if constexpr (std::is_same_v<M, InstallRequest>) { return "InstallRequest"; }
+			else if constexpr (std::is_same_v<M, InstallRequestResponse>) { return "InstallRequestResponse"; }
+			else if constexpr (std::is_same_v<M, ReadIndexRequest>) { return "ReadIndexRequest"; }
+			else if constexpr (std::is_same_v<M, ReadIndexResponse>) { return "ReadIndexResponse"; }
+			else { return "Receive"; }
+		}, receive->message);
+	}
+	if (std::holds_alternative<Tick>(event)) { return "Tick"; }
+	if (std::holds_alternative<Start>(event)) { return "Start"; }
+	if (std::holds_alternative<Propose>(event)) { return "Propose"; }
+	if (std::holds_alternative<ChangeMembership>(event)) { return "ChangeMembership"; }
+	return "other";
+}
+// Per row, the most Persists one admission of it funded (its step and their completions).
+std::map<std::string, std::size_t> admission_continuations;
+
 class ProbeCluster {
 public:
 	std::map<NodeId, ProbeNode> nodes;
@@ -87,13 +128,56 @@ public:
 	std::uint64_t now = 0;
 	RequestId request = 1000;
 	std::map<std::pair<NodeId, NodeId>, std::uint64_t> sent_appends;  // (from, to) count
+	// The admitted event's pack, as the Worker reserves it (worker.h's submit): its Persists
+	// draw on it in order, each within its slot's bytes.
+	struct Pack { const char* row; EventAdmissionPlan plan; std::size_t next = 0; };
+	std::map<NodeId, Pack> packs;
+
+	// Steps an event as a Worker admits it: planned first, then every Persist it and its
+	// completions emit is funded by that plan. A leader's Tick plans only its D3 removal.
+	void admit(NodeId id, Event event) {
+		auto& n = nodes.at(id);
+		const char* row = admission_row(event);
+		std::optional<EventAdmissionPlan> plan;
+		try { plan = plan_event(event, n.core->busy(), n.limits); } catch (const std::exception&) {}  // the Worker refuses it
+		if (plan && std::holds_alternative<Propose>(event)) { plan->count = 0; }  // the staged batch pays
+		if (plan && n.core->role() == Role::Leader && std::holds_alternative<Tick>(event)) {
+			auto removal = n.core->removal();
+			plan = removal ? plan_event(ChangeMembership{0, std::move(*removal)}, false, n.limits) : EventAdmissionPlan{};
+		}
+		if (plan) { packs[id] = Pack{row, *plan}; }
+		consume(id, n.core->step(std::move(event)));
+		if (auto pack = packs.extract(id)) {
+			auto& most = admission_continuations[row];
+			most = std::max(most, pack.mapped().next);
+		}
+	}
+	// A batch that carries proposals is the staged batch's (its own permit); its commit
+	// continuation funds the next Persist once the pack is spent.
+	void fund(NodeId id, const StorageBatch& batch) {
+		auto found = packs.find(id);
+		if (found == packs.end()) { return; }  // a step the test made directly
+		auto& pack = found->second;
+		const bool proposals = core(id).role() == Role::Leader && batch.log &&
+			std::any_of(batch.log->entries.begin(), batch.log->entries.end(), [](const Entry& e) { return e.kind == EntryKind::Command; });
+		if (proposals) {
+			if (pack.next >= pack.plan.count) { pack.plan = {}; pack.plan.appends[0] = {kronuz::journal::AdmissionClass::Control, storage_batch_size(true, false)}; pack.plan.count = 1; pack.next = 0; }
+			return;
+		}
+		const auto bytes = storage_batch_size(batch);
+		const bool funded = pack.next < pack.plan.count && bytes <= pack.plan.appends[pack.next].encoded_bytes;
+		const auto what = std::string(pack.row) + " at node " + std::to_string(id) + " funds its Persist " + std::to_string(pack.next + 1) +
+			" (" + std::to_string(bytes) + " bytes; the plan reserves " + std::to_string(pack.plan.count) + ")";
+		check(funded, what.c_str());
+		++pack.next;
+	}
 
 	ProbeNode& add(NodeId id, FixedConfiguration config, RecoveredState state, Limits limits = {}) {
 		auto& n = nodes[id];
 		n.id = id; n.config = config; n.limits = limits;
 		n.core = std::make_unique<Core>(config, std::move(state), limits, compact);
-		consume(id, n.core->step(Tick{now, 100 + 20 * id}));
-		consume(id, n.core->step(Start{}));
+		admit(id, Tick{now, 100 + 20 * id});
+		admit(id, Start{});
 		return n;
 	}
 	ProbeNode& add_founding(NodeId id, std::size_t voters = 3, Limits limits = {}) {
@@ -110,6 +194,7 @@ public:
 		n.log.push_back(actions);
 		for (auto& a : actions) {
 			if (auto p = std::get_if<Persist>(&a)) {
+				fund(id, p->batch);
 				consume(id, n.core->step(Persisted{p->token}));
 			} else if (auto s = std::get_if<Send>(&a)) {
 				if (std::holds_alternative<AppendRequest>(s->message)) { ++sent_appends[{id, s->peer}]; }
@@ -134,13 +219,13 @@ public:
 			auto& n = nodes.at(e.to);
 			if (n.down || nodes.at(e.from).down || cut.contains({e.from, e.to})) { continue; }
 			if (std::holds_alternative<AppendRequest>(e.message)) { ++n.appends_received; }
-			consume(e.to, n.core->step(Tick{now, 100 + 20 * e.to}));
-			consume(e.to, n.core->step(Receive{e.from, std::move(e.message)}));
+			admit(e.to, Tick{now, 100 + 20 * e.to});
+			admit(e.to, Receive{e.from, std::move(e.message)});
 		}
 	}
 	void tick(std::uint64_t dt = 10) {
 		now += dt;
-		for (auto& [id, n] : nodes) { if (!n.down) { consume(id, n.core->step(Tick{now, 100 + 20 * id})); } }
+		for (auto& [id, n] : nodes) { if (!n.down) { admit(id, Tick{now, 100 + 20 * id}); } }
 		pump();
 	}
 	void run(std::uint64_t ms) { for (std::uint64_t t = 0; t < ms; t += 10) { tick(10); } }
@@ -157,8 +242,7 @@ public:
 			if (auto l = leader(); l && !core(*l).busy()) {
 				auto& n = nodes.at(*l);
 				if (std::find(n.applied.begin(), n.applied.end(), command) != n.applied.end()) { return true; }
-				auto actions = n.core->step(Propose{++request, command});
-				consume(*l, std::move(actions));
+				admit(*l, Propose{++request, command});
 			}
 			tick(10);
 		}
@@ -166,12 +250,14 @@ public:
 		return false;
 	}
 	bool change(NodeId leader_id, Membership next, RejectReason* reason = nullptr) {
-		auto actions = core(leader_id).step(ChangeMembership{++request, std::move(next)});
-		auto r = first<Reject>(actions);
+		auto& log = nodes.at(leader_id).log;
+		const auto from = log.size();
+		admit(leader_id, ChangeMembership{++request, std::move(next)});
+		auto r = from < log.size() ? first<Reject>(log[from]) : nullptr;
+		const bool refused = r != nullptr;
 		if (r && reason) { *reason = r->reason; }
-		consume(leader_id, std::move(actions));
 		pump();
-		return !r;
+		return !refused;
 	}
 };
 
@@ -712,6 +798,187 @@ void read_across_self_removal() {
 	check(answered() != 0, "the read completes, or is refused, once the remaining voters answer");
 }
 
+// B28 on Cores: a leader that is its group's only voter leaves while a learner is promoted
+// beside it (D3), commits its removal and hands off (D4); the target, then the only voter, wins
+// at once on TimeoutNow (quorum 1), so that admission funds the ballot, the no-op and the commit.
+void lone_voter_handoff_cores() {
+	ProbeCluster c;
+	c.add_founding(1, 1); c.add_joiner(2);
+	c.run(400);
+	check(c.leader() == 1u && c.commit_one("before"), "the lone voter leads and commits");
+	Membership learner = c.core(1).membership();
+	learner.members.push_back({2, 2, MemberRole::Learner}); learner.next_incarnation = 3;
+	check(c.change(1, learner), "the lone voter adds learner 2");
+	c.run(300);
+	Membership promoted = learner;
+	for (auto& x : promoted.members) { if (x.incarnation == 2) { x.role = MemberRole::Voter; } }
+	promoted.leaving = 1;
+	const Term term = c.core(1).term();
+	check(c.change(1, promoted), "the lone voter promotes 2 beside itself, leaving");
+	c.run(1000);
+	const Membership alone{{{2, 2, MemberRole::Voter}}, 3, 0};
+	check(c.leader() == 2u && c.core(2).term() == term + 1 && c.core(2).membership() == alone, "2, the only voter, wins by the handoff's TimeoutNow");
+	check(c.commit_one("after"), "the new leader commits");
+	const auto received = plan_event(Receive{1, TimeoutNow{term, 1, 1}}, false), timer = plan_event(Tick{}, false);
+	bool same = received.count == 3 && timer.count == 3;
+	for (std::size_t i = 0; same && i < 3; ++i) { same = received.appends[i].kind == timer.appends[i].kind && received.appends[i].encoded_bytes == timer.appends[i].encoded_bytes; }
+	check(same, "a received TimeoutNow plans what a campaigning Tick does: ballot, no-op, commit");
+}
+
+// Workers, one per node, on PosixIO under .scratch/ with synchronous appends; messages go
+// through one FIFO. A Persist the Worker's admission did not fund fences it.
+class WorkerGroup {
+public:
+	struct Node {
+		std::unique_ptr<kronuz::journal::PosixIO> io;
+		std::unique_ptr<Worker> worker;  // after io: destroyed first
+		std::vector<Entry> committed;
+		std::set<RequestId> rejected, placed;
+		std::string fenced;
+	};
+	std::filesystem::path root;
+	std::map<NodeId, Node> nodes;
+	std::deque<ProbeEnvelope> wire;
+	std::uint64_t now = 0;
+	RequestId request = 5000;
+
+	explicit WorkerGroup(const std::string& name) : root(std::filesystem::current_path() / ".scratch" / (name + "-" + std::to_string(::getpid()))) {
+		std::filesystem::create_directories(root); ::chmod(root.c_str(), 0700);
+	}
+	~WorkerGroup() {
+		for (auto& [id, n] : nodes) {
+			n.worker->close();
+			for (unsigned turn = 0; turn < 1000 && !n.worker->drained(); ++turn) { n.worker->run_one({now, delay(id)}); }
+			n.worker.reset(); n.io.reset();
+		}
+		std::error_code ignored; std::filesystem::remove_all(root, ignored);
+	}
+	static std::uint64_t delay(NodeId id) { return 100 + 20 * id; }
+	Worker& worker(NodeId id) { return *nodes.at(id).worker; }
+	// A founding member when `voters` names it, else a joiner (D5).
+	void add(NodeId id, std::vector<NodeId> voters) {
+		auto path = root / std::to_string(id);
+		std::filesystem::create_directories(path); ::chmod(path.c_str(), 0700);
+		auto& n = nodes[id];
+		n.io = std::make_unique<kronuz::journal::PosixIO>(path, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::plain});
+		FixedConfiguration config; config.cluster[0] = 'W'; config.configuration[0] = 'G'; config.local = id; config.voters = std::move(voters);
+		Limits limits; limits.command_bytes = 1024; limits.rpc_bytes = 2048; limits.log_bytes = 4096; limits.log_entries = 32; limits.control_entries = 4; limits.rpc_entries = 4;
+		n.worker = std::make_unique<Worker>(*n.io, config, kronuz::journal::AdmissionLimits{{256 * 1024, 512}, {16 * 1024, 3}, {64 * 1024, 4}, 8, 3}, limits, compact);
+		Identity identity{}; identity[0] = 'W'; identity[1] = static_cast<char>('0' + id);
+		n.worker->create(identity);
+		for (unsigned turn = 0; turn < 100 && !n.worker->ready() && !n.worker->fenced(); ++turn) { n.worker->run_one({now, delay(id)}); }
+		n.worker->try_submit(Start{});
+		drain(id);
+	}
+	bool drain(NodeId id) {
+		auto& n = nodes.at(id);
+		auto actions = n.worker->take_actions();
+		for (auto& action : actions) {
+			if (auto send = std::get_if<Send>(&action)) { wire.push_back({id, send->peer, std::move(send->message)}); }
+			else if (auto committed = std::get_if<Committed>(&action)) {
+				n.committed.insert(n.committed.end(), committed->entries.begin(), committed->entries.end());
+				n.worker->applied(Applied{committed->entries.back().index});
+			}
+			else if (auto reject = std::get_if<Reject>(&action)) { n.rejected.insert(reject->request); }
+			else if (auto placed = std::get_if<ProposalPlaced>(&action)) { n.placed.insert(placed->request); }
+			else if (auto fenced = std::get_if<Fenced>(&action)) { n.fenced = fenced->reason; }
+		}
+		return !actions.empty();
+	}
+	// Runs the Worker until it waits: each idle turn admits a Tick.
+	void turn(NodeId id) {
+		auto& w = worker(id);
+		for (unsigned i = 0; i < 64 && !w.fenced(); ++i) {
+			const auto result = w.run_one({now, delay(id)});
+			const bool acted = drain(id);
+			if (result == TurnResult::Idle || result == TurnResult::Fenced || (result == TurnResult::Blocked && !acted)) { break; }
+		}
+		drain(id);
+	}
+	void deliver() {
+		for (std::size_t bound = 0; !wire.empty() && bound < 10000; ++bound) {
+			auto envelope = std::move(wire.front()); wire.pop_front();
+			auto found = nodes.find(envelope.to);
+			if (found == nodes.end() || found->second.worker->fenced()) { continue; }
+			for (unsigned attempt = 0; attempt < 8; ++attempt) {
+				const auto result = found->second.worker->try_submit(Receive{envelope.from, envelope.message});
+				if (result != SubmitResult::Busy && result != SubmitResult::Pressure) { break; }
+				turn(envelope.to);
+			}
+			turn(envelope.to);
+		}
+	}
+	// Advances 5 ms at a time until `done`, at most `ms`; true once done.
+	bool run(std::uint64_t ms, const std::function<bool()>& done) {
+		for (std::uint64_t t = 0; t < ms; t += 5) {
+			now += 5;
+			for (auto& [id, n] : nodes) { turn(id); }
+			deliver();
+			if (done()) { return true; }
+		}
+		return false;
+	}
+	bool holds(NodeId id, const std::string& command) const {
+		const auto& c = nodes.at(id).committed;
+		return std::any_of(c.begin(), c.end(), [&](const Entry& e) { return e.kind == EntryKind::Command && e.payload == command; });
+	}
+	// Proposes on `id`, again after each rejection, until it commits there.
+	bool commit(NodeId id, const std::string& command, std::uint64_t ms = 2000) {
+		RequestId pending = 0;
+		return run(ms, [&] {
+			if (holds(id, command)) { return true; }
+			if (!pending || nodes.at(id).rejected.contains(pending)) {
+				const auto proposal = ++request;
+				pending = worker(id).try_submit(Propose{proposal, command}) == SubmitResult::Accepted ? proposal : 0;
+			}
+			return false;
+		});
+	}
+	// Changes the membership on `id`, again after each rejection, until its entry is placed.
+	bool change(NodeId id, const Membership& next, std::uint64_t ms = 2000) {
+		RequestId pending = 0;
+		return run(ms, [&] {
+			if (pending && nodes.at(id).placed.contains(pending)) { return true; }
+			if (!pending || nodes.at(id).rejected.contains(pending)) {
+				const auto proposal = ++request;
+				pending = worker(id).try_submit(ChangeMembership{proposal, next}) == SubmitResult::Accepted ? proposal : 0;
+			}
+			return false;
+		});
+	}
+};
+
+// B28 on Workers (Xapiand's cluster_server_root_leave_early): the lone-voter handoff above. The
+// target's win appends its no-op and commit at once; unfunded, the first fences it ('persistence
+// lacks preowned reservation') and its group never commits again.
+void lone_voter_handoff_workers() {
+	WorkerGroup g("membership-lone-handoff");
+	g.add(1, {1}); g.add(2, {});
+	auto& one = g.worker(1); auto& two = g.worker(2);
+	check(g.run(2000, [&] { return one.role() == Role::Leader && one.committed() >= 1; }), "the lone voter's Worker elects itself");
+	check(g.commit(1, "before"), "the lone voter commits");
+	Membership learner = *one.membership();
+	learner.members.push_back({2, 2, MemberRole::Learner}); learner.next_incarnation = 3;
+	check(g.change(1, learner), "the lone voter adds learner 2");
+	check(g.run(2000, [&] { return two.membership() == learner && two.committed() == one.committed(); }), "learner 2 holds its membership and the commit");
+	Membership promoted = learner;
+	for (auto& x : promoted.members) { if (x.incarnation == 2) { x.role = MemberRole::Voter; } }
+	promoted.leaving = 1;
+	const Term term = one.term();
+	check(g.change(1, promoted), "the lone voter promotes 2 beside itself, leaving");
+	const Membership alone{{{2, 2, MemberRole::Voter}}, 3, 0};
+	g.run(3000, [&] { return two.fenced() || (two.role() == Role::Leader && two.committed() == two.last_index()); });
+	const auto fenced = "the target is not fenced (" + g.nodes.at(2).fenced + ")";
+	check(!two.fenced(), fenced.c_str());
+	check(two.role() == Role::Leader && two.term() == term + 1 && two.membership() == alone, "2, the only voter, wins by the handoff's TimeoutNow and commits its term's no-op");
+	check(g.commit(2, "after"), "the new leader commits a command");
+	const auto& log = g.nodes.at(2).committed;
+	auto before = std::find_if(log.begin(), log.end(), [](const Entry& e) { return e.kind == EntryKind::Command && e.payload == "before"; });
+	auto after = std::find_if(log.begin(), log.end(), [](const Entry& e) { return e.kind == EntryKind::Command && e.payload == "after"; });
+	check(before != log.end() && after != log.end() && before < after && after->term == term + 1, "2 applies \"before\", then \"after\" in its own term");
+	check(!one.fenced(), "the leaving leader is not fenced");
+}
+
 // Bounds past the fuzzer's input length, and the empty storage batch it never built.
 template <class F> bool corrupt(F&& f, std::string_view what) {
 	try { f(); return false; } catch (const kronuz::journal::Corruption& error) { return std::string_view(error.what()).find(what) != std::string_view::npos; }
@@ -766,6 +1033,13 @@ int main() {
 		per_peer_wire_limits();
 		invalid_peer_limits();
 		read_across_self_removal();
+		lone_voter_handoff_cores();
+		lone_voter_handoff_workers();
+		// The audit reached each row's longest chain: a quorum-1 win's three Persists.
+		for (const auto& [row, most] : admission_continuations) { std::printf("admission %s: at most %zu Persists\n", row.c_str(), most); }
+		check(admission_continuations["Tick"] == 3 && admission_continuations["TimeoutNow"] == 3, "the audit funds a quorum-1 win by Tick and by TimeoutNow: ballot, no-op, commit");
+		check(admission_continuations["ChangeMembership"] == 2 && admission_continuations["VoteResponse"] >= 1 && admission_continuations["AppendRequest"] == 1 && admission_continuations["AppendResponse"] == 1,
+			"the audit funds a lone voter's change and its commit, a won vote's no-op, an append, and an acknowledged commit");
 	} catch (const std::exception& error) {
 		check(false, error.what());
 	}

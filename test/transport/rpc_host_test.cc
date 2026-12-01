@@ -35,7 +35,8 @@
 //               (rpc-lane.md's table): fetch-partial, fetch-twice, fetch-gone, fetch-unverified,
 //               fetch-removed and fetch-oversize, each runnable alone for its control
 //   fetch-stall fetch's first part with one 16 KB record of host 2's held 3 s in SSL_write (macOS's
-//               sosend M_WAIT sleep): the bulk loop waits, heartbeats keep the same bound
+//               sosend M_WAIT sleep), beside 256 MiB of uploads: the bulk loop waits,
+//               heartbeats keep the same bound
 //               (control: bulk-on-group-loops)
 //   bulk-loops  the Events table of host-transport.md's Bulk loops as values: where each end's
 //               links, a call's events, the handler and the reader run; host 2's stop ends a call
@@ -999,7 +1000,9 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 		});
 		return got;
 	};
-	// Uploads start 200 ms before the fetch, heartbeats throughout.
+	// Uploads start 200 ms before the fetch, heartbeats throughout. With a stall the uploads stop
+	// at 256 MiB, as a group's window bounds them: the uploader shares host 2's Control loop and,
+	// no longer held by the stall, would otherwise queue a burst every 200 ms for the whole fetch.
 	const auto start = steady::now();
 	std::shared_ptr<Got> big;
 	std::uint64_t before = 0;
@@ -1012,7 +1015,7 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 			big = fetch("big");
 		}
 		heartbeat();
-		if (tick % 2 == 0)
+		if (tick % 2 == 0 && (!stall.count() || tick < 16))
 			upload();
 		std::this_thread::sleep_until(start + (tick + 1) * 100ms);
 	}

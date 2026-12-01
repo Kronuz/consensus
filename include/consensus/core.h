@@ -239,14 +239,15 @@ public:
 	std::size_t staged() const noexcept { return staged_.size(); }
 	std::size_t staged_bytes() const noexcept { return staged_bytes_; }
 	// Whether a proposal of `bytes` fits the staged batch: fewer than Flow::pipeline in flight,
-	// within one storage batch, and within Flow::window_bytes unless it is the only one staged.
+	// within one storage batch, Flow::window_bytes and one append frame (Flow::frame_bytes, else
+	// the pacing floor) unless it is the only one staged, so each batch reaches a peer in one append.
 	// While a persistence is out, only a proposal the batch would place, and only above depth 1:
 	// depth 1 persists each proposal alone once Core is idle; any other waits.
 	bool takes(std::size_t bytes) const noexcept {
 		if (install_ || proposals_in_flight() >= flow_.pipeline || staged_.size() >= retained_.batch_entries) { return false; }
 		if (busy() && (flow_.pipeline == 1 || proposal_refusal(bytes, staged_.size(), staged_bytes_))) { return false; }
 		if (staged_.empty()) { return true; }
-		const auto cap = std::min<std::uint64_t>(flow_.window_bytes, retained_.batch_bytes);
+		const auto cap = std::min<std::uint64_t>({flow_.window_bytes, retained_.batch_bytes, flow_.frame_bytes ? flow_.frame_bytes : frame_floor});
 		return staged_bytes_ <= cap && bytes <= cap - staged_bytes_;
 	}
 	bool transferring() const noexcept { return transfer_ != nullptr; }

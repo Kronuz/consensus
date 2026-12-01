@@ -400,8 +400,12 @@ before pipelining. Above depth 1, a busy Core takes only a proposal its batch wo
 | a `Tick` with nothing persisting | all go, after the Tick's sends | one batch |
 | step-down, fence, retirement | refused `NotLeader` (fence, retirement: dropped with the group) | nothing |
 
-The window bounds the staged bytes: `min(Flow::window_bytes, the retained batch bound)`, a lone
-proposal always fits, and at most `retained.batch_entries` stage. Each staged proposal is still
+The window bounds the staged bytes: `min(Flow::window_bytes, the retained batch bound, one
+append frame)`, a lone proposal always fits, and at most `retained.batch_entries` stage. The
+frame is `Flow::frame_bytes`, else the leader's pacing floor (64 KiB): a batch then reaches each
+peer in one append, so depth adapts to command size. A batch wider than a frame leaves as
+several appends, each a follower barrier; at 16 x 64 KiB the last ones outrun the RPC timeout,
+are resent, and reset the frame to its floor (docs/perf/driver-pipeline.md). Each staged proposal is still
 checked when its batch takes it (`TooLarge`, `LogFull`, `Busy` for the uncommitted bound or a
 transfer in progress), as a proposal persisted alone would be. The Worker funds the staged batch
 with one append permit sized for every staged proposal and the hard state, regrown as each

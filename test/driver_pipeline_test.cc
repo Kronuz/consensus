@@ -24,7 +24,7 @@
 // .pipeline) keeps up to N proposals accepted and not yet placed, the staged ones persisted with
 // the leader's next batch. On an inline_scheduler with every turn held, each case completes one
 // IO primitive at a time and checks the bound after each.
-//   driver_pipeline_test [lone|three|waits|depth_one|staged]  the cases (none: all)
+//   driver_pipeline_test [lone|three|waits|depth_one|staged|frame_cap]  the cases (none: all)
 //   driver_pipeline_test bench DIR DEPTH SECONDS BYTES PROPOSERS
 //     three nodes on loop threads over real files (fdatasync), one group; commits per second
 //     at the leader with PROPOSERS callers each proposing and awaiting its commit in turn.
@@ -370,6 +370,37 @@ void depth_one() {
 	}
 }
 
+// A busy leader stages commands up to one append frame (Flow::frame_bytes, else the 64 KiB
+// pacing floor), so each batch reaches a peer in one append: two half-frame commands stage at
+// depth 16 and a third waits in the Driver; every one is placed once the batch completes.
+void frame_cap() {
+	for (std::size_t frame : {std::size_t{0}, std::size_t{16} << 10}) {
+		const std::size_t cap = frame ? frame : std::size_t{64} << 10;
+		const std::string when = "frame cap " + std::to_string(cap);
+		constexpr GroupId g = 9;
+		Loop loop;
+		auto o = options({1, 2, 3}, 16);
+		o.limits.command_bytes = 32 << 10; o.scheduling.flow.frame_bytes = frame;
+		loop.driver->open(g, std::move(o));
+		auto created = [](Driver<Sink>* d, GroupId g) -> task::task<void> { co_await d->create(g, j::Identity{'P', 'F'}); };
+		task::spawn(task::scheduler_ref::of(loop.scheduler), created(loop.driver.get(), g), [](std::exception_ptr) {});
+		Peers peers{loop, g};
+		peers.lead();
+		std::vector<std::shared_ptr<Proposal>> calls;
+		calls.push_back(propose(loop, g, std::string(100, 'a')));
+		for (char c : {'b', 'c', 'd'}) { calls.push_back(propose(loop, g, std::string(cap / 2, c))); }
+		loop.run();
+		const auto& core = loop.core(g);
+		check(core.busy() && core.staged() == 2 && core.staged_bytes() == cap, when + ": two half-frame commands stage behind the batch, not " + std::to_string(core.staged()));
+		check(!core.takes(1), when + ": a full frame takes no more");
+		loop.release(); while (peers.answer()) { loop.release(); }
+		loop.apply(g);
+		bool placed = true;
+		for (const auto& c : calls) { placed &= c->done && !c->error; }
+		check(placed, when + ": every proposal is placed");
+	}
+}
+
 // Proposals staged behind a persisting batch at depth 4 when the group stops leading: a
 // step-down refuses the staged ones NotLeader, and none is ever logged or committed; a lost
 // quorum and a close place them all; a storage fault fails them all. Every call completes once.
@@ -662,6 +693,7 @@ int main(int argc, char** argv) {
 	if (which.empty() || which == "waits") { waits(); }
 	if (which.empty() || which == "depth_one") { depth_one(); }
 	if (which.empty() || which == "staged") { staged(); }
+	if (which.empty() || which == "frame_cap") { frame_cap(); }
 	std::cout << "driver_pipeline_test: " << checks << " checks, " << failures << " failures\n";
 	return failures ? 1 : 0;
 #endif

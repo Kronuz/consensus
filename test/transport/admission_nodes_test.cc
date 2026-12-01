@@ -756,9 +756,20 @@ void boot_case(bool crossed, bool hears) {
 		check(!refusals, "node 2 hears nothing of a refusal on a dial it did not make");
 	else
 		check(named, "node 2 hears node 1's refusal and its reason: duplicate");
-	const auto stopped = refused_here();
-	std::this_thread::sleep_for(300ms);  // six redial spacings past both calls' end
-	check(refused_here() == stopped, "node 1's refused dials stop with the calls that wanted them");
+	// A redial in flight when its call ended still finishes (and is refused); none starts after,
+	// since nothing waits for one: the count settles, then holds.
+	const auto ended = refused_here();
+	auto settled = ended;
+	for (auto since = steady::now(), limit = since + 3000ms; steady::now() - since < 150ms && steady::now() < limit;) {
+		std::this_thread::sleep_for(10ms);
+		if (const auto now = refused_here(); now != settled) {
+			settled = now;
+			since = steady::now();
+		}
+	}
+	std::this_thread::sleep_for(300ms);  // six redial spacings
+	std::printf("  %llu refusals after the calls ended\n", (unsigned long long)(settled - ended));
+	check(refused_here() == settled, "node 1's refused dials stop with the calls that wanted them");
 	gate = true;
 	auto e = one.call(2, echo, "dialed across the change", 6000ms);
 	check(until([&] { return holding.load() && linked_here(); }, 4000ms),

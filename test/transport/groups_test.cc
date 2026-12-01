@@ -773,6 +773,85 @@ class Spindump {
 	bool started_ = false;
 	std::string path_;
 };
+// The thread's program counter and up to 7 return addresses by its frame pointers, read while
+// it is suspended and named once it resumes (dladdr may take a lock the thread holds).
+std::string loop_stack(Loop &loop) {
+	std::string r;
+#ifdef __APPLE__
+	const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
+	std::uintptr_t pcs[8] = {}, pc = 0, fp = 0;
+	std::size_t n = 0;
+	if (thread_suspend(thread) != KERN_SUCCESS)
+		return r;
+#if defined(__x86_64__)
+	x86_thread_state64_t s{};
+	mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, x86_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
+		pc = s.__rip, fp = s.__rbp;
+#elif defined(__arm64__)
+	arm_thread_state64_t s{};
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
+		pc = arm_thread_state64_get_pc(s), fp = arm_thread_state64_get_fp(s);
+#endif
+	pcs[n++] = pc;
+	while (fp && n != 8) {
+		std::uintptr_t frame[2] = {};
+		mach_vm_size_t got = 0;
+		if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof frame, mach_vm_address_t(frame), &got) != KERN_SUCCESS ||
+			got != sizeof frame || frame[0] <= fp)
+			break;
+		pcs[n++] = frame[1];
+		fp = frame[0];
+	}
+	thread_resume(thread);
+	for (std::size_t i = 0; i != n && pcs[i]; ++i) {
+		Dl_info info{};
+		std::string name = "?";
+		std::uintptr_t base = 0;
+		if (dladdr(reinterpret_cast<void *>(pcs[i]), &info) && info.dli_sname) {
+			int status = 0;
+			char *plain = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+			name = plain ? plain : info.dli_sname;
+			std::free(plain);
+			base = reinterpret_cast<std::uintptr_t>(info.dli_saddr);
+		} else if (info.dli_fname) {
+			name = std::filesystem::path(info.dli_fname).filename().string();
+			base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+		}
+		if (name.size() > 72)
+			name.resize(72);
+		char at[24];
+		std::snprintf(at, sizeof at, "+0x%llx", (unsigned long long)(pcs[i] - base));
+		r += (i ? " < " : " pc ") + name + at;
+	}
+#else
+	(void)loop;
+#endif
+	return r;
+}
+// How a thread entered the kernel last (macOS): its trap number (x86_64: 14 a page fault, else a
+// syscall's class) and fault address, or (arm64) its exception syndrome and fault address.
+std::string kernel_entry(Loop &loop) {
+	char r[96] = "";
+#ifdef __APPLE__
+	const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
+#if defined(__x86_64__)
+	x86_exception_state64_t e{};
+	mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
+	if (thread_get_state(thread, x86_EXCEPTION_STATE64, thread_state_t(&e), &count) == KERN_SUCCESS)
+		std::snprintf(r, sizeof r, " trap %u err 0x%x addr 0x%llx", unsigned(e.__trapno), unsigned(e.__err), (unsigned long long)e.__faultvaddr);
+#elif defined(__arm64__)
+	arm_exception_state64_t e{};
+	mach_msg_type_number_t count = ARM_EXCEPTION_STATE64_COUNT;
+	if (thread_get_state(thread, ARM_EXCEPTION_STATE64, thread_state_t(&e), &count) == KERN_SUCCESS)
+		std::snprintf(r, sizeof r, " esr 0x%x far 0x%llx", unsigned(e.__esr), (unsigned long long)e.__far);
+#endif
+#else
+	(void)loop;
+#endif
+	return r;
+}
 // Each loop of the hosts, every sample: how long the stamp posted to it last has waited (0 once
 // it ran), its thread's CPU ms since the last sample, its run state on macOS (R runnable, W
 // waiting, U uninterruptible, S stopped) and, once a stamp waits 250 ms, the thread's stack.
@@ -805,7 +884,7 @@ class LoopProbe {
 			if (age >= 250) {
 				if (state == 'U')
 					spindump_.start();
-				r += stack(*l.loop);
+				r += loop_stack(*l.loop);
 			}
 			r += "}";
 		}
@@ -823,63 +902,6 @@ class LoopProbe {
 		std::uint64_t cpu = 0;
 	};
 	static std::uint64_t cpu_us(Loop &loop, char &state) { return thread_cpu_us(loop.thread, state); }
-	// The thread's program counter and up to 7 return addresses by its frame pointers, read while
-	// it is suspended and named once it resumes (dladdr may take a lock the thread holds).
-	static std::string stack(Loop &loop) {
-		std::string r;
-#ifdef __APPLE__
-		const auto thread = pthread_mach_thread_np(loop.thread.native_handle());
-		std::uintptr_t pcs[8] = {}, pc = 0, fp = 0;
-		std::size_t n = 0;
-		if (thread_suspend(thread) != KERN_SUCCESS)
-			return r;
-#if defined(__x86_64__)
-		x86_thread_state64_t s{};
-		mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
-		if (thread_get_state(thread, x86_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
-			pc = s.__rip, fp = s.__rbp;
-#elif defined(__arm64__)
-		arm_thread_state64_t s{};
-		mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-		if (thread_get_state(thread, ARM_THREAD_STATE64, thread_state_t(&s), &count) == KERN_SUCCESS)
-			pc = arm_thread_state64_get_pc(s), fp = arm_thread_state64_get_fp(s);
-#endif
-		pcs[n++] = pc;
-		while (fp && n != 8) {
-			std::uintptr_t frame[2] = {};
-			mach_vm_size_t got = 0;
-			if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof frame, mach_vm_address_t(frame), &got) != KERN_SUCCESS ||
-				got != sizeof frame || frame[0] <= fp)
-				break;
-			pcs[n++] = frame[1];
-			fp = frame[0];
-		}
-		thread_resume(thread);
-		for (std::size_t i = 0; i != n && pcs[i]; ++i) {
-			Dl_info info{};
-			std::string name = "?";
-			std::uintptr_t base = 0;
-			if (dladdr(reinterpret_cast<void *>(pcs[i]), &info) && info.dli_sname) {
-				int status = 0;
-				char *plain = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
-				name = plain ? plain : info.dli_sname;
-				std::free(plain);
-				base = reinterpret_cast<std::uintptr_t>(info.dli_saddr);
-			} else if (info.dli_fname) {
-				name = std::filesystem::path(info.dli_fname).filename().string();
-				base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
-			}
-			if (name.size() > 72)
-				name.resize(72);
-			char at[24];
-			std::snprintf(at, sizeof at, "+0x%llx", (unsigned long long)(pcs[i] - base));
-			r += (i ? " < " : " pc ") + name + at;
-		}
-#else
-		(void)loop;
-#endif
-		return r;
-	}
 	std::vector<Probed> loops_;
 	Spindump spindump_;
 };
@@ -2546,10 +2568,13 @@ void owe_order() {
 // 1.5 s late prints every thread's stack, between two readings of each loop's run state and CPU
 // time: a late loop that ran its CPU runs a long handler, one runnable without CPU is a thread the
 // host does not run, one in U waits in the kernel.
+// The probe LoopLags reads as in U, or -1: FETCH_ALONGSIDE_STALL's stand-in for a kernel wait.
+std::atomic<long> forced_u{-1};
 struct LoopLags {
 	struct Probe {
 		std::atomic<std::int64_t> posted{-1};  // ms since `began`, -1 when none waits
 		std::atomic<std::uint64_t> worst{0};
+		std::atomic<std::uint64_t> kernel{0};  // the longest run of U samples while it waits
 	};
 	std::vector<Node *> nodes;
 	std::uint32_t L;
@@ -2557,9 +2582,33 @@ struct LoopLags {
 	std::atomic<bool> done{false};
 	bool dumped = false;  // the sampler's own
 	Spindump spindump{"loop-lags"};  // a stuck loop in state U: its kernel stacks
+	KernelProbe kernel;  // the kernel's network memory and pages since the probe began
+	std::vector<std::int64_t> noted;  // per loop, the probe its U-state line was printed for
+	std::vector<std::int64_t> in_u;   // per loop, when its current run of U samples began, or -1
 	std::thread thread;
+	// A loop 250 ms without turning, once it is in U: its thread, user stack, kernel entry and the
+	// kernel's counters, and the spindump starts (its kernel stacks while the wait lasts).
+	void note(std::size_t i, std::int64_t waited) {
+		auto &loop = *nodes[i / L]->host.loops[i % L];
+		char state = '?';
+		(void)thread_cpu_us(loop.thread, state);
+		if (state != 'U')
+			return;
+		noted[i] = (*probes)[i].posted.load();
+		std::uint64_t tid = 0;
+#ifdef __APPLE__
+		(void)pthread_threadid_np(loop.thread.native_handle(), &tid);
+#endif
+		const auto stack = loop_stack(loop), entry = kernel_entry(loop);
+		spindump.start();
+		std::printf("loop-lags: node %llu loop %zu %lld ms without turning, in U (thread 0x%llx):%s;%s%s\n",
+					(unsigned long long)nodes[i / L]->host.node, i % L, (long long)waited, (unsigned long long)tid, stack.c_str(),
+					entry.c_str(), kernel.sample().c_str());
+		std::fflush(stdout);
+	}
 	LoopLags(std::vector<Node *> of, std::uint32_t loops)
-		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)) {
+		: nodes(std::move(of)), L(loops), probes(std::make_shared<std::vector<Probe>>(nodes.size() * L)), noted(probes->size(), -1),
+		  in_u(probes->size(), -1) {
 		thread = std::thread([this] {
 			while (!done) {
 				for (std::size_t i = 0; i != probes->size(); ++i) {
@@ -2567,7 +2616,18 @@ struct LoopLags {
 					const auto now = std::int64_t(ms_since(began));
 					if (const auto at = p.posted.load(); at >= 0) {
 						p.worst = std::max<std::uint64_t>(p.worst, std::uint64_t(now - at));
-						if (now - at >= 1'500 && !std::exchange(dumped, true)) {
+						const char run = now - at >= 20 ? state(i) : '?';
+						if (run == 'U') {
+							if (in_u[i] < 0)
+								in_u[i] = now;
+							p.kernel = std::max<std::uint64_t>(p.kernel, std::uint64_t(now - in_u[i]));
+						} else
+							in_u[i] = -1;
+						if (now - at >= 250 && noted[i] != at)
+							note(i, now - at);
+						// A loop in U has its user stack in its U line and its kernel stacks in the
+						// spindump; the dump would freeze the process and this count with it.
+						if (now - at >= 1'500 && run != 'U' && !std::exchange(dumped, true)) {
 							std::printf("node %llu loop %zu has not turned for %lld ms; every thread's stack:\n",
 										(unsigned long long)nodes[i / L]->host.node, i % L, (long long)(now - at));
 							const auto before = threads();
@@ -2584,6 +2644,7 @@ struct LoopLags {
 						}
 						continue;
 					}
+					in_u[i] = -1;
 					p.posted = now;
 					nodes[i / L]->host.post(std::uint32_t(i % L), [probes = probes, i] {
 						auto &q = (*probes)[i];
@@ -2603,6 +2664,15 @@ struct LoopLags {
 		return r;
 	}
 	std::uint64_t worst(std::size_t node, std::uint32_t loop) const { return (*probes)[node * L + loop].worst; }
+	// The longest a node's loop sat in an uninterruptible kernel wait (U) without turning.
+	std::uint64_t kernel_wait(std::size_t node, std::uint32_t loop) const { return (*probes)[node * L + loop].kernel; }
+	char state(std::size_t i) const {
+		if (forced_u.load() == long(i))
+			return 'U';
+		char r = '?';
+		(void)thread_cpu_us(nodes[i / L]->host.loops[i % L]->thread, r);
+		return r;
+	}
 	void stop() {
 		if (!done.exchange(true)) {
 			thread.join();
@@ -2683,10 +2753,12 @@ void slow_sync() {
 // loop (the native completion), so a runner's slow sync holds the Driver, never the links. Each round's
 // replies are built before its fetches go out and the readers move them out, so no connection's
 // loop builds 8 MiB: a host serves from memory (docs/mechanisms/peer-fetch.md). The 2 s allows
-// what the host took: the longest journal operation plus the longest process stall. The term
-// allows a process stall past the 1,000 ms election timeout, or the leader's own journal
-// operation past it: a Core whose persistence is out does not drive (ARCHITECTURE.md, Core), so
-// that leader sends nothing until its sync completes. A follower's slow sync keeps the term.
+// what the host took: the longest journal operation, process stall and uninterruptible kernel
+// wait of a loop that carries the group (a runner short of network memory sleeps a non-blocking
+// send in its mbuf allocator). The term allows a stall or such a wait past the 1,000 ms
+// election timeout, or the leader's own journal operation past it: a Core whose persistence is
+// out does not drive (ARCHITECTURE.md, Core), so that leader sends nothing until its sync
+// completes. A follower's slow sync keeps the term.
 // FETCH_ALONGSIDE_SLOW_SYNC=ms makes one follower's next sync that slow;
 // FETCH_ALONGSIDE_SLOW_READ=ms makes building each of node 2's first two replies (round 1's)
 // that slow. fetch-alongside-leader-sync makes the leader's next sync 6 s slow.
@@ -2724,7 +2796,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 		std::atomic<std::uint64_t> on_loop{0};
 	};
 	std::array<Replies, 4> replies;
-	Cluster c("fetch-alongside", {g});
+	Cluster c(leader_sync ? "fetch-alongside-leader-sync" : "fetch-alongside", {g});  // a journal directory each: ctest runs both at once
 	c.options_of = [&reply, &replies](NodeId n) {
 		HostTransportOptions o;
 		o.rpc.outgoing_bytes = o.rpc.calling_bytes = o.rpc.serving_bytes = budget;
@@ -2855,6 +2927,45 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 		std::printf("fetch-alongside: node %llu's (the leader's) next sync takes %llu ms longer\n", (unsigned long long)leader,
 					(unsigned long long)leader_sync);
 	}
+	// The loops that carry the group: each node's group loop and the links between the leader
+	// and its followers. Only their kernel waits are the host's for the commit bound and the term.
+	auto carries = [&](NodeId n, std::uint32_t k) {
+		auto &t = *c.nodes[n]->host.transport;
+		if (k == group_loop)
+			return true;
+		if (n != leader)
+			return k == t.loop_of_node(leader);
+		return k == t.loop_of_node(leader == 1 ? 2 : 1) || k == t.loop_of_node(leader == 3 ? 2 : 3);
+	};
+	// FETCH_ALONGSIDE_STALL=kind:ms blocks loops at round 2 for ms, LoopLags reading one as in a
+	// kernel wait (U): kernel, the leader's group loop in U; follower-kernel, a follower's; user,
+	// the leader's group loop in user space while a loop that carries no group is in U.
+	std::string stall_kind;
+	std::uint64_t stall_ms = 0;
+	if (const char *v = std::getenv("FETCH_ALONGSIDE_STALL"); v && std::strchr(v, ':')) {
+		stall_kind.assign(v, std::strchr(v, ':'));
+		stall_ms = std::strtoull(std::strchr(v, ':') + 1, nullptr, 10);
+	}
+	auto stall = [&] {
+		const NodeId at = stall_kind == "follower-kernel" ? (leader == 2 ? 3 : 2) : leader;
+		std::uint32_t k = group_loop;
+		if (stall_kind == "user") {
+			c.nodes[at]->host.post(group_loop, [stall_ms] { std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms)); });
+			k = 0;
+			while (k != L && carries(at, k))
+				++k;
+			assert(k != L && "a loop without the group");
+		} else
+			assert((stall_kind == "kernel" || stall_kind == "follower-kernel") && "FETCH_ALONGSIDE_STALL=kernel|follower-kernel|user:ms");
+		const long probe = long((at - 1) * L + k);
+		c.nodes[at]->host.post(k, [probe, stall_ms] {
+			forced_u = probe;
+			std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+			forced_u = -1;
+		});
+		std::printf("fetch-alongside: node %llu's loop %u reads as in a kernel wait for %llu ms (%s)\n", (unsigned long long)at, k,
+					(unsigned long long)stall_ms, stall_kind.c_str());
+	};
 	Stalls stalls;
 	LoopLags lags(all, L);
 	bool changed = false;
@@ -2868,6 +2979,8 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 			if (round == rounds)
 				break;
 			++round;
+			if (stall_ms && round == 2)
+				stall();
 			for (auto [from, peer] : pairs) {
 				auto bytes = reply(peer);
 				std::lock_guard hold(replies[peer].mutex);
@@ -2894,15 +3007,20 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	const auto elapsed = ms_since(start);
 	const auto stalled = stalls.stop();
 	lags.stop();
+	std::uint64_t kernel = 0;  // the longest kernel wait of a loop that carries the group
+	for (NodeId n = 1; n <= 3; ++n)
+		for (std::uint32_t k = 0; k != L; ++k)
+			if (carries(n, k))
+				kernel = std::max(kernel, lags.kernel_wait(n - 1, k));
 	auto s = c.nodes[leader]->state(g);
 	const bool kept = s && s->role == Role::Leader && s->term == term;
 	std::uint64_t held = 0;
 	for (auto *n : all)
 		for (auto &p : n->per)
 			held = std::max<std::uint64_t>(held, p->io.longest);
-	const auto host = held + stalled, bound = 2'000 + host;
+	const auto host = held + stalled + kernel, bound = 2'000 + host;
 	const auto led = c.nodes[leader]->per[group_loop]->io.longest.load();  // the leader's own longest journal operation
-	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || led >= 1'000;
+	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || kernel >= 1'000 || led >= 1'000;
 	for (auto &m : misses)
 		std::printf("fetch-alongside: %s\n", m.c_str());
 	std::printf("fetch-alongside: links to nodes 1, 2 and 3 on loops %u, %u and %u of %u; the group on loop %u\n",
@@ -2931,11 +3049,13 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	std::printf("fetch-alongside: the host stalled this process at most %llu ms (a stack dump, not counted: %llu ms); replies built on a loop (asked again): %llu\n",
 				(unsigned long long)stalled, (unsigned long long)dump_stall.load(), (unsigned long long)(replies[1].on_loop + replies[2].on_loop + replies[3].on_loop));
 	std::printf("fetch-alongside: %u rounds of %zu x 8 MiB fetched through 1 MiB lane budgets in %llu ms, %u of %u exact; %u commits "
-				"beside them, each on all three within %llu ms (2,000 plus the host's %llu: a journal operation's %llu, a stall's %llu): %s "
+				"beside them, each on all three within %llu ms (2,000 plus the host's %llu: a journal operation's %llu, a stall's %llu, a "
+				"loop's kernel wait %llu): %s "
 				"(slowest %llu ms; 4 quiet ones before, slowest %llu ms); node %llu leads in term %llu throughout "
 				"(its own longest journal operation %llu ms): %s\n",
 				round, pairs.size(), (unsigned long long)elapsed, exact, rounds * unsigned(pairs.size()), commits, (unsigned long long)bound,
-				(unsigned long long)host, (unsigned long long)held, (unsigned long long)stalled, timely ? "yes" : "NO", (unsigned long long)slowest,
+				(unsigned long long)host, (unsigned long long)held, (unsigned long long)stalled, (unsigned long long)kernel, timely ? "yes" : "NO",
+				(unsigned long long)slowest,
 				(unsigned long long)quiet, (unsigned long long)leader, (unsigned long long)term, (unsigned long long)led,
 				kept ? "yes" : leads ? "no, allowed: the host or its own journal operation held it past the election timeout" : "NO");
 	assert(round == rounds && exact == rounds * pairs.size() && timely && leads);

@@ -89,9 +89,10 @@ once a checkpoint covers it (Core's `peer_wire_limits`, M8).
 
 `test/transport/node_hello_test.cc` checks the bytes field by field and each malformed field;
 `fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos (as does `fuzz/fuzz_decoders.cc` case
-9). `admission_nodes_test boot` checks the boot: a copy's boot refused both ways (node 2's call
-first and alone, so its dial hears the reason; `boot crossed` holds node 1's dial so it lands first:
-node 2 hears nothing, node 1's refused dials stop with its call, and the case ends linked), a dial held in its check across the peer's boot change (the call bound to the
-refused link ends at once, the redial links), the admitted boot linking, and a hello naming a
-newer directory checked after the fetch (mutant `skip-boot-check`,
+9). `admission_nodes_test boot` checks the boot, in two orders: a copy's boot refused both ways (node
+2's call first and alone, so its dial hears the reason; then node 1's dial held so it lands first:
+node 2 hears nothing, node 1's refused dials stop with its call, and the case ends linked), a dial
+held in its check across the peer's boot change (the call bound to the refused link ends at once,
+the redial links), the admitted boot linking, and a hello naming a newer directory checked after
+the fetch (mutant `skip-boot-check`,
 `test/transport/admission_mutants.py`).

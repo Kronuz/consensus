@@ -638,7 +638,7 @@ void redial_case() {
 //
 // Node 2 hears a refusal only through its own dial, so its call goes first, alone: a call node 2
 // binds to a link node 1's dial started at node 2's reply ends with that link and is not sent
-// again, and node 2 then dials nothing (hello.md). `crossed` runs the other order, node 1's dial
+// again, and node 2 then dials nothing (hello.md). `crossed` is the other order, node 1's dial
 // landing first and held: node 2 hears nothing, node 1's refused dials stop with its call, and
 // the rest of the case links as in any order. `hears` expects the hearing there as well, which
 // the contract refuses: the old test's check, kept for a job that must fail.
@@ -796,6 +796,13 @@ void boot_case(bool crossed, bool hears) {
 	one.stop();
 	two.stop();
 	three.stop();
+}
+
+// Both orders in turn; `only_crossed` runs the crossed one alone.
+void boot_cases(bool only_crossed, bool hears) {
+	if (!only_crossed)
+		boot_case(false, false);
+	boot_case(true, hears);
 }
 
 // An expired certificate is refused on the shared port, by accept and by dial, before any hello.
@@ -1512,7 +1519,7 @@ int main(int argc, char **argv) {
 	else if (which == "flood")
 		flood_case();
 	else if (which == "boot")
-		boot_case(argc > 3 && std::string(argv[3]) == "crossed", argc > 4 && std::string(argv[4]) == "hears");
+		boot_cases(argc > 3 && std::string(argv[3]) == "crossed", argc > 4 && std::string(argv[4]) == "hears");
 	else if (which == "redial")
 		redial_case();
 	else if (which == "forged")

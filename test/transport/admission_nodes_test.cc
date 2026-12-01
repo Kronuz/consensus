@@ -638,10 +638,12 @@ void redial_case() {
 //
 // Node 2 hears a refusal only through its own dial, so its call goes first, alone: a call node 2
 // binds to a link node 1's dial started at node 2's reply ends with that link and is not sent
-// again, and node 2 then dials nothing (hello.md). `crossed` replays the other order, node 1's
-// dial landing first, to show that node 2 then hears nothing.
+// again, and node 2 then dials nothing (hello.md). `crossed` runs the other order, node 1's dial
+// landing first and held: node 2 hears nothing, node 1's refused dials stop with its call, and
+// the rest of the case links as in any order. `hears` expects the hearing there as well, which
+// the contract refuses: the old test's check, kept for a job that must fail.
 constexpr std::uint32_t duplicate = 1;
-void boot_case(bool crossed) {
+void boot_case(bool crossed, bool hears) {
 	const auto boot = [](char c) {
 		Identity id{};
 		id.fill(c);
@@ -726,12 +728,14 @@ void boot_case(bool crossed) {
 		return sum;
 	};
 	bool named = false;
+	std::size_t refusals = 0;
 	{
 		std::lock_guard hold(heard_mutex);
+		refusals = heard.size();
 		for (auto [peer, reason] : heard)
 			named |= peer == 1 && reason == duplicate;
 	}
-	std::printf("  node 1 refused %llu hellos; node 2 heard %zu refusals\n", (unsigned long long)refused_here(), heard.size());
+	std::printf("  node 1 refused %llu hellos; node 2 heard %zu refusals\n", (unsigned long long)refused_here(), refusals);
 	for (auto *h : {&one, &two}) {
 		LinkStats sum{};
 		for (std::uint32_t k = 0; k != h->loops.size(); ++k) {
@@ -748,7 +752,13 @@ void boot_case(bool crossed) {
 	// Node 2 has no check of its own: it starts node 1's dial at its reply, which node 1 then
 	// closes on reading node 2's boot.
 	check(!one.established(), "node 1 links to node 2 neither way");
-	check(named, "node 2 hears node 1's refusal and its reason: duplicate");
+	if (crossed && !hears)
+		check(!refusals, "node 2 hears nothing of a refusal on a dial it did not make");
+	else
+		check(named, "node 2 hears node 1's refusal and its reason: duplicate");
+	const auto stopped = refused_here();
+	std::this_thread::sleep_for(300ms);  // six redial spacings past both calls' end
+	check(refused_here() == stopped, "node 1's refused dials stop with the calls that wanted them");
 	gate = true;
 	auto e = one.call(2, echo, "dialed across the change", 6000ms);
 	check(until([&] { return holding.load() && linked_here(); }, 4000ms),
@@ -1491,7 +1501,7 @@ int main(int argc, char **argv) {
 	else if (which == "flood")
 		flood_case();
 	else if (which == "boot")
-		boot_case(argc > 3 && std::string(argv[3]) == "crossed");
+		boot_case(argc > 3 && std::string(argv[3]) == "crossed", argc > 4 && std::string(argv[4]) == "hears");
 	else if (which == "redial")
 		redial_case();
 	else if (which == "forged")

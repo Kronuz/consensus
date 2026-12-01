@@ -357,6 +357,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 			COMMAND consensus_transport_admission_nodes_test ${CMAKE_CURRENT_BINARY_DIR}/admission-fixture ${c})
 		set_tests_properties(consensus_transport_admission_nodes_${c} PROPERTIES FIXTURES_REQUIRED consensus_admission TIMEOUT 60)
 	endforeach()
+	add_test(NAME consensus_transport_admission_nodes_boot_crossed
+		COMMAND consensus_transport_admission_nodes_test ${CMAKE_CURRENT_BINARY_DIR}/admission-fixture boot crossed)
+	set_tests_properties(consensus_transport_admission_nodes_boot_crossed PROPERTIES FIXTURES_REQUIRED consensus_admission TIMEOUT 60)
 	foreach(c join refused renew remove epoch)
 		foreach(p ca pins)
 			add_test(NAME consensus_transport_admission_nodes_${c}_${p}

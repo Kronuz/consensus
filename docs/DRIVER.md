@@ -306,19 +306,20 @@ On an id that is not open, `leave` does step 2 alone, and nothing for an id the 
 hold, so a host that lost track of a leave repeats it. While a leave runs, `open` of the id fails as
 on an open group.
 
-**Refusals.** Step 2 writes nothing when the host refuses it:
+**Refusals and failures.** Step 2 writes nothing when the host refuses it. `leave` answers by the
+host's state after the error, not by its errno:
 
-| Host's refusal | When | `leave` |
+| Host's error | When | `leave` |
 |---|---|---|
 | `std::system_error(EWOULDBLOCK)`, records staged or in flight | the group's last records wait for a turn (a fenced Worker's, or a released group's) | waits for the turn that writes them (`TurnDriver::durable`), then runs step 2 again |
 | `std::system_error(EWOULDBLOCK)`, a hold | a Store outside this Driver holds the group | fails with that error; nothing is deleted |
-| `std::system_error(EIO)` | the group is in doubt (a failed close or a failed first delete commit), or the loop's turn driver failed | fails with `close_in_doubt`; every leave fails so until the host reopens, which finds the group whole or gone; `leave` then deletes what is left |
+| `std::system_error(EIO)`, a refusal | the group is in doubt (a failed close or a failed first delete commit), or the loop's turn driver failed | fails with `close_in_doubt`; every leave fails so until the host reopens, which finds the group whole or gone; `leave` then deletes what is left |
+| any error of the first commit (`EIO`, `ENOSPC`, ...) | the commit failed: the host keeps the group in doubt | fails with `close_in_doubt`, as the row above |
+| any error after the first commit (`EIO`, ...) | removing artifacts, their directory sync, or the second commit failed: the group is deleted (`status` is `none`) | fails with that error, never `close_in_doubt`: the delete is done, the host's next open or create removes what is left, and a repeated `leave` completes |
 | `std::logic_error` | the group is lost | fails with that error |
 
-A failure after step 2's first commit (removing artifacts, the second commit) leaves the group
-deleted: `leave` fails with the IO error, the host's next open or create removes what is left,
-and a repeated `leave` completes. A shutdown while `leave` waits completes it with
-`task::cancelled` and deletes nothing; a later `leave` deletes the group.
+A shutdown while `leave` waits completes it with `task::cancelled` and deletes nothing; a later
+`leave` deletes the group.
 
 **A crash** keeps the whole old replica or none of it. Before step 2's first commit is durable the
 group recovers as it was: closed in the table (its checkpoint), or released (its checkpoint and
@@ -334,7 +335,8 @@ the leader's log, or, when the leader's checkpoint compacted the log it needs, b
 
 `driver_leave_test` checks it: `log` and `snapshot` rejoin by value from a closed group, `released`
 from a released one, `not_open` leaves an id not open, `busy` waits for a staged record's turn,
-`in_doubt` fails a delete's first commit, and `crash` and `crash_released` cut power at every disk
+`in_doubt` and `in_doubt_nospace` fail a delete's first commit (EIO, ENOSPC), `past_commit` fails
+it after that commit, and `crash` and `crash_released` cut power at every disk
 operation of the leave of a closed and of a released group. `test/driver_mutants.py
 leave-skips-delete` deletes nothing, and `log` fails; `leave-no-retry` fails on EWOULDBLOCK, and
 `busy` fails.

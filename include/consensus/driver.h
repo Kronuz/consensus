@@ -1163,17 +1163,29 @@ private:
 		for (auto* x = g.head; x;) { auto* next = x->next; complete(g, *x, x->leaving ? left : nullptr); x = next; }
 	}
 	// leave's delete, on the group's loop with no Store of this Driver holding it: a closed or
-	// released group goes; one the host does not hold (never held, or deleted) needs nothing. EIO
-	// (the group in doubt, or the loop's turn driver failed) is close_in_doubt.
+	// released group goes; one the host does not hold (never held, or deleted) needs nothing.
 	std::exception_ptr remove(GroupId id) noexcept {
 		try {
 			if (host_.status(id) == kronuz::journal::GroupStatus::none) { return nullptr; }
 			host_.delete_group(id);
 			return nullptr;
-		} catch (const std::system_error& e) {
-			if (e.code() == std::errc::io_error) { return std::make_exception_ptr(close_in_doubt(e.what())); }
-			return std::current_exception();
-		} catch (...) { return std::current_exception(); }
+		} catch (...) { return removal_error(id, std::current_exception()); }
+	}
+	// A failed delete, by what the host keeps after it: a group in doubt (a failed commit, any
+	// errno) or on a failed loop (EIO) is close_in_doubt; a group gone passes the error through.
+	std::exception_ptr removal_error(GroupId id, std::exception_ptr error) const noexcept {
+		bool doubt = false, gone = false;
+		try {
+			const auto entry = host_.entry(id);
+			doubt = entry && entry->in_doubt;
+			gone = !doubt && host_.status(id) == kronuz::journal::GroupStatus::none;
+		} catch (...) {}
+		if (gone) { return error; }
+		try { std::rethrow_exception(error); }
+		catch (const std::system_error& e) { if (doubt || e.code() == std::errc::io_error) { return std::make_exception_ptr(close_in_doubt(e.what())); } }
+		catch (const std::exception& e) { if (doubt) { return std::make_exception_ptr(close_in_doubt(e.what())); } }
+		catch (...) {}
+		return error;
 	}
 	// delete_group's EWOULDBLOCK while the group's records are staged or in flight: a turn ends it.
 	// A hold, by a Store outside this Driver, does not: the leave fails with it.

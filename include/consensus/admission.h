@@ -89,12 +89,10 @@ inline EventAdmissionPlan plan_event(const Event& event, bool busy, Limits limit
 					admit(message);
 					for (const auto& more : value.more) { admit(more); }
 					if (!busy) { add(command ? AdmissionClass::Normal : AdmissionClass::Control, storage_batch_size(true, true, entries, total)); }
-				} else if constexpr (std::is_same_v<M, PreVoteResponse>) {
-					// A pre-vote quorum starts the campaign: ballot, no-op, and commit continuation.
+				} else if constexpr (std::is_same_v<M, PreVoteResponse> || std::is_same_v<M, TimeoutNow>) {
+					// A pre-vote quorum or a transfer starts a campaign, which a sole voter wins at
+					// once (quorum 1): ballot, no-op, and commit continuation, as a Tick's.
 					if (!busy) { add(AdmissionClass::Control, hard); add(AdmissionClass::Control, noop); add(AdmissionClass::Control, hard); }
-				} else if constexpr (std::is_same_v<M, TimeoutNow>) {
-					// The target campaigns at once: its ballot.
-					if (!busy) { add(AdmissionClass::Control, hard); }
 				} else if constexpr (std::is_same_v<M, PreVoteRequest>) {
 					// Answered without persistence.
 				} else if constexpr (std::is_same_v<M, VoteResponse>) {

@@ -31,8 +31,13 @@
 //   not_open   leave on an id not open deletes a closed group, and on one the host does not hold,
 //              nothing
 //   busy       a record of the released group is staged: leave waits for its turn, then deletes
-//   in_doubt   the delete's first commit fails: leave fails with close_in_doubt until a restart,
-//              which finds the group whole or gone; a leave then deletes what is left
+//   in_doubt   the delete's first commit fails (EIO): leave fails with close_in_doubt until a
+//              restart, which finds the group whole or gone; a leave then deletes what is left
+//   in_doubt_nospace
+//              the same, the first commit's shard write failing with ENOSPC
+//   past_commit
+//              the delete fails after its first commit: the group is gone, leave fails with the
+//              IO error, and a repeated leave completes
 //   crash, crash_released
 //              node 3's disk loses power at each of its operations through the leave of a closed
 //              (a released) group (`crash STRIDE`: every STRIDE-th): it restarts with the whole
@@ -49,6 +54,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -417,6 +424,11 @@ template <class E> bool is(std::exception_ptr error) {
 	try { if (error) { std::rethrow_exception(error); } } catch (const E&) { return true; } catch (...) {}
 	return false;
 }
+// A std::system_error's errno, or 0.
+int error_number(std::exception_ptr error) {
+	try { if (error) { std::rethrow_exception(error); } } catch (const std::system_error& e) { return e.code().value(); } catch (...) {}
+	return 0;
+}
 
 // Node 3 checkpoints, then takes the commands and the removal of remove_three: its group's records
 // pass its checkpoint, so a close releases it rather than closing it into the host's table.
@@ -481,16 +493,16 @@ void busy() {
 	c.rejoin();
 }
 
-// EIO: the delete's first commit fails at its directory sync, so the group is in doubt: leave
+// The delete's first commit fails (`fault`), so the group is in doubt, whatever the errno: leave
 // fails with close_in_doubt, again until the host reopens. A clean restart finds the group whole
 // or gone; whole, it recovers intact and leaves.
-void in_doubt() {
+void in_doubt(fl::fault fault) {
 	Cluster c;
 	remove_past_checkpoint(c);
 	auto& three = c.nodes.at(3);
 	const auto before = three.applied;
 	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::stored, "node 3's close releases its group");
-	three.disk.add_fault(fl::fault{fl::op::sync_directory, 1, EIO, false});
+	three.disk.add_fault(fault);
 	auto error = three.call(three.driver->leave(group));
 	three.disk.clear_faults();
 	check(is<close_in_doubt>(error), "the leave whose commit fails ends with close_in_doubt: " + what(error));
@@ -512,6 +524,35 @@ void in_doubt() {
 	}
 	std::cerr << "in_doubt: the restart finds the group " << (status == j::GroupStatus::none ? "gone" : "whole") << '\n';
 	c.rejoin();
+}
+
+// The delete fails after its first commit (an artifact's unlink, their directory sync, the second
+// commit): the group is gone, so leave fails with the IO error, not close_in_doubt; a repeated
+// leave completes and the host's reopen keeps nothing.
+void past_commit() {
+	const std::pair<fl::fault, std::string> faults[]{
+		{fl::fault{fl::op::remove, 2, EIO, false}, "an artifact's unlink"},
+		{fl::fault{fl::op::sync_directory, 2, EIO, false}, "the unlinks' directory sync"},
+		{fl::fault{fl::op::sync, 2, EIO, false}, "the second commit's file sync"},
+		{fl::fault{fl::op::replace, 2, EIO, false}, "the second commit's rename"},
+	};
+	for (const auto& [fault, at] : faults) {
+		Cluster c;
+		remove_past_checkpoint(c);
+		auto& three = c.nodes.at(3);
+		check(c.checkpoint(three), at + ": node 3 checkpoints again, so its group keeps artifacts");
+		check(!three.call(three.driver->close(group)) && three.files() > 0, at + ": node 3 closes its group");
+		three.disk.add_fault(fault);
+		const auto error = three.call(three.driver->leave(group));
+		three.disk.clear_faults();
+		check(error_number(error) == EIO && !is<close_in_doubt>(error), at + " fails the leave with the IO error: " + what(error));
+		check(three.status() == j::GroupStatus::none && three.driver->groups() == 0, at + ": the group is gone and the Driver holds no row of it");
+		const auto again = three.call(three.driver->leave(group));
+		check(!again, at + ": a repeated leave completes: " + what(again));
+		c.reboot(three, false);
+		check(three.status() == j::GroupStatus::none && three.files() == 0, at + ": the reopened host keeps nothing of the group");
+		c.rejoin();
+	}
 }
 
 // A2: node 3's disk fails at its k-th operation from the leave's start, for every k through the
@@ -575,7 +616,9 @@ const std::map<std::string, void (*)()> cases{
 	{"released", &released},
 	{"not_open", &not_open},
 	{"busy", &busy},
-	{"in_doubt", &in_doubt},
+	{"in_doubt", [] { in_doubt(fl::fault{fl::op::sync_directory, 1, EIO, false}); }},
+	{"in_doubt_nospace", [] { in_doubt(fl::fault{fl::op::write, 1, ENOSPC, false}); }},
+	{"past_commit", &past_commit},
 	{"crash", [] { crash(false); }},
 	{"crash_released", [] { crash(true); }},
 };

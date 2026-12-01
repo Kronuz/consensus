@@ -708,6 +708,19 @@ void boot_case() {
 			named |= peer == 1 && reason == duplicate;
 	}
 	std::printf("  node 1 refused %llu hellos; node 2 heard %zu refusals\n", (unsigned long long)refused_here(), heard.size());
+	for (auto *h : {&one, &two}) {
+		LinkStats sum{};
+		for (std::uint32_t k = 0; k != h->loops.size(); ++k) {
+			const auto s = h->loops[k]->at([&] { return h->transport->link_stats(k); });
+			sum.established += s.established;
+			sum.refused += s.refused;
+			sum.abandoned += s.abandoned;
+			sum.boot_refused += s.boot_refused;
+		}
+		std::printf("  node %llu: established %llu refused %llu abandoned %llu boot_refused %llu\n", (unsigned long long)h->node,
+					(unsigned long long)sum.established, (unsigned long long)sum.refused, (unsigned long long)sum.abandoned,
+					(unsigned long long)sum.boot_refused);
+	}
 	// Node 2 has no check of its own: it starts node 1's dial at its reply, which node 1 then
 	// closes on reading node 2's boot.
 	check(!one.established(), "node 1 links to node 2 neither way");

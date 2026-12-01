@@ -42,6 +42,12 @@ MUTANTS = {
         "\t\t\tw.fence(g.fence_reason);\n",
         "",
     ),
+    # leave() closes its group and deletes nothing (docs/DRIVER.md, Leave and rejoin): the host
+    # keeps the closed group, so node 3's fresh create fails in driver_leave_test.
+    "leave-skips-delete": ("driver.h",
+        "\t\t\thost_.delete_group(id);\n",
+        "",
+    ),
     # A local checkpoint captures none of the retained log above its boundary (msg-1).
     "checkpoint-drops-suffix": ("core.h",
         "\t\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, entries_.size() - first)); }\n",

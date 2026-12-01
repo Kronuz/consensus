@@ -79,6 +79,9 @@ struct compacted : std::runtime_error { compacted() : std::runtime_error("the pl
 struct transfer_failed : std::runtime_error { transfer_failed() : std::runtime_error("leadership transfer failed") {} };
 struct needs_peer : std::runtime_error { needs_peer() : std::runtime_error("the call needs another voting member") {} };
 struct close_in_doubt : std::runtime_error { using std::runtime_error::runtime_error; };
+// leave(): the host keeps the group open, its records past its last checkpoint (or fenced), so
+// it did not close into the host's table and nothing was deleted; the replica recovers intact.
+struct not_at_rest : std::runtime_error { using std::runtime_error::runtime_error; };
 using stalled = kronuz::journal::stalled;
 
 struct GroupOptions {
@@ -162,6 +165,7 @@ struct Waiter {
 	std::optional<CheckpointId> checkpoint;
 	std::vector<char> chunk, ahead;
 	bool chunk_final = false, offered_final = false, chunk_loaded = false;
+	bool leaving = false;       // a close that leave() made: the group's state is deleted after it
 };
 
 }  // namespace driver_detail
@@ -458,6 +462,27 @@ public:
 		if (found == groups_.end()) { co_await call.leave(); co_return; }
 		auto& g = *found->second;
 		call.waiter.admitted = true;
+		call.link(g);
+		if (!g.closing) { begin_close(g); }
+		mark_ready(g);
+		co_await call;
+	}
+	// Closes the group as close() does, then deletes its log, checkpoint and image from the host
+	// (Host::delete_group), so a later create starts it empty (docs/DRIVER.md, Leave and rejoin).
+	// not_at_rest when it did not close into the host's table: nothing is deleted.
+	task::task<void> leave(GroupId id) {
+		Call call(*this, Kind::close, {});
+		co_await call.enter();
+		if (stopping_) { call.fail(std::make_exception_ptr(task::cancelled{})); co_await call; co_return; }
+		auto found = groups_.find(id);
+		if (found == groups_.end()) {
+			if (host_.loop(id) != loop_) { call.fail(std::make_exception_ptr(std::invalid_argument("the group is placed on another loop"))); }
+			else if (auto error = remove(id)) { call.fail(std::move(error)); }
+			if (call.failed) { co_await call; } else { co_await call.leave(); }
+			co_return;
+		}
+		auto& g = *found->second;
+		call.waiter.admitted = true; call.waiter.leaving = true;
 		call.link(g);
 		if (!g.closing) { begin_close(g); }
 		mark_ready(g);
@@ -1134,7 +1159,22 @@ private:
 		// The channel goes first, once drained: the closing Worker ended its transfer.
 		if (g.install) { g.install->channel.run_one(tick(g)); g.install.reset(); }
 		g.worker.reset(); g.closed = true;
-		for (auto* x = g.head; x;) { auto* next = x->next; complete(g, *x); x = next; }
+		// leave's delete runs here, right after the Store closed into the host's table.
+		bool leaving = false;
+		for (auto* x = g.head; x; x = x->next) { leaving |= x->leaving; }
+		const auto left = leaving ? remove(g.id) : nullptr;
+		for (auto* x = g.head; x;) { auto* next = x->next; complete(g, *x, x->leaving ? left : nullptr); x = next; }
+	}
+	// leave's delete, on the group's loop with no Store holding it: a group closed into the host's
+	// table goes; one the host does not hold (never held, or deleted) needs nothing.
+	std::exception_ptr remove(GroupId id) noexcept {
+		try {
+			const auto status = host_.status(id);
+			if (status == kronuz::journal::GroupStatus::none) { return nullptr; }
+			if (status != kronuz::journal::GroupStatus::closed) { return std::make_exception_ptr(not_at_rest("consensus: the group did not close into the host's table; nothing was deleted")); }
+			host_.delete_group(id);
+			return nullptr;
+		} catch (...) { return std::current_exception(); }
 	}
 
 	Install& installing(Group& g) {

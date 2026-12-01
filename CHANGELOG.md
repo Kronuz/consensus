@@ -6,6 +6,12 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-01
+
+### Added
+
+- `Driver::leave(id)` ([docs/DRIVER.md](docs/DRIVER.md), Leave and rejoin): closes the group as `close` does and then, on its loop in the same step, deletes what the host keeps of it, its log records, checkpoint and image (journal's `Host::delete_group`), so the node rejoins as a new learner incarnation whose `create` starts the group empty. A group that did not close into the host's table (records past its checkpoint, or fenced) fails it with `not_at_rest` and keeps everything; on an id not open it deletes a closed group, and completes for one the host does not hold. A power cut keeps the whole old replica or none (`driver_leave_test`, mutant `leave-skips-delete`).
+
 ## 2026-11-30
 
 ### Changed

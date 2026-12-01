@@ -1050,7 +1050,7 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 		std::printf("fetch: one 16 KB record held %llu ms in SSL_write %s, on host 2's loop %d (bulk loops from %u)\n",
 					(unsigned long long)stall.count(), SendStall::fired ? "yes" : "NEVER", SendStall::loop_of(two),
 					two.transport->loops());
-	std::printf("fetch: the 16 MiB reply took %llu ms to build, replies built on host 2's loop %llu; the longest turn until it "
+	std::printf("fetch: the 16 MiB reply took %llu ms to build, %llu replies built by the reader on its loop; the longest turn until it "
 				"arrived of the Bulk links' loops: host 1's %llu ms, host 2's %llu ms; of the Control links' loops: %llu ms, %llu ms "
 				"(in the whole case: %llu, %llu; %llu, %llu)\n",
 				(unsigned long long)built_ms.load(), (unsigned long long)on_loop.load(), (unsigned long long)turned[0],
@@ -1577,6 +1577,41 @@ bool removed_mid_fetch() {
 	return ok;
 }
 
+// remove_node(2) and admit_node(2) on host 1's Control loop while its bulk loop is busy, then a
+// call: the bulk loop runs the remove, the admit's route and the call back to back, before its
+// aborted link's end, and the call still dials a new link and completes, as a call does after a
+// remove and an admit on one loop.
+bool readmitted() {
+	Host one(1, 2), two(2, 2);
+	Server server;
+	one.open(addresses({&two}));
+	two.open(addresses({&one}));
+	server.install(*two.transport);
+	one.start();
+	two.start();
+	auto first = call_of(one, 2, echo, "first", 10s);
+	const bool up = until([&] { return first->done.load(); }, 10s) && first->status.outcome == rpc::Outcome::ok;
+	const auto bulk = one.transport->bulk_loop_of_node(2);
+	const auto before = established(one, bulk);
+	one.post(bulk, [] { std::this_thread::sleep_for(200ms); });
+	const auto address = addresses({&two}).at(2);
+	one.control(2, [&] {
+		one.transport->remove_node(2);
+		one.transport->admit_node(2, address);
+		return 0;
+	});
+	auto again = call_of(one, 2, echo, "again", 10s);
+	const bool done = until([&] { return again->done.load(); }, 15s);
+	const auto after = established(one, bulk);
+	const bool ok = said("readmitted: remove_node and admit_node with the bulk loop busy, then a call: it completes on a new Bulk link",
+						 up && done && again->status.outcome == rpc::Outcome::ok && again->on == int(bulk) && after == before + 1);
+	std::printf("bulk-loops: readmitted: the call ended %d on loop %d; Bulk links established on host 1's bulk loop %llu, then %llu\n",
+				int(again->status.outcome), again->on.load(), (unsigned long long)before, (unsigned long long)after);
+	one.stop();
+	two.stop();
+	return ok;
+}
+
 // A Bulk link ends with a group's frames queued: host 2's bulk loop is held 1.5 s against host
 // 1's 1 s dead_after, with data frames of 40,000 B against a 64 KiB window, so one is out and
 // nine are queued when host 1 ends the link dead. The nine go on the next Bulk link, in order. A
@@ -1734,7 +1769,7 @@ bool drain_mid_send() {
 
 // The Events table of host-transport.md's Bulk loops, row by row (accept, dial, Control and Bulk
 // link ends, remove_node, stop() and drain() with a bulk loop mid-send).
-bool bulk_loops() { return placement() & removed_mid_fetch() & requeued() & stop_mid_send() & drain_mid_send(); }
+bool bulk_loops() { return placement() & removed_mid_fetch() & readmitted() & requeued() & stop_mid_send() & drain_mid_send(); }
 
 // T5: host 2's loop that does not read node 1's connection is held 2 s; calls served on the
 // connection's loop keep their latency, since a lane frame never waits on another loop.

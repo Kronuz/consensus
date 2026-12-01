@@ -468,6 +468,7 @@ void busy() {
 	check(!three.call(three.driver->close(group)) && three.status() == j::GroupStatus::stored, "node 3's close releases its group");
 	three.pause_turns();
 	auto& turns = three.host->driver(0);
+	(void)turns.live(group);  // indexed again, as at a release whose records are still staged: settle evicted it
 	turns.stage(j::TurnRecord{group, turns.sequence(group) + 1, j::TurnRecordKind::Batch, "staged"});
 	bool done = false; std::exception_ptr error;
 	task::spawn(task::scheduler_ref::of(three.scheduler), three.driver->leave(group), [&](std::exception_ptr e) { done = true; error = e; });

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pipelined proposals' commits per second (docs/perf/driver-pipeline.md), from a checkout's root:
-#   driver-pipeline.sh build-macos|build-linux|macos|linux [BEFORE]
+#   driver-pipeline.sh build-macos|build-linux|macos|linux|smoke-linux [BEFORE]
 # Builds consensus_driver_pipeline_bench twice: "after" from HEAD, "before" from HEAD with
 # include/ from BEFORE (default deb12f7, main when the quest started), so both run the same
 # bench. `macos` runs the rows here, `linux` in the Linux gate VM (real fdatasync on its virtio
@@ -37,12 +37,15 @@ for bytes in 4096 65536; do
 		done
 	done
 done'
+# smoke-linux: one short row per arm, to prove the VM harness (not a measurement).
+SMOKE='for arm in before after; do echo -n "$arm: "; $BIN/$arm/bin bench $DATA 4 1 4096 16; done'
 
 case $what in
 build-macos) build_here; exit 0;;
 macos) build_here; echo "macOS $(sw_vers -productVersion) $(uname -m), key $key"; BIN=$work/$key DATA=$work/data bash -c "$ROWS"; exit 0;;
 build-linux|linux) ;;
-*) echo "usage: driver-pipeline.sh build-macos|build-linux|macos|linux [BEFORE]" >&2; exit 2;;
+smoke-linux) ROWS=$SMOKE;;
+*) echo "usage: driver-pipeline.sh build-macos|build-linux|macos|linux|smoke-linux [BEFORE]" >&2; exit 2;;
 esac
 
 # The VM: started if stopped, and stopped again by the job that started it.

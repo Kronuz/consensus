@@ -1438,19 +1438,22 @@ struct Ended {
 	std::atomic<bool> done{false};
 	std::atomic<int> on{-1};
 	rpc::Status status;
+	RpcCall call;  // on the call's loop
 };
+// A call whose response is consumed as it arrives, so an answered call ends ok.
 std::shared_ptr<Ended> call_of(Host &from, NodeId to, rpc::MethodId method, std::string request, std::chrono::milliseconds deadline) {
 	auto e = std::make_shared<Ended>();
 	from.at(to, [&] {
 		rpc::Events events;
-		events.body = [](std::string_view, bool) {};
+		events.body = [e, &from](std::string_view bytes, bool) { from.transport->consume(e->call, bytes.size()); };
 		events.done = [e, &from](const rpc::Status &s) {
 			e->status = s;
 			e->on = loop_here(from);
 			e->done = true;
 		};
 		const auto n = request.size();
-		from.transport->call(to, method, {.deadline = rpc::Clock::now() + deadline, .total = n}, std::move(request), std::move(events));
+		e->call = from.transport->call(to, method, {.deadline = rpc::Clock::now() + deadline, .total = n}, std::move(request),
+									   std::move(events));
 		return 0;
 	});
 	return e;
@@ -1609,8 +1612,10 @@ bool readmitted() {
 	const auto after = established(one, bulk);
 	const bool ok = said("readmitted: remove_node and admit_node with the bulk loop busy, then a call: it completes on a new Bulk link",
 						 up && done && again->status.outcome == rpc::Outcome::ok && again->on == int(bulk) && after == before + 1);
-	std::printf("bulk-loops: readmitted: the call ended %d on loop %d; Bulk links established on host 1's bulk loop %llu, then %llu\n",
-				int(again->status.outcome), again->on.load(), (unsigned long long)before, (unsigned long long)after);
+	std::printf("bulk-loops: readmitted: the first call ended %d; the call after ended %d on loop %d; Bulk links established on host "
+				"1's bulk loop %llu, then %llu\n",
+				int(first->status.outcome), int(again->status.outcome), again->on.load(), (unsigned long long)before,
+				(unsigned long long)after);
 	one.stop();
 	two.stop();
 	return ok;

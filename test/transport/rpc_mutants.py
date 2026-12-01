@@ -74,6 +74,11 @@ MUTANTS = {
     # rpc_host_test fetch-stall: Bulk on the node's group loop, beside its Control link and groups
     "bulk-on-group-loops": [(HOST, "\t\treturn groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);",
                              "\t\treturn loop_of_node(node);")],
+    # rpc_host_test bulk-loops placement: an accepted Bulk connection stays on the node's group loop
+    "accept-by-node": [(HOST, "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };",
+                        "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane) { return loops_[loop_of_node(node)].links.get(); };")],
+    # rpc_host_test bulk-loops remove-node: remove_node leaves the bulk loop's route, Bulk link and calls
+    "remove-control-only": [(HOST, "\t\t\tthere.links->unroute(node);\n", "")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE
     "sigpipe-default": [("test/transport/rpc_host_test.cc", "\tstd::signal(SIGPIPE, SIG_IGN);", "\t(void)0;")],
 }

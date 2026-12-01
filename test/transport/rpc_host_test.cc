@@ -37,6 +37,12 @@
 //   fetch-stall fetch's first part with one 16 KB record of host 2's held 3 s in SSL_write (macOS's
 //               sosend M_WAIT sleep): the bulk loop waits, heartbeats keep the same bound
 //               (control: bulk-on-group-loops)
+//   bulk-loops  the Events table of host-transport.md's Bulk loops as values: where each end's
+//               links, a call's events, the handler and the reader run; host 2's stop ends a call
+//               connection_aborted and reports node 2 gone on group loops only; remove_node mid
+//               fetch; a Bulk link that ends dead re-queues a group's frames; stop() and drain()
+//               while a bulk loop is held in a send (controls: bulk-on-group-loops, accept-by-node,
+//               remove-control-only)
 //   reader      T5: with host 2's other loop held 2 s, calls whose frames its connection's loop
 //               reads keep their latency (control: lane-via-other-loop)
 //   stop-drain  F18, D102: host 2 runs in a child process that stops itself (SIGSTOP) inside its
@@ -1413,6 +1419,323 @@ bool fetch_oversize() {
 // The ways a connection ends under a fetch (docs/mechanisms/rpc-lane.md, A fetch whose connection ends).
 bool fetch_ends() { return fetch_partial() & fetch_twice() & fetch_gone() & fetch_unverified() & fetch_removed() & fetch_oversize(); }
 
+// The loop of `host` whose thread runs this, or -1.
+int loop_here(const Host &host) {
+	for (std::size_t k = 0; k != host.loops.size(); ++k)
+		if (host.loops[k]->thread.get_id() == std::this_thread::get_id())
+			return int(k);
+	return -1;
+}
+// How many links `host`'s loop k established, dialed or accepted.
+std::uint64_t established(Host &host, std::uint32_t k) {
+	return host.loops[k]->at([&] { return host.transport->link_stats(k).established; });
+}
+// A call's end as the test sees it: its status and the loop its done ran on.
+struct Ended {
+	std::atomic<bool> done{false};
+	std::atomic<int> on{-1};
+	rpc::Status status;
+};
+std::shared_ptr<Ended> call_of(Host &from, NodeId to, rpc::MethodId method, std::string request, std::chrono::milliseconds deadline) {
+	auto e = std::make_shared<Ended>();
+	from.at(to, [&] {
+		rpc::Events events;
+		events.body = [](std::string_view, bool) {};
+		events.done = [e, &from](const rpc::Status &s) {
+			e->status = s;
+			e->on = loop_here(from);
+			e->done = true;
+		};
+		const auto n = request.size();
+		from.transport->call(to, method, {.deadline = rpc::Clock::now() + deadline, .total = n}, std::move(request), std::move(events));
+		return 0;
+	});
+	return e;
+}
+// Prints one check of bulk-loops and returns it.
+bool said(const char *what, bool value) {
+	std::printf("bulk-loops: %s: %s\n", what, value ? "ok" : "FAILED");
+	return value;
+}
+
+// The Events table (host-transport.md, Bulk loops), as values. Host 1 dials both lanes to host 2:
+// each end's Control link is on the node's group loop and its Bulk link on its bulk loop, accepted
+// ones included; a call's events, the served handler and the fetch reader run on bulk loops.
+// Host 2 stops with a call outstanding: it ends connection_aborted on host 1's bulk loop, and node
+// 2 is gone on each of host 1's group loops, on its own thread, never on the bulk loop.
+bool placement() {
+	constexpr std::uint32_t L = 2;
+	Host one(1, L), two(2, L);
+	std::atomic<int> read_on{-1}, served_on{-1}, gone_here{0}, gone_elsewhere{0};
+	HostTransportOptions server;
+	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+		read_on = loop_here(two);
+		return std::string("x");
+	};
+	one.open(addresses({&two}));
+	two.open(addresses({&one}), server);
+	two.transport->handle(hang, [&](RpcCall, const rpc::Incoming &) -> std::optional<rpc::Events> {
+		served_on = loop_here(two);
+		rpc::Events e;
+		e.body = [](std::string_view, bool) {};
+		return e;
+	});
+	const GroupId g = groups_on(L, 0, 1)[0];
+	one.stores({g});
+	two.stores({g});
+	std::atomic<int> delivered{0};
+	for (std::uint32_t k = 0; k != L; ++k) {
+		two.transport->on_deliver(k, [&](const Received &) { return ++delivered, true; });
+		one.transport->on_node_gone(k, [&, k](NodeId n) { (n == 2 && loop_here(one) == int(k) ? gone_here : gone_elsewhere)++; });
+	}
+	one.start();
+	two.start();
+	const auto at = one.transport->loop_of_group(g);
+	one.post(at, [&] { one.transport->send(at, LinkLane::Control, FrameKind::control, {g, 1, 2}, 2, "control"); });
+	const bool control = until([&] { return delivered >= 1; }, 10s);
+	auto f = fetch_of(one, "any");
+	const bool fetched = until([&] { return f->done.load(); }, 10s) && f->bytes == "x";
+	auto c = call_of(one, 2, hang, "never answered", 30s);
+	const bool served = until([&] { return served_on >= 0; }, 10s);
+	const auto bulk1 = one.transport->bulk_loop_of_node(2), bulk2 = two.transport->bulk_loop_of_node(1);
+	const auto control1 = one.transport->loop_of_node(2), control2 = two.transport->loop_of_node(1);
+	bool placed = true;
+	for (std::uint32_t k = 0; k != one.loops.size(); ++k) {
+		placed &= established(one, k) == (k == control1) + (k == bulk1);
+		placed &= established(two, k) == (k == control2) + (k == bulk2);
+	}
+	placed &= one.loops[bulk1]->at([&] { return one.transport->linked(bulk1, 2, LinkLane::Bulk); }) &&
+			  one.loops[control1]->at([&] { return one.transport->linked(control1, 2, LinkLane::Control); }) &&
+			  !one.loops[control1]->at([&] { return one.transport->linked(control1, 2, LinkLane::Bulk); });
+	bool ok = said("placement: a group frame on Control and a fetch on Bulk", control && fetched && served);
+	ok &= said("placement: each end's Control link on the node's group loop, its Bulk link on its bulk loop (dialed and accepted)", placed);
+	ok &= said("placement: the fetch reader and the served handler ran on host 2's bulk loop",
+			   read_on == int(bulk2) && served_on == int(bulk2));
+	two.stop();
+	const bool ended = until([&] { return c->done.load(); }, 10s);
+	ok &= said("placement: host 2 stops: the call outstanding on its Bulk link ends connection_aborted on host 1's bulk loop",
+			   ended && c->status.outcome == rpc::Outcome::connection_aborted && c->on == int(bulk1));
+	const bool reported = until([&] { return gone_here.load() == int(L); }, 10s);
+	std::this_thread::sleep_for(100ms);
+	ok &= said("placement: node 2 gone on each group loop of host 1, on its own thread, and never on the bulk loop",
+			   reported && gone_elsewhere == 0 && one.transport->stats(bulk1).gone == 0 && one.transport->stats(0).gone == 1 &&
+				   one.transport->stats(1).gone == 1);
+	std::printf("bulk-loops: placement: host 1 links by loop %llu/%llu/%llu, host 2 %llu/%llu/%llu; reader on %d, handler on %d; the call "
+				"ended %d on loop %d; gone %d here, %d elsewhere\n",
+				(unsigned long long)established(one, 0), (unsigned long long)established(one, 1), (unsigned long long)established(one, 2),
+				(unsigned long long)two.transport->link_stats(0).established, (unsigned long long)two.transport->link_stats(1).established,
+				(unsigned long long)two.transport->link_stats(2).established, read_on.load(), served_on.load(), int(c->status.outcome),
+				c->on.load(), gone_here.load(), gone_elsewhere.load());
+	one.stop();
+	return ok;
+}
+
+// remove_node(2) on host 1's Control loop with a fetch in flight (host 2's reader holds its bulk
+// loop 1.5 s): the fetch ends connection_aborted on host 1's bulk loop, never asked again; a call
+// made after it ends not_connected there at once; and neither lane to node 2 is linked.
+bool removed_mid_fetch() {
+	Host one(1, 2), two(2, 2);
+	HostTransportOptions server;
+	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+		std::this_thread::sleep_for(1500ms);
+		return std::string("x");
+	};
+	one.open(addresses({&two}));
+	two.open(addresses({&one}), server);
+	one.start();
+	two.start();
+	std::atomic<int> fetched_on{-1};
+	auto f = std::make_shared<Fetched>();
+	one.at(2, [&] {
+		one.transport->fetch(2, "held", [f, &fetched_on, &one](std::error_code e, std::optional<std::string> b) {
+			fetched_on = loop_here(one);
+			f->error = e;
+			f->bytes = std::move(b);
+			f->done = true;
+		});
+		return 0;
+	});
+	std::this_thread::sleep_for(300ms);  // the Call is out and the reader holds host 2's bulk loop
+	const auto start = steady::now();
+	one.control(2, [&] { return one.transport->remove_node(2), 0; });
+	auto after = call_of(one, 2, echo, "after", 10s);
+	const bool ended = until([&] { return f->done && after->done; }, 10s);
+	const auto took = ms_since(start);
+	const auto bulk = one.transport->bulk_loop_of_node(2), control = one.transport->loop_of_node(2);
+	const bool unlinked = !one.loops[bulk]->at([&] { return one.transport->linked(bulk, 2, LinkLane::Bulk); }) &&
+						  !one.loops[control]->at([&] { return one.transport->linked(control, 2, LinkLane::Control); });
+	bool ok = said("remove-node: the fetch in flight ends connection_aborted on host 1's bulk loop, not asked again",
+				   ended && f->error == std::errc::connection_aborted && fetched_on == int(bulk) && took < 1000 &&
+					   one.lane(&LaneStats::fetches_asked_again) == 0);
+	ok &= said("remove-node: a call after it ends not_connected on the bulk loop",
+			   after->status.outcome == rpc::Outcome::not_connected && after->on == int(bulk));
+	ok &= said("remove-node: neither lane to node 2 is linked", unlinked);
+	std::printf("bulk-loops: remove-node: the fetch ended %s on loop %d after %llu ms; the call after %d on loop %d\n", f->said().c_str(),
+				fetched_on.load(), (unsigned long long)took, int(after->status.outcome), after->on.load());
+	one.stop();
+	two.stop();
+	return ok;
+}
+
+// A Bulk link ends with a group's frames queued: host 2's bulk loop is held 1.5 s against host
+// 1's 1 s dead_after, with data frames of 40,000 B against a 64 KiB window, so one is out and
+// nine are queued when host 1 ends the link dead. The nine go on the next Bulk link, in order. A
+// control frame every 100 ms, as Raft's heartbeats, dials again after a dial the old link won.
+bool requeued() {
+	constexpr std::uint32_t L = 2;
+	Host one(1, L), two(2, L);
+	HostTransportOptions client, server;
+	client.window = server.window = 64 << 10;
+	client.links.connection.dead_after = 1000ms;
+	server.links.connection.keepalive = 100ms;
+	one.open(addresses({&two}), client);
+	two.open(addresses({&one}), server);
+	const GroupId g = groups_on(L, 0, 1)[0];
+	one.stores({g});
+	two.stores({g});
+	std::mutex mutex;
+	std::vector<int> seen;  // the data frames' numbers, as delivered
+	auto delivered = [&] {
+		std::lock_guard hold(mutex);
+		return seen;
+	};
+	for (std::uint32_t k = 0; k != L; ++k)
+		two.transport->on_deliver(k, [&](const Received &r) {
+			std::lock_guard hold(mutex);
+			if (r.data)
+				seen.push_back(int(static_cast<unsigned char>(r.payload[0])));
+			return true;
+		});
+	one.start();
+	two.start();
+	const auto at = one.transport->loop_of_group(g);
+	auto send = [&](int from, int to) {
+		one.post(at, [&, from, to] {
+			for (int i = from; i != to; ++i)
+				one.transport->send(at, LinkLane::Bulk, FrameKind::data, {g, 1, 2}, 2, std::string(1, char(i)) + std::string(40'000, 'b'));
+		});
+	};
+	send(0, 1);
+	const bool up = until([&] { return !delivered().empty(); }, 10s);
+	const auto bulk2 = two.transport->bulk_loop_of_node(1), bulk1 = one.transport->bulk_loop_of_node(2);
+	two.post(bulk2, [] { std::this_thread::sleep_for(1500ms); });
+	send(1, 11);
+	const bool all = until([&] {
+		one.post(at, [&] { one.transport->send(at, LinkLane::Bulk, FrameKind::control, {g, 1, 2}, 2, "beat"); });
+		const auto now = delivered();
+		return !now.empty() && now.back() == 10;
+	}, 15s);
+	const auto got = delivered();
+	const auto dead = one.transport->stats(bulk1).dead.load();
+	// 0, maybe 1 (read from the old connection once the loop goes on), then 2 to 10 in order.
+	bool ordered = got.size() >= 10 && got.front() == 0;
+	for (std::size_t i = 0; ordered && i != 9; ++i)
+		ordered = got[got.size() - 9 + i] == int(i) + 2;
+	ordered &= got.size() == 10 || (got.size() == 11 && got[1] == 1);
+	std::string order;
+	for (auto n : got)
+		order += " " + std::to_string(n);
+	const bool ok = said("requeued: a Bulk link ends dead with a group's frames queued: they go on the next link, in order",
+						 up && all && dead >= 1 && ordered && established(one, bulk1) >= 2);
+	std::printf("bulk-loops: requeued: links ended dead on host 1's bulk loop %llu, established there %llu; delivered%s\n",
+				(unsigned long long)dead, (unsigned long long)established(one, bulk1), order.c_str());
+	one.stop();
+	two.stop();
+	return ok;
+}
+
+// stop() on host 2 while its bulk loop is held 1.5 s in a send (SendStall, the reply of host 1's
+// 4 MiB fetch): every loop of host 2 drains once that send returns, and host 1's fetch, asked
+// again with no one to answer, ends connection_aborted.
+bool stop_mid_send() {
+	Host one(1, 2), two(2, 2);
+	HostTransportOptions server;
+	server.rpc.reader = [](std::string_view) -> std::optional<std::string> { return bytes_at(0, 4 << 20); };
+	one.open(addresses({&two}));
+	SendStall::armed = SendStall::fired = false;
+	SendStall::ms = 1500;
+	two.open(addresses({&one}), server, [](asio::ssl::context &tls) { SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on); });
+	one.start();
+	two.start();
+	SendStall::armed = true;
+	auto f = fetch_of(one, "big");
+	const bool fired = until([&] { return SendStall::fired.load(); }, 10s);
+	const bool held_bulk = SendStall::loop_of(two) == int(two.transport->bulk_loop_of_node(1));
+	const auto start = steady::now();
+	two.transport->stop();
+	bool drained = true;
+	for (std::uint32_t k = 0; k != two.loops.size(); ++k)
+		drained &= until([&] { return two.loops[k]->at([&] { return two.transport->drained(k); }); }, 10s);
+	const auto took = ms_since(start);
+	const bool ended = until([&] { return f->done.load(); }, 10s);
+	bool ok = said("stop-mid-send: stop() with host 2's bulk loop held in a send: every loop drains once it returns",
+				   fired && held_bulk && drained && took >= 1000);
+	ok &= said("stop-mid-send: host 1's fetch, asked again with no one to answer, ends connection_aborted",
+			   ended && f->error == std::errc::connection_aborted && one.lane(&LaneStats::fetches_asked_again) == 1);
+	std::printf("bulk-loops: stop-mid-send: the send held host 2's loop %d; its loops drained %llu ms after stop(); the fetch ended %s\n",
+				SendStall::loop_of(two), (unsigned long long)took, f->said().c_str());
+	SendStall::armed = false;
+	one.stop();
+	two.stop();
+	return ok;
+}
+
+// drain() on host 1 while its bulk loop is held 1.5 s in a send (SendStall, its own 4 MiB echo
+// request): the echo completes exact, a call after drain() ends not_processed, the Bulk lane
+// closes, and the Control link stays up and carries a group's frame.
+bool drain_mid_send() {
+	constexpr std::uint32_t L = 2;
+	Host one(1, L), two(2, L);
+	Server server;
+	SendStall::armed = SendStall::fired = false;
+	SendStall::ms = 1500;
+	one.open(addresses({&two}), {}, [](asio::ssl::context &tls) { SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on); });
+	two.open(addresses({&one}));
+	server.install(*two.transport);
+	const GroupId g = groups_on(L, 0, 1)[0];
+	one.stores({g});
+	two.stores({g});
+	std::atomic<int> delivered{0};
+	for (std::uint32_t k = 0; k != L; ++k)
+		two.transport->on_deliver(k, [&](const Received &) { return ++delivered, true; });
+	one.start();
+	two.start();
+	const auto at = one.transport->loop_of_group(g);
+	auto group_frame = [&] { one.post(at, [&] { one.transport->send(at, LinkLane::Control, FrameKind::control, {g, 1, 2}, 2, "c"); }); };
+	group_frame();
+	const bool control = until([&] { return delivered >= 1; }, 10s);
+	SendStall::armed = true;
+	auto big = start_call(one, 2, echo, 4 << 20, 30s);
+	const bool fired = until([&] { return SendStall::fired.load(); }, 10s);
+	const bool held_bulk = SendStall::loop_of(one) == int(one.transport->bulk_loop_of_node(2));
+	one.transport->drain();
+	auto late = start_call(one, 2, echo, 64, 10s);
+	const bool done = until([&] { return big->done && late->done; }, 30s);
+	const auto bulk = one.transport->bulk_loop_of_node(2), control_loop = one.transport->loop_of_node(2);
+	const bool closed = until([&] { return one.loops[bulk]->at([&] { return one.transport->lanes_drained(bulk); }); }, 10s);
+	group_frame();
+	const bool still = until([&] { return delivered >= 2; }, 10s) &&
+					   one.loops[control_loop]->at([&] { return one.transport->linked(control_loop, 2, LinkLane::Control); });
+	bool ok = said("drain-mid-send: drain() with host 1's bulk loop held in a send: the echo in flight completes exact",
+				   control && fired && held_bulk && done && big->status.outcome == rpc::Outcome::ok && big->received == 4 << 20 &&
+					   !big->mismatched);
+	ok &= said("drain-mid-send: a call after drain() ends not_processed, and the Bulk lane closes",
+			   late->status.outcome == rpc::Outcome::not_processed && closed);
+	ok &= said("drain-mid-send: the Control link stays up and carries a group's frame", still);
+	std::printf("bulk-loops: drain-mid-send: the send held host 1's loop %d; the echo ended %d with %llu bytes; the late call %d; "
+				"Bulk closed %s; Control up %s\n",
+				SendStall::loop_of(one), int(big->status.outcome), (unsigned long long)big->received.load(), int(late->status.outcome),
+				closed ? "yes" : "NO", still ? "yes" : "NO");
+	SendStall::armed = false;
+	one.stop();
+	two.stop();
+	return ok;
+}
+
+// The Events table of host-transport.md's Bulk loops, row by row (accept, dial, Control and Bulk
+// link ends, remove_node, stop() and drain() with a bulk loop mid-send).
+bool bulk_loops() { return placement() & removed_mid_fetch() & requeued() & stop_mid_send() & drain_mid_send(); }
+
 // T5: host 2's loop that does not read node 1's connection is held 2 s; calls served on the
 // connection's loop keep their latency, since a lane frame never waits on another loop.
 bool reader() {
@@ -1487,6 +1810,8 @@ int main(int argc, char **argv) {
 		ok = shutdown();
 	else if (which == "fetch")
 		ok = fetch() & fetch_dead() & fetch_ends();
+	else if (which == "bulk-loops")
+		ok = bulk_loops();
 	else if (which == "fetch-stall")
 		ok = fetch(3000ms);
 	else if (which == "fetch-dead")  // fetch's parts alone, for their controls

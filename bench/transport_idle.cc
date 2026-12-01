@@ -282,22 +282,26 @@ struct Totals {
 	std::uint64_t links = 0, sent = 0, received = 0, posts = 0, dropped = 0, refused = 0, malformed = 0, uncredited = 0;
 };
 
-// One host: L loops, a listener on loop 0 and the transport; it takes every frame.
+// One host: L group loops, then one bulk loop (loops[k] is the transport's loop k), a listener on
+// loop 0 and the transport; it takes every frame.
 struct Host {
 	NodeId node;
+	std::uint32_t groups;
 	std::vector<std::unique_ptr<Loop>> loops;
 	std::unique_ptr<tcp::acceptor> acceptor;
 	std::unique_ptr<HostTransport> transport;
 	std::unique_ptr<std::atomic<std::uint64_t>[]> delivered;
 	std::function<void(std::uint32_t, const Received &)> hook;  // set before the first frame
 
-	Host(NodeId n, std::uint32_t L) : node(n), delivered(new std::atomic<std::uint64_t>[L]) {
-		for (std::uint32_t k = 0; k != L; ++k) {
-			loops.push_back(std::make_unique<Loop>());
+	Host(NodeId n, std::uint32_t L) : node(n), groups(L), delivered(new std::atomic<std::uint64_t>[L]) {
+		for (std::uint32_t k = 0; k != L; ++k)
 			delivered[k] = 0;
-		}
+		for (std::uint32_t k = 0; k != L + 1; ++k)
+			loops.push_back(std::make_unique<Loop>());
 	}
-	std::uint32_t L() const { return std::uint32_t(loops.size()); }
+	// The group loops; the bulk loop is loops[L()].
+	std::uint32_t L() const { return groups; }
+	std::uint32_t all() const { return std::uint32_t(loops.size()); }
 	void listen() { acceptor = std::make_unique<tcp::acceptor>(loops[0]->io, tcp::endpoint{asio::ip::address_v4::loopback(), 0}); }
 	std::uint16_t port() const { return acceptor->local_endpoint().port(); }
 	// The membership puts incarnation k on node k.
@@ -314,12 +318,13 @@ struct Host {
 		std::map<NodeId, Fingerprint> pins;
 		for (NodeId n = 1; n <= max_node; ++n)
 			pins[n] = pin_of(n);
-		std::vector<HostLoop> at;
+		std::vector<HostLoop> at, bulk;
 		for (auto &l : loops)
-			at.push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
+			(at.size() < groups ? at : bulk).push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
 		kronuz::consensus::Identity cluster{};
 		cluster.fill('I');
-		transport = std::make_unique<HostTransport>(at, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses, options);
+		transport = std::make_unique<HostTransport>(at, bulk, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses,
+													options);
 		for (std::uint32_t k = 0; k != L(); ++k)
 			transport->on_deliver(k, [this, k](const Received &r) {
 				if (hook)
@@ -354,7 +359,7 @@ struct Host {
 	}
 	Totals sum() const {
 		Totals s;
-		for (std::uint32_t k = 0; k != L(); ++k) {
+		for (std::uint32_t k = 0; k != all(); ++k) {
 			const auto &t = transport->stats(k);
 			s.links += t.links;
 			s.sent += t.sent;
@@ -372,7 +377,7 @@ struct Host {
 	~Host() {
 		if (transport) {
 			transport->stop();
-			for (std::uint32_t k = 0; k != L(); ++k)
+			for (std::uint32_t k = 0; k != all(); ++k)
 				for (int i = 0; !loops[k]->at([&] { return transport->drained(k); }); ++i) {
 					if (i == 2000)
 						std::abort();
@@ -403,12 +408,12 @@ template <class P> bool wait_for(P done, const char *what, std::chrono::seconds 
 			if (!fatal)
 				return false;
 			for (std::size_t i = 0; watched && i != watched->size(); ++i)
-				for (std::uint32_t k = 0; k != (*watched)[i]->L(); ++k) {
+				for (std::uint32_t k = 0; k != (*watched)[i]->all(); ++k) {
 					const auto &h = (*watched)[i];
 					const auto &s = h->transport->stats(k);
 					std::printf("  host %llu loop %u: links %llu sent %llu received %llu delivered %llu dropped %llu\n", (unsigned long long)h->node, k,
 								(unsigned long long)s.links, (unsigned long long)s.sent, (unsigned long long)s.received,
-								(unsigned long long)h->delivered[k], (unsigned long long)s.dropped);
+								(unsigned long long)(k < h->L() ? h->delivered[k].load() : 0), (unsigned long long)s.dropped);
 				}
 			std::fflush(stdout);
 			std::_Exit(1);
@@ -644,7 +649,7 @@ Cost cost(int H, std::uint32_t L, std::size_t G, double idle_seconds, bool print
 					"before any connection %.0f); timer wheels %.0f per host; OpenSSL thread state %.0f per loop; %.2f descriptors (1 + 2P = %d); "
 					"zone statistics %.0f per host\n",
 					H, P, L, G, host, 100 * host / budget, budget, double(s2.ssl - s0.ssl) / H, double(s2.cxx - s2.big - s0.cxx + s0.big) / H, before,
-					double(s2.big - s0.big) / H, (counted(s0) - counted(threads0)) / double(H * L), host_fds, 1 + 2 * P, double(s2.heap - s0.heap) / H);
+					double(s2.big - s0.big) / H, (counted(s0) - counted(threads0)) / double(H * (L + 1)), host_fds, 1 + 2 * P, double(s2.heap - s0.heap) / H);
 		std::printf("  per connection end: %.0f bytes (OpenSSL %.0f, C++ %.0f), %.2f armed timers; links %llu of %llu; C++ blocks:%s\n", end,
 					double(s2.ssl - s1.ssl) / double(ends), double(s2.cxx - s2.big - s1.cxx + s1.big) / double(ends), end_timers,
 					(unsigned long long)links, (unsigned long long)ends, sizes(s1, s2, double(ends)).c_str());

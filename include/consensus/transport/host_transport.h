@@ -14,7 +14,8 @@
 #include <optional>
 
 // The host transport (docs/mechanisms/host-transport.md): a Control and a Bulk connection per
-// peer node, each on the loop its node places on, shared by every group of the two nodes. A
+// peer node, shared by every group of the two nodes: Control on the group loop its node places
+// on, Bulk on the bulk loop it places on, which carries no group. A
 // frame names its group and incarnations; the reader batches frames by the group's loop and
 // posts each batch once per read. Senders keep per-group queues and ready rings: control frames
 // first, round robin across ready groups, and data frames within each group's credit; a feed
@@ -299,7 +300,8 @@ struct RpcOptions {
 	// D7: a Bulk connection that carries no group, no hold and no call drains after `idle`; a
 	// drain's calls get `drain_deadline` to end before the connection aborts.
 	std::chrono::milliseconds idle{60'000}, drain_deadline{5'000};
-	// D8: fetch is method 1. `reader` serves this host's names (none: unknown_method); at most
+	// D8: fetch is method 1. `reader` serves this host's names (none: unknown_method) on the bulk
+	// loop of the asking node, so a slow read holds that loop's Bulk, never a group; at most
 	// `fetches` of this host's fetches await each peer; a reply holds at most `fetch_bytes` and
 	// arrives within `fetch_deadline`.
 	FetchReader reader;
@@ -309,7 +311,7 @@ struct RpcOptions {
 // Fetch on the lane: method 1, and the Error code a server sends for a name it holds none of.
 inline constexpr rpc::MethodId fetch_method = 1;
 inline constexpr rpc::Code fetch_missing = rpc::Code(256);
-// A call on the lane, on its connection's loop (loop_of_node(node)): one this host made or serves.
+// A call on the lane, on its connection's loop (bulk_loop_of_node(node)): one this host made or serves.
 struct RpcCall {
 	kronuz::consensus::NodeId node = 0;
 	std::uint64_t id = 0;
@@ -376,7 +378,8 @@ struct HostLoop {
 	task::scheduler_ref scheduler;
 };
 
-// Destroy it after stop(), once drained() on every loop and the loops have stopped running.
+// Destroy it after stop(), once drained() on every loop, bulk loops included, and the loops have
+// stopped running.
 class HostTransport {
   public:
 	// On the group's loop, for each received message the per-frame rule admitted: false when the
@@ -387,7 +390,7 @@ class HostTransport {
 	// per incarnation and connection, before that source's first admitted frame on it (Core's
 	// PeerLimits, which caps what the group's leader sends that member).
 	using ReportLimits = std::function<void(GroupId, const kronuz::consensus::PeerLimits &)>;
-	// On each loop: a peer node whose Control connection ended, so this host no longer hears it.
+	// On each group loop: a peer node whose Control connection ended, so this host no longer hears it.
 	// One detector per node pair, in place of each group's heartbeats (quiescence's LeaderGone).
 	using NodeGone = std::function<void(kronuz::consensus::NodeId)>;
 
@@ -395,13 +398,18 @@ class HostTransport {
 	// from its events, which run on the call's loop; `call` names it to write, consume and stop.
 	using Serve = std::function<std::optional<rpc::Events>(RpcCall call, const rpc::Incoming &)>;
 
-	HostTransport(std::vector<HostLoop> loops, std::shared_ptr<asio::ssl::context> tls, const NodePins &pins,
-				  kronuz::consensus::Identity cluster, const std::map<kronuz::consensus::NodeId, PeerAddress> &addresses,
-				  HostTransportOptions options = {})
+	// `loops` run the groups and the peers' Control connections; `bulk` the peers' Bulk connections,
+	// their calls and the fetch reader, and no group. Loop indexes are 0..L-1 for `loops`, then
+	// L..L+B-1 for `bulk`.
+	HostTransport(std::vector<HostLoop> loops, std::vector<HostLoop> bulk, std::shared_ptr<asio::ssl::context> tls,
+				  const NodePins &pins, kronuz::consensus::Identity cluster,
+				  const std::map<kronuz::consensus::NodeId, PeerAddress> &addresses, HostTransportOptions options = {})
 		: options_(std::move(options)), serving_(options_.rpc.serving_bytes), calling_(options_.rpc.calling_bytes),
-		  outgoing_(options_.rpc.outgoing_bytes), loops_(loops.size()) {
-		if (loops_.empty() || loops_.size() > 4096)
-			throw std::invalid_argument("host transport: 1 to 4,096 loops");
+		  outgoing_(options_.rpc.outgoing_bytes), groups_(std::uint32_t(loops.size())), bulk_(std::uint32_t(bulk.size())),
+		  loops_(loops.size() + bulk.size()) {
+		if (loops.empty() || loops.size() > 4096 || bulk.empty() || bulk.size() > 4096)
+			throw std::invalid_argument("host transport: 1 to 4,096 loops and 1 to 4,096 bulk loops");
+		loops.insert(loops.end(), bulk.begin(), bulk.end());
 		if (!options_.member_of || !options_.open_of)
 			throw std::invalid_argument("host transport: member_of and open_of are required");
 		kronuz::consensus::validate_limits(options_.links.limits);
@@ -417,7 +425,7 @@ class HostTransport {
 			loop.out.resize(loops_.size());
 			loop.in.resize(loops_.size());
 			loop.links = std::make_unique<Links>(loop.at.executor, loop.at.scheduler, tls, pins, cluster, addresses, options_.links);
-			loop.links->owner = [this](kronuz::consensus::NodeId node) { return loops_[loop_of_node(node)].links.get(); };
+			loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };
 			loop.links->on_established = [this, k](const Link &link) { established(k, link); };
 			loop.links->on_ended = [this, k](const Link &link) { ended(k, link); };
 			loop.links->on_frame = [this, k](const Link &link, std::string_view frame) { arrived(k, link, frame); };
@@ -433,12 +441,22 @@ class HostTransport {
 	HostTransport(const HostTransport &) = delete;
 	HostTransport &operator=(const HostTransport &) = delete;
 
-	std::uint32_t loops() const noexcept { return std::uint32_t(loops_.size()); }
+	// The group loops, what groups place by; bulk loops follow them.
+	std::uint32_t loops() const noexcept { return groups_; }
+	std::uint32_t bulk_loops() const noexcept { return bulk_; }
 	std::uint32_t loop_of_group(GroupId group) const noexcept {
-		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(group), loops());
+		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(group), groups_);
 	}
+	// The group loop of `node`'s Control connection.
 	std::uint32_t loop_of_node(kronuz::consensus::NodeId node) const noexcept {
-		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), loops());
+		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), groups_);
+	}
+	// The bulk loop of `node`'s Bulk connection, its calls and the fetches it serves.
+	std::uint32_t bulk_loop_of_node(kronuz::consensus::NodeId node) const noexcept {
+		return groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);
+	}
+	std::uint32_t loop_of(kronuz::consensus::NodeId node, LinkLane lane) const noexcept {
+		return lane == LinkLane::Bulk ? bulk_loop_of_node(node) : loop_of_node(node);
 	}
 	const HostTransportStats &stats(std::uint32_t loop) const { return loops_.at(loop).stats; }
 	const LaneStats &lane_stats(std::uint32_t loop) const { return loops_.at(loop).lane_stats; }
@@ -478,19 +496,27 @@ class HostTransport {
 
 	// On loop_of_node(node): admits `node` at `address`, pinned to `pin` or, with none, to the
 	// certificate the trust policy accepts at its first join (NodePins::admit); its dials go to
-	// `address` from now on. Admitting it again moves its address.
+	// `address` from now on, its Bulk dials once the route posted to its bulk loop runs there (before
+	// anything posted there after this returns). Admitting it again moves its address.
 	void admit_node(kronuz::consensus::NodeId node, PeerAddress address, std::optional<Fingerprint> pin = std::nullopt) {
 		auto &links = *loops_[loop_of_node(node)].links;
 		links.pins().admit(node, pin);
-		links.route(node, std::move(address));
+		links.route(node, address);
+		on(bulk_loop_of_node(node), [this, node, address = std::move(address)]() mutable {
+			loops_[bulk_loop_of_node(node)].links->route(node, std::move(address));
+		});
 	}
-	// On loop_of_node(node): removes `node` (Links::remove): its certificates are refused, its
-	// connections abort, and its calls end; it is not dialed until admitted again.
+	// On loop_of_node(node): removes `node` (Links::remove): its certificates are refused and its
+	// Control connection aborts; then on its bulk loop, posted, its Bulk connection aborts and its
+	// calls end, not_connected or connection_aborted. It is not dialed until admitted again.
 	void remove_node(kronuz::consensus::NodeId node) {
-		auto &here = loops_[loop_of_node(node)];
-		here.links->remove(node);
-		if (auto it = here.rpc.find(node); it != here.rpc.end())
-			fail(it->second, rpc::Outcome::not_connected);
+		loops_[loop_of_node(node)].links->remove(node);
+		on(bulk_loop_of_node(node), [this, node] {
+			auto &there = loops_[bulk_loop_of_node(node)];
+			there.links->unroute(node);
+			if (auto it = there.rpc.find(node); it != there.rpc.end())
+				fail(it->second, rpc::Outcome::not_connected);
+		});
 	}
 
 	// From any thread: `tls`, a context with this node's renewed certificate (the same key) or a
@@ -537,7 +563,7 @@ class HostTransport {
 			++here.stats.dropped;  // no connection carries it, or no open
 			return;
 		}
-		const auto to = loop_of_node(node);
+		const auto to = loop_of(node, lane);
 		here.out[to].push_back({node, lane, kind, route.group, std::move(frame), {options_.open_of(route.group), stored->serial}});
 		if (!here.flushing) {
 			here.flushing = true;
@@ -551,7 +577,7 @@ class HostTransport {
 			throw std::invalid_argument("host transport: method 0, or 1 with a fetch reader");
 		serves_[method] = std::move(serve);
 	}
-	// On loop_of_node(node): starts a call on the lane to `node` (rpc::Lane::call), on its Bulk
+	// On bulk_loop_of_node(node): starts a call on the lane to `node` (rpc::Lane::call), on its Bulk
 	// connection, which it dials when there is none: any node with an address, sharing a group or
 	// not. Its events run on this loop; `done` runs once, at once when the node has no address.
 	RpcCall call(kronuz::consensus::NodeId node, rpc::MethodId method, rpc::CallOptions options, std::string request,
@@ -577,7 +603,7 @@ class HostTransport {
 			lane->total(handle_of(c), total);
 	}
 	void stop(RpcCall c, rpc::Code code, std::string_view text = {}) {
-		auto &here = loops_[loop_of_node(c.node)];
+		auto &here = loops_[bulk_loop_of_node(c.node)];
 		const auto it = here.rpc.find(c.node);
 		if (it == here.rpc.end() || !it->second.calls.contains(c.id))
 			return;
@@ -593,7 +619,7 @@ class HostTransport {
 			  std::string(text.substr(0, rpc::text_bytes))});
 	}
 
-	// On loop_of_node(node) (D8): asks `node` for `name` on the lane, method 1. `done` runs once,
+	// On bulk_loop_of_node(node) (D8): asks `node` for `name` on the lane, method 1. `done` runs once,
 	// on this loop and never within this call: the bytes, nullopt when the node holds none, or an
 	// error (io_error: the reader failed or the file is over its fetch_bytes; message_size: over
 	// this host's; timed_out; resource_unavailable_try_again: `fetches` already await the node,
@@ -606,7 +632,7 @@ class HostTransport {
 	void fetch(kronuz::consensus::NodeId node, std::string name, FetchDone done) {
 		if (!done || name.empty() || name.size() > rpc::chunk_bytes)
 			throw std::invalid_argument("host transport: fetch");
-		const auto k = loop_of_node(node);
+		const auto k = bulk_loop_of_node(node);
 		auto state = std::make_shared<Fetch>();
 		state->node = node;
 		state->name = std::move(name);
@@ -618,10 +644,10 @@ class HostTransport {
 		++peer.fetching;
 		ask(k, state);
 	}
-	// On loop_of_node(node) (T3): keep a Bulk connection to `node`, dialing it when there is none,
-	// whether or not they share a group, until as many release(node) calls; then lane_idle (D7).
+	// On bulk_loop_of_node(node) (T3): keep a Bulk connection to `node`, dialing it when there is
+	// none, whether or not they share a group, until as many release(node) calls; then lane_idle (D7).
 	void hold(kronuz::consensus::NodeId node) {
-		const auto k = loop_of_node(node);
+		const auto k = bulk_loop_of_node(node);
 		if (loops_[k].stopping || !loops_[k].links->routed(node))
 			return;
 		++loops_[k].rpc[node].holds;
@@ -629,7 +655,7 @@ class HostTransport {
 		arm(k, node);
 	}
 	void release(kronuz::consensus::NodeId node) {
-		const auto k = loop_of_node(node);
+		const auto k = bulk_loop_of_node(node);
 		auto &peer = loops_[k].rpc[node];
 		if (peer.holds && !--peer.holds)
 			arm(k, node);
@@ -1124,7 +1150,7 @@ class HostTransport {
 		if (!lane.active.empty() || waiting)
 			pump(k, link.peer, link.lane);
 		if (link.lane == LinkLane::Control && !loops_[k].stopping)
-			for (std::uint32_t j = 0; j != loops_.size(); ++j)
+			for (std::uint32_t j = 0; j != groups_; ++j)
 				on(j, [this, j, node = link.peer] {
 					auto &there = loops_[j];
 					if (there.stopping || !there.gone)
@@ -1340,7 +1366,7 @@ class HostTransport {
 		return it != loops_[k].rpc.end() && it->second.link == &link ? it->second.lane.get() : nullptr;
 	}
 	const rpc::Lane *lane_of(RpcCall c) const {
-		const auto &here = loops_[loop_of_node(c.node)];
+		const auto &here = loops_[bulk_loop_of_node(c.node)];
 		const auto it = here.rpc.find(c.node);
 		if (it == here.rpc.end() || !it->second.lane)
 			return nullptr;
@@ -1348,7 +1374,7 @@ class HostTransport {
 		return call != it->second.calls.end() && call->second ? it->second.lane.get() : nullptr;
 	}
 	rpc::Lane *lane_of(RpcCall c) { return const_cast<rpc::Lane *>(std::as_const(*this).lane_of(c)); }
-	rpc::Handle handle_of(RpcCall c) const { return loops_[loop_of_node(c.node)].rpc.at(c.node).calls.at(c.id); }
+	rpc::Handle handle_of(RpcCall c) const { return loops_[bulk_loop_of_node(c.node)].rpc.at(c.node).calls.at(c.id); }
 	// A call's done, wrapped: the call leaves its peer's table and is counted, then the caller's runs.
 	std::function<void(const rpc::Status &)> ending(std::uint32_t k, RpcCall c, std::function<void(const rpc::Status &)> done) {
 		return [this, k, c, done = std::move(done)](const rpc::Status &status) {
@@ -1368,7 +1394,7 @@ class HostTransport {
 		const auto total = options.total.value_or(request.size());
 		if (!method || request.size() > rpc::chunk_bytes || !options.window || request.size() > total)
 			throw std::invalid_argument("host transport: rpc call");
-		const auto k = loop_of_node(node);
+		const auto k = bulk_loop_of_node(node);
 		auto &here = loops_[k];
 		const RpcCall c{node, ++here.rpc_ids};
 		++here.lane_stats.calls;
@@ -1711,6 +1737,7 @@ class HostTransport {
 
 	HostTransportOptions options_;
 	rpc::ByteBudget serving_, calling_, outgoing_;  // the lane's pools, shared by every loop (D5); outlive every Lane
+	std::uint32_t groups_, bulk_;  // the group loops, then the bulk loops, in loops_
 	std::vector<Loop> loops_;
 	std::shared_ptr<JoinService> joins_;  // shared by every loop's Links
 	std::map<rpc::MethodId, Serve> serves_;          // set before serve(), then only read

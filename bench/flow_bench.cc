@@ -151,7 +151,8 @@ GroupOpen bench_open() {
 	o.profile.fill(0x5A);
 	return o;
 }
-// A host transport for node `node` (incarnation k is on node k) over `loops`.
+// A host transport for node `node` (incarnation k is on node k) over `loops`: the last its bulk
+// loop, the others its group loops.
 std::unique_ptr<HostTransport> transport_of(NodeId node, std::vector<std::unique_ptr<Loop>> &loops, const std::map<NodeId, PeerAddress> &addresses) {
 	auto tls = context(names[node]);
 	std::map<NodeId, Fingerprint> pins;
@@ -164,12 +165,12 @@ std::unique_ptr<HostTransport> transport_of(NodeId node, std::vector<std::unique
 		return Member{incarnation, incarnation, MemberRole::Voter};
 	};
 	options.open_of = [](GroupId) { return bench_open(); };
-	std::vector<HostLoop> at;
+	std::vector<HostLoop> at, bulk;
 	for (auto &l : loops)
-		at.push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
+		(at.size() + 1 < loops.size() ? at : bulk).push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
 	Identity cluster{};
 	cluster.fill('K');
-	return std::make_unique<HostTransport>(at, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses, options);
+	return std::make_unique<HostTransport>(at, bulk, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses, options);
 }
 // The transport stops and drains; the loops keep running.
 void quiesce(HostTransport &t, std::vector<std::unique_ptr<Loop>> &loops) {
@@ -360,7 +361,7 @@ struct Node {
 	std::uint64_t election_delay;
 
 	Node(NodeId n, const Options &options, const std::filesystem::path &dir, const std::vector<GroupId> &ids)
-		: id(n), o(options), loops(one_loop()), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}), ticker(loops[0]->io),
+		: id(n), o(options), loops(two_loops()), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}), ticker(loops[0]->io),
 		  election_delay(n == 1 ? Timing{}.election_min : Timing{}.election_max) {
 		storage = std::make_unique<Storage>(dir / ("node" + std::to_string(n)));
 		if (o.slow_group && n == o.slow_node)
@@ -381,8 +382,10 @@ struct Node {
 			groups[g] = std::move(group);
 		}
 	}
-	static std::vector<std::unique_ptr<Loop>> one_loop() {
+	// The groups' loop and the bulk loop.
+	static std::vector<std::unique_ptr<Loop>> two_loops() {
 		std::vector<std::unique_ptr<Loop>> r;
+		r.push_back(std::make_unique<Loop>());
 		r.push_back(std::make_unique<Loop>());
 		return r;
 	}
@@ -393,7 +396,8 @@ struct Node {
 			transport->store(g, id);
 		transport->on_deliver(0, [this](const Received &r) { return deliver(r); });
 		transport->serve(acceptor);
-		loops[0]->start();
+		for (auto &l : loops)
+			l->start();
 		asio::post(loops[0]->io, [this] {
 			for (auto &[g, group] : groups) {
 				step(*group, Tick{ms_now(), election_delay});
@@ -405,7 +409,8 @@ struct Node {
 	void stop() {
 		quiesce(*transport, loops);
 		loops[0]->at([this] { ticker.cancel(); });
-		loops[0]->join();
+		for (auto &l : loops)
+			l->join();
 	}
 	template <class F> auto at(F f) { return loops[0]->at(std::move(f)); }
 
@@ -712,7 +717,7 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 	constexpr std::uint32_t L = 2;
 	auto make = [] {
 		std::vector<std::unique_ptr<Loop>> r;
-		for (std::uint32_t k = 0; k != L; ++k)
+		for (std::uint32_t k = 0; k != L + 1; ++k)  // the group loops, then the bulk loop
 			r.push_back(std::make_unique<Loop>());
 		return r;
 	};

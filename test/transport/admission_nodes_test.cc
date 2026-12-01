@@ -124,11 +124,12 @@ struct Seen {
 };
 constexpr rpc::MethodId echo = 7, hang = 8;  // 7 answers its request; 8 never answers
 
-// One node: its certificate `name`, `L` loops, the trust policy under test, and no peers until
-// the test admits them.
+// One node: its certificate `name`, `L` group loops and one bulk loop (loops[k] is the
+// transport's loop k), the trust policy under test, and no peers until the test admits them.
 struct Host {
 	NodeId node;
 	std::string name;
+	std::uint32_t groups;
 	std::vector<std::unique_ptr<Loop>> loops;
 	tcp::acceptor acceptor;
 	std::optional<tcp::acceptor> v6;  // a second listener, on ::1: another source on loopback
@@ -138,7 +139,7 @@ struct Host {
 	bool running = false;
 	Host(NodeId n, std::string certificate, std::uint32_t L, JoinHook join = {}, JoinOptions joins = {},
 		 std::function<void(HostTransportOptions &)> tune = {})
-		: node(n), name(std::move(certificate)), loops(make(L)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}) {
+		: node(n), name(std::move(certificate)), groups(L), loops(make(L + 1)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}) {
 		tls = context(name);
 		const std::map<NodeId, Fingerprint> own{{node, pin_of(name)}};
 		if (by_ca)
@@ -160,12 +161,12 @@ struct Host {
 		options.joins = joins;
 		if (tune)
 			tune(options);
-		std::vector<HostLoop> at;
+		std::vector<HostLoop> at, bulk;
 		for (auto &l : loops)
-			at.push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
+			(at.size() < groups ? at : bulk).push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
 		Identity cluster{};
 		cluster.fill('K');
-		transport = std::make_unique<HostTransport>(at, tls, *pins, cluster, std::map<NodeId, PeerAddress>{}, options);
+		transport = std::make_unique<HostTransport>(at, bulk, tls, *pins, cluster, std::map<NodeId, PeerAddress>{}, options);
 		for (auto method : {echo, hang})
 			transport->handle(method, [this, method](RpcCall c, const rpc::Incoming &) -> std::optional<rpc::Events> {
 				auto body = std::make_shared<std::string>();
@@ -198,7 +199,10 @@ struct Host {
 			l->thread = std::thread([l = l.get()] { l->io.run(); });
 		running = true;
 	}
+	// Runs f on the loop of `peer`'s Control connection (admit_node, remove_node), and waits for it.
 	template <class F> auto at(NodeId peer, F f) { return loops[transport->loop_of_node(peer)]->at(std::move(f)); }
+	// Runs f on the loop of `peer`'s Bulk connection and calls, and waits for it.
+	template <class F> auto at_bulk(NodeId peer, F f) { return loops[transport->bulk_loop_of_node(peer)]->at(std::move(f)); }
 	// Admits `peer` as the policy under test has it: its pin approved beforehand (pins), or
 	// recorded at its first join (ca).
 	void admit(const Host &peer, std::optional<PeerAddress> address = std::nullopt) {
@@ -217,7 +221,7 @@ struct Host {
 	}
 	std::shared_ptr<Seen> call(NodeId to, rpc::MethodId method, std::string request, std::chrono::milliseconds deadline) {
 		auto seen = std::make_shared<Seen>();
-		at(to, [&] {
+		at_bulk(to, [&] {
 			rpc::Events e;
 			e.body = [this, seen](std::string_view bytes, bool) {
 				seen->received.append(bytes);
@@ -700,7 +704,7 @@ void boot_case(bool crossed, bool hears) {
 	// A call is bound to its connection: one node 2 places on the link node 1's held check is
 	// about to refuse ends with that link, at once, and is not sent again (rpc-lane.md).
 	const auto linked_here = [&] {
-		return two.at(1, [&] { return two.transport->linked(two.transport->loop_of_node(1), 1, LinkLane::Bulk); });
+		return two.at_bulk(1, [&] { return two.transport->linked(two.transport->bulk_loop_of_node(1), 1, LinkLane::Bulk); });
 	};
 	std::shared_ptr<Seen> c, d;
 	if (crossed) {
@@ -1063,13 +1067,13 @@ void epoch_case() {
 		check(stop_all({{one.links.get(), &loop}, {three.links.get(), &loop}}, {&loop}), "dial: drained");
 	}
 	{
-		// The accept: node 1 accepts on loop a and moves node 3's connection to its owner on loop b.
-		// Loop b waits while the move is posted; node 3 is removed; then b reads node 3's hello.
+		// The accept: node 1 accepts on loop a, reads node 3's hello there and moves the connection to
+		// its owner on loop b. Loop b waits while the move is posted; node 3 is removed; then b adopts it.
 		Stepped a, b, c;
 		Node one(1, "n1", a), three(3, "n3", c);
 		auto home = one.open(b);
-		one.links->owner = [&](NodeId) { return home.get(); };
-		home->owner = [&](NodeId) { return home.get(); };
+		one.links->owner = [&](NodeId, LinkLane) { return home.get(); };
+		home->owner = [&](NodeId, LinkLane) { return home.get(); };
 		one.admit(three);
 		three.admit(one);
 		task::spawn(a.ref(), one.links->serve(one.acceptor));

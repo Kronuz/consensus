@@ -168,6 +168,10 @@ struct Node {
 	asio::io_context io;
 	task::asio_scheduler scheduler{io.get_executor()};
 	asio::executor_work_guard<asio::io_context::executor_type> work = asio::make_work_guard(io);
+	// The bulk loop: the Bulk connections and the RPC lane's calls, beside the group's loop.
+	asio::io_context bulk;
+	task::asio_scheduler bulk_scheduler{bulk.get_executor()};
+	asio::executor_work_guard<asio::io_context::executor_type> bulk_work = asio::make_work_guard(bulk);
 	tcp::acceptor acceptor;
 	std::unique_ptr<HostTransport> transport;
 	std::unique_ptr<j::Host> journal;
@@ -178,7 +182,7 @@ struct Node {
 	std::unique_ptr<Driver<Sink>> driver;
 	task::cancel_source stop;
 	std::atomic<bool> turns_done{false}, driver_done{false};
-	std::thread thread;
+	std::thread thread, bulk_thread;
 	// The application: each key's latest value, and the last index applied.
 	std::map<std::string, std::string> values;
 	Index applied = 0;
@@ -209,8 +213,9 @@ struct Node {
 		};
 		Identity cluster{};
 		cluster.fill('K');
-		transport = std::make_unique<HostTransport>(std::vector<HostLoop>{{io.get_executor(), task::scheduler_ref::of(scheduler)}}, tls,
-													NodePins(n, pins, tls->native_handle()), cluster, peers, options);
+		transport = std::make_unique<HostTransport>(std::vector<HostLoop>{{io.get_executor(), task::scheduler_ref::of(scheduler)}},
+													std::vector<HostLoop>{{bulk.get_executor(), task::scheduler_ref::of(bulk_scheduler)}},
+													tls, NodePins(n, pins, tls->native_handle()), cluster, peers, options);
 		std::filesystem::create_directories(dir);
 		::chmod(dir.c_str(), 0700);
 		journal = std::make_unique<j::Host>(std::make_shared<j::PosixIO>(dir, full_flush), j::Identity{'N', char('0' + n)}, j::HostOptions{1, turn_options});
@@ -229,6 +234,7 @@ struct Node {
 		serve_echo();
 		transport->serve(acceptor);
 		thread = std::thread([this] { io.run(); });
+		bulk_thread = std::thread([this] { bulk.run(); });
 		std::promise<void> opened;
 		auto done = opened.get_future();
 		asio::post(io, [&, this] {
@@ -256,6 +262,7 @@ struct Node {
 		done.wait();
 	}
 	template <class F> void post(F f) { asio::post(io, std::move(f)); }
+	template <class F> void post_bulk(F f) { asio::post(bulk, std::move(f)); }
 	void spawn(task::task<void> t) {
 		task::spawn(task::scheduler_ref::of(scheduler), std::move(t), [](std::exception_ptr) {});
 	}
@@ -290,10 +297,11 @@ struct Node {
 		auto done = stopped.get_future();
 		transport->stop();
 		for (int i = 0; i != 400; ++i) {
-			std::promise<bool> drained;
-			auto d = drained.get_future();
+			std::promise<bool> drained, bulk_drained;
+			auto d = drained.get_future(), b = bulk_drained.get_future();
 			post([&] { drained.set_value(transport->drained(0)); });
-			if (d.get())
+			post_bulk([&] { bulk_drained.set_value(transport->drained(1)); });
+			if (d.get() & b.get())
 				break;
 			std::this_thread::sleep_for(5ms);
 		}
@@ -310,6 +318,9 @@ struct Node {
 		work.reset();
 		io.stop();
 		thread.join();
+		bulk_work.reset();
+		bulk.stop();
+		bulk_thread.join();
 	}
 };
 
@@ -470,7 +481,7 @@ struct Calls {
 				self->latency.v.push_back(now_us() - t0);
 			else
 				++self->failed;
-			self->node->post([self] { self->next(self); });
+			self->node->post_bulk([self] { self->next(self); });
 		};
 		*call = t.call(peer, echo, {.deadline = rpc::Clock::now() + 10s, .total = request.size()}, request, std::move(e));
 	}
@@ -522,7 +533,7 @@ void Node::command(const std::string &line) {
 		double seconds = 0;
 		std::uint64_t max = 0;
 		in >> peer >> bytes >> seconds >> max;
-		post([=, this] { rpc_calls(id, peer, bytes, seconds, max); });
+		post_bulk([=, this] { rpc_calls(id, peer, bytes, seconds, max); });
 	} else {
 		emit("error", "\"why\":" + json_string("unknown command " + line));
 	}

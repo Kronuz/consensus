@@ -71,6 +71,9 @@ MUTANTS = {
                               "here.report(route.group, {route.source, kronuz::consensus::Limits{}});")],
     # rpc_host_test stop-drain: a fetch whose deadline passed after its Call left ends io_error
     "fetch-deadline-io-error": [(HOST, "\t\t\t\tif (status.code == std::uint32_t(rpc::Code::deadline_exceeded))\n\t\t\t\t\treturn later(std::make_error_code(errc::timed_out), std::nullopt);\n", "")],
+    # rpc_host_test fetch-stall: Bulk on the node's group loop, beside its Control link and groups
+    "bulk-on-group-loops": [(HOST, "\t\treturn groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);",
+                             "\t\treturn loop_of_node(node);")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE
     "sigpipe-default": [("test/transport/rpc_host_test.cc", "\tstd::signal(SIGPIPE, SIG_IGN);", "\t(void)0;")],
 }

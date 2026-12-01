@@ -144,16 +144,18 @@ struct Loop {
 	~Loop() { join(); }
 };
 
-// One host: L loops, a listener on loop 0 and the transport.
+// One host: L group loops, then one bulk loop (loops[k] is the transport's loop k), a listener on
+// loop 0 and the transport.
 struct Host {
 	NodeId node;
+	std::uint32_t groups;
 	std::vector<std::unique_ptr<Loop>> loops;
 	tcp::acceptor acceptor;
 	std::unique_ptr<HostTransport> transport;
 	bool running = false, quiet = false;
 	std::mutex opens_mutex;
 	std::map<GroupId, GroupOpen> opens;  // the host's opens, which open_of reads
-	Host(NodeId n, std::uint32_t L, std::uint16_t port = 0) : node(n), loops(make(L)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), port}) {
+	Host(NodeId n, std::uint32_t L, std::uint16_t port = 0) : node(n), groups(L), loops(make(L + 1)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), port}) {
 		std::lock_guard hold(hosts_mutex);
 		hosts.push_back(this);
 	}
@@ -180,12 +182,13 @@ struct Host {
 			std::lock_guard hold(opens_mutex);
 			return opens.at(g);
 		};
-		std::vector<HostLoop> at;
+		std::vector<HostLoop> at, bulk;
 		for (auto &l : loops)
-			at.push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
+			(at.size() < groups ? at : bulk).push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
 		Identity cluster{};
 		cluster.fill('K');
-		transport = std::make_unique<HostTransport>(at, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses, options);
+		transport = std::make_unique<HostTransport>(at, bulk, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses,
+													options);
 	}
 	// On the group's loop: the host's open of `g` becomes `open`, and it stores g as `incarnation`.
 	void store(GroupId g, NodeId incarnation, const GroupOpen &open) {
@@ -634,10 +637,10 @@ bool reader() {
 	return ok;
 }
 
-// The sum of a counter over a host's loops.
+// The sum of a counter over a host's loops, its bulk loop included.
 std::uint64_t total(Host &h, std::atomic<std::uint64_t> HostTransportStats::*counter) {
 	std::uint64_t sum = 0;
-	for (std::uint32_t k = 0; k != h.transport->loops(); ++k)
+	for (std::uint32_t k = 0; k != h.loops.size(); ++k)
 		sum += (h.transport->stats(k).*counter).load();
 	return sum;
 }
@@ -1559,7 +1562,7 @@ void install() {
 	for (NodeId id = 1; id <= 3; ++id) {
 		auto &n = *c.nodes[id];
 		std::uint64_t refused = 0, unopened = 0, dropped = 0, malformed = 0;
-		for (std::uint32_t k = 0; k != n.host.transport->loops(); ++k) {
+		for (std::uint32_t k = 0; k != n.host.loops.size(); ++k) {
 			const auto &t = n.host.transport->stats(k);
 			refused += t.refused, unopened += t.unopened, dropped += t.dropped, malformed += t.malformed;
 		}
@@ -1732,7 +1735,7 @@ bool add_voter_4(Cluster &c, NodeId leader, GroupId g, const std::string &seen, 
 		auto s = c.nodes[4]->state(g);
 		const auto &t = c.nodes[4]->host.transport;
 		std::uint64_t spoofed = 0, unopened = 0;
-		for (std::uint32_t k = 0; k != t->loops(); ++k)
+		for (std::uint32_t k = 0; k != c.nodes[4]->host.loops.size(); ++k)
 			spoofed += t->stats(k).spoofed, unopened += t->stats(k).unopened;
 		return std::printf("%s: learner 4 never caught up (committed %llu, members %zu, spoofed %llu, unopened %llu)\n", name,
 						   s ? (unsigned long long)s->committed : 0ull, s ? s->membership.members.size() : 0, (unsigned long long)spoofed,
@@ -2333,7 +2336,7 @@ void leftover() {
 	}
 	std::this_thread::sleep_for(500ms);
 	std::uint64_t unopened = 0, received = 0;
-	for (std::uint32_t k = 0; k != two.transport->loops(); ++k)
+	for (std::uint32_t k = 0; k != two.loops.size(); ++k)
 		unopened += two.transport->stats(k).unopened, received += two.transport->stats(k).received;
 	{
 		std::lock_guard hold(mutex);
@@ -2770,7 +2773,7 @@ std::string pattern(std::size_t n, unsigned seed) {
 }
 void fetch_alongside(std::uint64_t leader_sync = 0) {
 	constexpr std::size_t size = 8 << 20, budget = 1 << 20;
-	// The group on the loop of the links to node 1.
+	// The group on the loop of the Control links to node 1; the fetches run on the bulk loop.
 	constexpr std::uint32_t L = 4;
 	const std::uint32_t group_loop = j::host_detail::loop(j::host_detail::slot(1), L);
 	const GroupId g = groups_on(L, group_loop, 1)[0];
@@ -2821,7 +2824,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	for (NodeId n = 1; n <= 3; ++n)
 		c.start(n, L);
 	for (NodeId n = 2; n <= 3; ++n)
-		assert(c.nodes[n]->host.transport->loop_of_node(1) == c.nodes[n]->host.transport->loop_of_group(g) && "the group shares a fetch-serving link's loop");
+		assert(c.nodes[n]->host.transport->loop_of_node(1) == c.nodes[n]->host.transport->loop_of_group(g) && "the group shares node 1's Control link's loop");
 	auto all = c.of({1, 2, 3});
 	step("fetch-alongside: the group elects and commits");
 	assert(commit_everywhere(all, g, "before", 30'000));
@@ -2839,7 +2842,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	auto fetch = [&](NodeId from, NodeId peer) {
 		auto got = std::make_shared<Fetched>();
 		auto &h = c.nodes[from]->host;
-		h.loops[h.transport->loop_of_node(peer)]->at([&] {
+		h.loops[h.transport->bulk_loop_of_node(peer)]->at([&] {
 			h.transport->fetch(peer, "history/table", [got, &start](std::error_code e, std::optional<std::string> b) {
 				got->error = e;
 				got->bytes = std::move(b);
@@ -3029,10 +3032,12 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	for (NodeId n = 1; n <= 3; ++n) {
 		auto &h = c.nodes[n]->host;
 		std::uint64_t gone = 0, links = 0, aborted = 0, timed_out = 0;
-		std::string turned, took;  // per loop, "a/b/c/d"
+		std::string turned, took;  // per group loop, "a/b/c/d"
 		for (std::uint32_t k = 0; k != h.loops.size(); ++k) {
-			turned += (k ? "/" : "") + std::to_string(lags.worst(n - 1, k));
-			took += (k ? "/" : "") + std::to_string(c.nodes[n]->per[k]->io.longest.load());
+			if (k < L) {
+				turned += (k ? "/" : "") + std::to_string(lags.worst(n - 1, k));
+				took += (k ? "/" : "") + std::to_string(c.nodes[n]->per[k]->io.longest.load());
+			}
 			gone += h.transport->stats(k).gone;
 			links += h.loops[k]->at([&] { return h.transport->link_stats(k).established; });
 			aborted += h.transport->lane_stats(k).ended(rpc::Outcome::connection_aborted);

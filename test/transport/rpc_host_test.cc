@@ -29,11 +29,14 @@
 //               start; a missing name, a reader that throws, a reply over this host's fetch_bytes
 //               and a fifth concurrent fetch end as D8's table says, and the 16 MiB fetched again
 //               arrives exact; then
-//               fetch-dead: host 2's connection loop held past host 1's dead_after ends its links
-//               with three fetches on them, and each is asked again and ends as it would have
+//               fetch-dead: host 2's bulk loop held past host 1's dead_after ends its Bulk link
+//               with three fetches on it, and each is asked again and ends as it would have
 //               (control: fetch-not-asked-again); then each way a connection ends under a fetch
 //               (rpc-lane.md's table): fetch-partial, fetch-twice, fetch-gone, fetch-unverified,
 //               fetch-removed and fetch-oversize, each runnable alone for its control
+//   fetch-stall fetch's first part with one 16 KB record of host 2's held 3 s in SSL_write (macOS's
+//               sosend M_WAIT sleep): the bulk loop waits, heartbeats keep the same bound
+//               (control: bulk-on-group-loops)
 //   reader      T5: with host 2's other loop held 2 s, calls whose frames its connection's loop
 //               reads keep their latency (control: lane-via-other-loop)
 //   stop-drain  F18, D102: host 2 runs in a child process that stops itself (SIGSTOP) inside its
@@ -287,7 +290,7 @@ bool group_full() {
 	auto warm = start_call(one, 2, echo, 64, 10s);
 	if (!until([&] { return warm->done.load(); }, 10s))
 		return false;
-	const auto sender = one.transport->loop_of_node(2), at = one.transport->loop_of_group(g1);
+	const auto sender = one.transport->bulk_loop_of_node(2), at = one.transport->loop_of_group(g1);
 	std::atomic<bool> held{true};
 	two.post((reading + 1) % L, [&] {
 		while (held)
@@ -551,7 +554,7 @@ bool stalled_peer() {
 		});
 	}, 10s);
 	const auto stalled = steady::now();
-	two.post(two.transport->loop_of_node(1), [] { std::this_thread::sleep_for(4000ms); });
+	two.post(two.transport->bulk_loop_of_node(1), [] { std::this_thread::sleep_for(4000ms); });
 	std::this_thread::sleep_for(100ms);
 	one.at(2, [&] {
 		for (auto &c : held) {
@@ -717,7 +720,7 @@ bool hold() {
 	two.open(addresses({&one}));
 	one.start();
 	two.start();
-	const auto k = one.transport->loop_of_node(2);
+	const auto k = one.transport->bulk_loop_of_node(2);
 	auto linked = [&] { return one.at(2, [&] { return one.transport->linked(k, 2, LinkLane::Bulk); }); };
 	one.at(2, [&] { return one.transport->hold(2), 0; });
 	const bool up = until(linked, 10s);
@@ -796,7 +799,7 @@ bool shutdown() {
 	const bool done = until([&] { return big->done.load(); }, 20s);
 	auto late = start_call(one, 2, echo, 64, 10s);
 	const bool refused = until([&] { return late->done.load(); }, 5s) && late->status.outcome == rpc::Outcome::not_processed;
-	const auto k = one.transport->loop_of_node(2);
+	const auto k = one.transport->bulk_loop_of_node(2);
 	const bool closed = until([&] { return one.at(2, [&] { return one.transport->lanes_drained(k); }); }, 10s);
 	const bool ok = streaming && done && big->status.outcome == rpc::Outcome::ok && big->received == 4 << 20 && !big->mismatched && refused &&
 					closed && one.lane(&LaneStats::drains) == 1 && one.lane(&LaneStats::retired) >= 1 &&
@@ -852,9 +855,36 @@ public:
 	~Turns() { stop(); }
 };
 
-// D8, A4: fetch beside a maximal upload on one Bulk connection, against heartbeats.
+// A send the kernel holds (macOS's sosend sleeps in its M_WAIT cluster allocation, 3.5 s on CI):
+// once armed, the first TLS record of 16 KB or more that a host writes sleeps `ms` inside
+// SSL_write, on the thread of the loop that writes it. Set on that host's context alone.
+struct SendStall {
+	static inline std::atomic<bool> armed{false}, fired{false};
+	static inline std::atomic<std::uint64_t> ms{0};
+	static inline std::atomic<std::thread::id> thread{};
+	static void on(int write_p, int, int content_type, const void *buf, std::size_t len, SSL *, void *) {
+		if (!write_p || content_type != SSL3_RT_HEADER || len < 5 || !armed)
+			return;
+		const auto *header = static_cast<const unsigned char *>(buf);
+		if ((std::size_t(header[3]) << 8 | header[4]) < 16384 || fired.exchange(true))
+			return;
+		thread = std::this_thread::get_id();
+		std::this_thread::sleep_for(std::chrono::milliseconds(ms.load()));
+	}
+	// The loop of `host` whose thread the stall held, or -1.
+	static int loop_of(const Host &host) {
+		for (std::size_t k = 0; k != host.loops.size(); ++k)
+			if (host.loops[k]->thread.get_id() == thread.load())
+				return int(k);
+		return -1;
+	}
+};
+
+// D8, A4: fetch beside a maximal upload on one Bulk connection, against heartbeats. With `stall`,
+// host 2's first 16 KB record written after the fetch is asked sleeps that long in SSL_write
+// (SendStall), and heartbeats keep the same bound: that send holds Bulk's loop, not Control's.
 // RPC_HOST_FETCH_SLOW_READ=ms makes building the 16 MiB reply that much slower.
-bool fetch() {
+bool fetch(std::chrono::milliseconds stall = {}) {
 #ifndef SO_NOSIGPIPE
 	// A write() to a peer that closed raises SIGPIPE here: the host ignores it (main).
 	std::raise(SIGPIPE);
@@ -905,7 +935,11 @@ bool fetch() {
 		return bytes;
 	};
 	one.open(addresses({&two}), client);
-	two.open(addresses({&one}), server);
+	SendStall::ms = std::uint64_t(stall.count());
+	two.open(addresses({&one}), server, [stall](asio::ssl::context &tls) {
+		if (stall.count())
+			SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on);
+	});
 	const auto reader = one.transport->loop_of_node(2);
 	const auto beat = groups_on(L, reader, 1)[0];
 	const auto uploads = groups_on(L, 1 - reader, 4);
@@ -939,7 +973,9 @@ bool fetch() {
 		return false;
 	beats.worst = 0;
 	Lag lag;
-	Turns turns({{&one, reader}, {&two, two.transport->loop_of_node(1)}});
+	// The loops of each host's link to the other: Bulk's (the fetch's), then Control's (the heartbeats').
+	Turns turns({{&one, one.transport->bulk_loop_of_node(2)}, {&two, two.transport->bulk_loop_of_node(1)}, {&one, reader},
+				 {&two, two.transport->loop_of_node(1)}});
 	struct Got {
 		std::atomic<bool> done{false};
 		std::error_code error;
@@ -966,6 +1002,7 @@ bool fetch() {
 		if (tick == 2) {
 			before = uploaded.load();
 			began = steady::now();
+			SendStall::armed = true;
 			big = fetch("big");
 		}
 		heartbeat();
@@ -974,7 +1011,7 @@ bool fetch() {
 		std::this_thread::sleep_until(start + (tick + 1) * 100ms);
 	}
 	const auto fetched_ms = ms_since(began);
-	const std::uint64_t turned[] = {turns.worst(0), turns.worst(1)};
+	const std::uint64_t turned[] = {turns.worst(0), turns.worst(1), turns.worst(2), turns.worst(3)};
 	const auto beside = uploaded.load() - before;
 	const bool exact = big && big->done && !big->error && big->bytes && *big->bytes == expected;
 	auto missing = fetch("none"), throws = fetch("throws"), huge = fetch("huge");
@@ -1001,11 +1038,19 @@ bool fetch() {
 	const auto lagged = lag.stop();
 	turns.stop();
 	const auto bound = 1000 + lagged;
-	const bool ok = exact && beside > 0 && beats.worst < bound && table;
-	std::printf("fetch: the 16 MiB reply took %llu ms to build, replies built on host 2's loop %llu; the links' loops' longest turn "
-				"until it arrived: host 1's %llu ms, host 2's %llu ms (in the whole case: %llu, %llu)\n",
+	const bool stalled = !stall.count() || SendStall::fired;
+	const bool ok = exact && beside > 0 && beats.worst < bound && table && stalled;
+	if (stall.count())
+		std::printf("fetch: one 16 KB record held %llu ms in SSL_write %s, on host 2's loop %d (bulk loops from %u)\n",
+					(unsigned long long)stall.count(), SendStall::fired ? "yes" : "NEVER", SendStall::loop_of(two),
+					two.transport->loops());
+	std::printf("fetch: the 16 MiB reply took %llu ms to build, replies built on host 2's loop %llu; the longest turn until it "
+				"arrived of the Bulk links' loops: host 1's %llu ms, host 2's %llu ms; of the Control links' loops: %llu ms, %llu ms "
+				"(in the whole case: %llu, %llu; %llu, %llu)\n",
 				(unsigned long long)built_ms.load(), (unsigned long long)on_loop.load(), (unsigned long long)turned[0],
-				(unsigned long long)turned[1], (unsigned long long)turns.worst(0), (unsigned long long)turns.worst(1));
+				(unsigned long long)turned[1], (unsigned long long)turned[2], (unsigned long long)turned[3],
+				(unsigned long long)turns.worst(0), (unsigned long long)turns.worst(1), (unsigned long long)turns.worst(2),
+				(unsigned long long)turns.worst(3));
 	const auto big_error = !big || !big->done ? std::string("not done") : big->error ? big->error.message() : std::string("ok");
 	std::printf("fetch: 16 MiB arrived exact %s (%s) in %llu ms beside %llu MiB of group uploads on Bulk; links %llu+%llu, "
 				"ended dead %llu, stuck %llu, failed %llu; dropped %llu, overrun %llu; heartbeats' longest gap %llu ms of %llu allowed (1000 plus the host's %llu ms of lag); missing %s, "
@@ -1265,7 +1310,7 @@ bool fetch_waiting(bool drain) {
 	if (drain)
 		one.transport->drain();
 	else
-		one.at(2, [&] {
+		one.control(2, [&] {
 			one.transport->remove_node(2);
 			return 0;
 		});
@@ -1308,7 +1353,7 @@ bool fetch_removed() {
 		if (drain)
 			one.transport->drain();
 		else
-			one.at(2, [&] {
+			one.control(2, [&] {
 				one.transport->remove_node(2);
 				return 0;
 			});
@@ -1442,6 +1487,8 @@ int main(int argc, char **argv) {
 		ok = shutdown();
 	else if (which == "fetch")
 		ok = fetch() & fetch_dead() & fetch_ends();
+	else if (which == "fetch-stall")
+		ok = fetch(3000ms);
 	else if (which == "fetch-dead")  // fetch's parts alone, for their controls
 		ok = fetch_dead();
 	else if (which == "fetch-partial")

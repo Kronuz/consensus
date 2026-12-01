@@ -88,9 +88,10 @@ class Links {
 	// What established links deliver, and when a link starts and ends.
 	FrameHandler on_frame;
 	LinkHandler on_established, on_ended;
-	// The Links that keeps `peer`'s connections when a host runs one per loop; null keeps them here.
-	// An accept authenticated here moves to it for its hellos (Connection::rehome).
-	std::function<Links *(kronuz::consensus::NodeId)> owner;
+	// The Links that keeps `peer`'s connections on `lane` when a host runs one per loop; null keeps
+	// them here. An accept whose hello names its lane here moves to it for the tie-break and the
+	// reply (Connection::rehome).
+	std::function<Links *(kronuz::consensus::NodeId, LinkLane)> owner;
 	// Before serve(): the joins this host serves on its port, or none (every accept is a node's).
 	std::shared_ptr<JoinService> joins;
 
@@ -117,6 +118,11 @@ class Links {
 	// a connection of it that began authenticating before now never becomes a link.
 	void remove(kronuz::consensus::NodeId peer) {
 		pins_.remove(peer);
+		unroute(peer);
+	}
+	// What remove() does here once another Links removed `peer` from the pins they share: its
+	// route goes, and its links and its dial's hellos abort.
+	void unroute(kronuz::consensus::NodeId peer) {
 		if (const auto it = state_->routes.find(peer); it != state_->routes.end()) {
 			if (it->second.lookup)
 				it->second.lookup->abandon();
@@ -235,8 +241,8 @@ class Links {
 		}
 		co_return established;
 	}
-	// Takes one accepted socket: the TLS handshake against every pin, then adopt() here or on the
-	// peer's owner; false when refused, failed or moved.
+	// Takes one accepted socket: the TLS handshake against every pin and the dialer's hello, then
+	// adopt() here or on the owner of the peer's lane; false when refused, failed or moved.
 	task::task<bool> accept(asio::ip::tcp::socket socket) {
 		asio::error_code error;
 		const auto source = socket.remote_endpoint(error).address();
@@ -282,21 +288,33 @@ class Links {
 			forget(connection);
 			co_return false;
 		}
-		Links *home = owner ? owner(peer) : nullptr;
+		std::optional<NodeHello> remote;
+		try {
+			late_deadline hello_by(loop_, options_.connection.handshake);
+			remote = co_await connection->read_hello(hello_by.token());
+		} catch (...) {
+		}
+		if (!remote || stopping_) {
+			connection->abort();
+			forget(connection);
+			co_return false;
+		}
+		Links *home = owner ? owner(peer, remote->lane) : nullptr;
 		if (!home || home == this)
-			co_return co_await adopt(peer, std::move(connection));
+			co_return co_await adopt(peer, std::move(connection), *remote);
 		forget(connection);
 		connection->rehome(home->loop_, home->executor_);
 		home->incoming_.fetch_add(1, std::memory_order_acq_rel);
-		asio::post(home->executor_, [home, peer, since, connection = std::move(connection)]() mutable {
-			task::spawn(home->loop_, home->adopt(peer, std::move(connection), since), [](std::exception_ptr, std::optional<bool>) {});
+		asio::post(home->executor_, [home, peer, since, remote = *remote, connection = std::move(connection)]() mutable {
+			task::spawn(home->loop_, home->adopt(peer, std::move(connection), remote, since),
+						[](std::exception_ptr, std::optional<bool>) {});
 		});
 		co_return false;
 	}
-	// The accepted side once `peer` is authenticated: the dialer's hello, the tie-break, the reply.
-	// `moved`: the connection came from another loop's accept, which began authenticating it at
-	// that pins epoch.
-	task::task<bool> adopt(kronuz::consensus::NodeId peer, std::shared_ptr<Connection> connection,
+	// The accepted side once `peer` is authenticated and its hello `remote` read: the tie-break and
+	// the reply. `moved`: the connection came from another loop's accept, which began
+	// authenticating it at that pins epoch.
+	task::task<bool> adopt(kronuz::consensus::NodeId peer, std::shared_ptr<Connection> connection, NodeHello remote,
 						   std::optional<std::uint64_t> moved = std::nullopt) {
 		Task running(*this);
 		if (moved) {
@@ -309,7 +327,6 @@ class Links {
 			if (stopping_)
 				throw std::runtime_error("links: stopping");
 			late_deadline deadline(loop_, options_.connection.handshake);
-			auto remote = co_await connection->read_hello(deadline.token());
 			auto link = std::make_shared<Link>(Link{peer, remote.lane, connection, hello(remote.lane), remote, false, 0});
 			check_node_hello(remote, link->local, peer, false);
 			std::uint32_t reason = 0;

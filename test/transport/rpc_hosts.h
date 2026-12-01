@@ -65,13 +65,16 @@ struct Loop {
 	~Loop() { join(); }
 };
 
+// `L` group loops, then `B` bulk loops: loops[k] is the transport's loop k.
 struct Host {
 	NodeId node;
+	std::uint32_t groups;
 	std::vector<std::unique_ptr<Loop>> loops;
 	tcp::acceptor acceptor;
 	std::unique_ptr<HostTransport> transport;
 	bool running = false;
-	Host(NodeId n, std::uint32_t L) : node(n), loops(make(L)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}) {}
+	Host(NodeId n, std::uint32_t L, std::uint32_t B = 1)
+		: node(n), groups(L), loops(make(L + B)), acceptor(loops[0]->io, {asio::ip::address_v4::loopback(), 0}) {}
 	static std::vector<std::unique_ptr<Loop>> make(std::uint32_t L) {
 		std::vector<std::unique_ptr<Loop>> loops;
 		for (std::uint32_t k = 0; k != L; ++k)
@@ -79,8 +82,12 @@ struct Host {
 		return loops;
 	}
 	std::uint16_t port() const { return acceptor.local_endpoint().port(); }
-	void open(const std::map<NodeId, PeerAddress> &addresses, HostTransportOptions options = {}) {
+	// `configure` sees the host's TLS context before any connection takes it.
+	void open(const std::map<NodeId, PeerAddress> &addresses, HostTransportOptions options = {},
+			  const std::function<void(asio::ssl::context &)> &configure = {}) {
 		auto tls = context(names[node]);
+		if (configure)
+			configure(*tls);
 		std::map<NodeId, Fingerprint> pins;
 		for (NodeId n = 1; n <= 4; ++n)
 			pins[n] = pin_of(names[n]);
@@ -90,12 +97,13 @@ struct Host {
 			return Member{incarnation, incarnation, MemberRole::Voter};
 		};
 		options.open_of = [](GroupId) { return test_open(); };
-		std::vector<HostLoop> at;
+		std::vector<HostLoop> at, bulk;
 		for (auto &l : loops)
-			at.push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
+			(at.size() < groups ? at : bulk).push_back({l->io.get_executor(), task::scheduler_ref::of(l->scheduler)});
 		Identity cluster{};
 		cluster.fill('K');
-		transport = std::make_unique<HostTransport>(at, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses, options);
+		transport = std::make_unique<HostTransport>(at, bulk, tls, NodePins(node, pins, tls->native_handle()), cluster, addresses,
+													options);
 	}
 	static GroupOpen test_open() {
 		GroupOpen o;
@@ -116,8 +124,10 @@ struct Host {
 		running = true;
 	}
 	template <class F> void post(std::uint32_t k, F f) { asio::post(loops[k]->io, std::move(f)); }
-	// Runs f on the loop of node `peer`'s connections and waits for it.
-	template <class F> auto at(NodeId peer, F f) { return loops[transport->loop_of_node(peer)]->at(std::move(f)); }
+	// Runs f on the loop of node `peer`'s Bulk connection and calls, and waits for it.
+	template <class F> auto at(NodeId peer, F f) { return loops[transport->bulk_loop_of_node(peer)]->at(std::move(f)); }
+	// Runs f on the loop of node `peer`'s Control connection (admit_node, remove_node), and waits for it.
+	template <class F> auto control(NodeId peer, F f) { return loops[transport->loop_of_node(peer)]->at(std::move(f)); }
 	std::uint64_t total(std::atomic<std::uint64_t> HostTransportStats::*counter) const {
 		std::uint64_t sum = 0;
 		for (std::uint32_t k = 0; k != loops.size(); ++k)

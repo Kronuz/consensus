@@ -139,6 +139,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_driver_install_${c} COMMAND consensus_driver_install_test ${c})
 		set_tests_properties(consensus_driver_install_${c} PROPERTIES TIMEOUT 120)
 	endforeach()
+	# A learner's first snapshot flight installs (docs/mechanisms/snapshot-channel.md), a ctest entry per case.
+	add_executable(consensus_snapshot_first_flight_test test/snapshot_first_flight_test.cc)
+	target_link_libraries(consensus_snapshot_first_flight_test PRIVATE consensus::consensus)
+	foreach(c first gone corrupt)
+		add_test(NAME consensus_snapshot_first_flight_${c} COMMAND consensus_snapshot_first_flight_test ${c})
+		set_tests_properties(consensus_snapshot_first_flight_${c} PROPERTIES TIMEOUT 300)
+	endforeach()
 	# Leave and rejoin (docs/DRIVER.md, Leave and rejoin), a ctest entry per case.
 	add_executable(consensus_driver_leave_test test/driver_leave_test.cc)
 	target_link_libraries(consensus_driver_leave_test PRIVATE consensus::consensus)
@@ -317,7 +324,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endif()
 
 	# The tests that build a journal run it on faultfs.
-	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_pressure driver_pipeline recovered_over_limit worker)
+	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight)
 		target_link_libraries(consensus_${t}_test PRIVATE faultlab::faultlab)
 	endforeach()
 

@@ -133,13 +133,20 @@ with the same key at once, and a retry, get one certificate. The certificate nam
 the CA policy's prefix (`URI:<prefix><node>`), CA:FALSE, server and client auth, SHA-256, a year
 by default.
 
-`Joined::save(directory)` writes the key, the CA and the certificate, in that order, each whole
-to `<name>.new`, synced and renamed over the old one, the key created 0600 so no other user ever
-reads its bytes; the certificate goes last, so a crash before it leaves the saved key and the old
-certificate (or none), and the next start joins again with the key. A failed create, write,
-sync, close or rename throws `std::system_error` naming the file. The joined node then connects
-as any node does, and the cluster CA policy records its key's pin at its first connection.
-Refusals are `JoinRefused` with a `JoinFault`, counted at the member in `refused(fault)`.
+`save_join_key(io, key)` and `Joined::save(io)` write through the identity directory's completion
+`IO` (a `PosixIO` built with the journal's flush mode, so one sync table serves the journal and
+the identity), and `joined_files(directory)` gives the paths. Every file is created in the IO's
+mode, so the key, the CA and the certificate are 0600 under a default `PosixIO`, and the key is
+refused, naming it, before its first byte when the IO's mode lets others read it. A save stages
+every file as `<name>.new` and syncs them as one batch, renames the key and the CA over the old
+ones and syncs the directory, then renames the certificate and syncs the directory again. The
+syncs are the IO's, one per flush mode: `F_FULLFSYNC` in full mode on macOS, `fsync` on Linux
+and in plain mode. A power cut therefore leaves each file absent or whole, and the certificate
+new only with the key and CA new; a crash before the certificate leaves the saved key and the old
+certificate (or none), and the next start joins again with the key. A failed create, write, sync,
+close or rename throws `std::system_error` naming the file. The joined node then connects as any
+node does, and the cluster CA policy records its key's pin at its first connection. Refusals are
+`JoinRefused` with a `JoinFault`, counted at the member in `refused(fault)`.
 
 ### The join pool
 
@@ -221,12 +228,18 @@ node). The messages of the faults that existed before keep their text.
   the token's CA certificate (`ca`, it receives 0 bytes); nothing signed for any of them. Then two
   joins with one saved key at once and a retry get node 5 and one certificate, another key node
   6; node 5 calls node 1, which pins its key at its first join.
-- `save`: under umask 022 the key is 0600 and the certificates 0644; a child stopped by
-  `SIGXFSZ` at the key's write left only owner-readable key bytes; a write failing with `EFBIG`
-  throws naming the key and leaves none; a save over a whole one killed while writing the key
-  leaves the old three files whole, and killed while writing the certificate, the last, leaves
-  the new key and CA and the old certificate whole; an unwritable directory throws naming
-  `node.key`.
+- `save`: through the sync seam, by value: a key save syncs 2 files and a `Joined::save` 5, with
+  `F_FULLFSYNC` for 2 and 3 of them in full mode on macOS and none in plain mode or on Linux; the
+  key, the CA and the certificate are 0600 under umask 022; an IO whose mode lets others read
+  refuses the key before its first byte; a child stopped by `SIGXFSZ` at the key's write left
+  only owner-readable key bytes; a write failing with `EFBIG` throws naming the key and leaves
+  none; a save over a whole one killed while writing the key leaves the old three files whole,
+  and killed while writing the certificate leaves the new key and CA and the old certificate
+  whole; an unwritable directory throws naming `node.key`.
+- `crash`: the saves on faultlab's faultfs, power cut at every mutation and crashed with 32
+  seeds, in full mode: each file absent or whole, the certificate new only with the key and CA
+  new, and every file new once the save returned. The control, macOS plain mode, tears a returned
+  save's file at some crash.
 - `expired` (CA): a certificate that expired an hour ago neither calls nor answers; no pin is
   recorded.
 - `reload` (CA): a reload with another key's certificate throws; node 1 reloaded to trust only a
@@ -253,8 +266,8 @@ fails `refused_ca`; `remove-keeps-links` fails `remove_*`; `links-no-epoch` (a c
 authenticated before the removal becomes a link) fails `epoch_*`; `any-token` (a secret matches
 any digest), `join-any-cluster`, `join-unpinned-ca`, `token-no-version`, `join-unchained-issuer`
 (the joiner skips the member leaf's chain) and `sign-each-time` (two joins with one key get two
-certificates) fail `issue`; `save-chmod-after` (the key written through an ofstream, then
-chmodded) and `save-in-place` (each file written over the old one) fail `save`; `pin-der` (pins
+certificates) fail `issue`; `save-in-place` (each file written over the old one), `save-raw-fsync` (a raw `fsync`
+in place of the IO's sync), `save-no-directory-sync` (the renames never synced) and `save-key-any-mode` (the key's mode not checked) fail `save`; `pin-der` (pins
 over the certificate's DER) fails `renew_*`; `reload-keeps-links` and `reload-keeps-trust` fail
 `reload`; `join-no-cap`, `join-no-slot-deadline` and `join-no-rate` fail `flood`;
 `skip-boot-check` (the acceptor skips the boot check) fails `boot`; `redial-at-deadline` (such a

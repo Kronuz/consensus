@@ -343,7 +343,7 @@ public:
 		if (closed.hard != durable_ || closed.last != LogBoundary{last_index(), log_term(last_index())} ||
 			closed.membership != membership() || closed.membership_index != membership_index()) { return false; }
 		// A leader with no entry of its term resumes lazy only under condition (1).
-		if (closed.leader == configuration_.local && closed.last.term != closed.hard.term && !(lone_voter() && closed.hard.commit_index == closed.last.index)) { return false; }
+		if (closed.leader == configuration_.local && closed.last.term != closed.hard.term && !defers_noop(closed.hard.commit_index, closed.last.index)) { return false; }
 		resume_ = closed.leader; term_record_ = true;
 		return true;
 	}
@@ -771,6 +771,9 @@ private:
 		auto self = find_member(membership(), configuration_.local);
 		return self && self->role == MemberRole::Voter && voter_count(membership()) == 1;
 	}
+	// Condition (1) (docs/mechanisms/lazy-noop.md): the lone voter whose durable commit is its last
+	// index holds every committed entry, committed; and the NoOp fits beside a write in one batch.
+	bool defers_noop(Index commit, Index last) const { return lone_voter() && commit == last && retained_.batch_entries >= 2; }
 	void handle(Tick tick, Actions& output) {
 		if (tick.now < now_ || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
 		now_ = tick.now; election_delay_ = tick.election_delay;
@@ -1166,11 +1169,11 @@ private:
 		ready_reads(output);
 	}
 	// The commit index answers a read: an entry of the leader's term is committed, or the leader
-	// is lazy (condition (1) held at its election) and no earlier-term entry sits above commit.
+	// is lazy (condition (1) held at its election) and its commit is its last index.
 	bool reads_at_commit() const {
 		const auto commit = durable_.commit_index;
 		if (commit != 0 && log_term(commit) == hard_.term) { return true; }
-		return noop_deferred_ && (commit == last_index() || log_term(commit + 1) == hard_.term);
+		return noop_deferred_ && commit == last_index();
 	}
 	// The host's request for the deferred NoOp (lazy-noop.md): placed like a proposal; Current
 	// once the term has its entry.
@@ -1633,9 +1636,8 @@ private:
 			follower(0, output); return; // Control reserve exhausted: fail closed.
 		}
 		lead();
-		// Condition (1) (docs/mechanisms/lazy-noop.md): the lone voter whose durable commit is its
-		// last index holds every committed entry, committed, so it leads at once, NoOp deferred.
-		if (lone_voter() && durable_.commit_index == last_index()) {
+		// Condition (1): it leads at once, NoOp deferred.
+		if (defers_noop(durable_.commit_index, last_index())) {
 			noop_deferred_ = true; output.emplace_back(RoleChanged{role_, hard_.term, leader_}); return;
 		}
 		Actions deferred; deferred.emplace_back(RoleChanged{role_, hard_.term, leader_});

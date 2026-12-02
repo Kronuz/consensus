@@ -10,14 +10,26 @@ MUTANTS = {
     # The lazy NoOp (docs/mechanisms/lazy-noop.md) without condition (1)'s commit == last: the D4
     # handoff's target defers its NoOp (membership_test).
     "lazy-any-commit": ("core.h",
-        "\t\tif (lone_voter() && durable_.commit_index == last_index()) {\n",
-        "\t\tif (lone_voter()) {\n",
+        "return lone_voter() && commit == last && retained_.batch_entries >= 2; }",
+        "return lone_voter() && retained_.batch_entries >= 2; }",
+    ),
+    # The lazy NoOp where it cannot share a write's batch (retained.batch_entries 1): the first
+    # proposal never places (lazy_noop_test batch_one; driver_close_test lazy_batch_one).
+    "lazy-ignores-batch": ("core.h",
+        "return lone_voter() && commit == last && retained_.batch_entries >= 2; }",
+        "return lone_voter() && commit == last; }",
     ),
     # Recovery keeps the bundle's hard state over a closed record's: a new process re-elects the
     # ballot's term (driver_close_test lazy_close; lazy_noop_test supersede).
     "closed-bundle-only": ("storage.h",
         "\t\t\thard = merged; sequence_ = sequence;\n",
         "\t\t\tsequence_ = sequence;\n",
+    ),
+    # Recovery drops an equal-term record's vote where the bundle has none: the node can vote
+    # twice in the term (lazy_noop_test supersede).
+    "supersede-drops-vote": ("storage.h",
+        "\t\t\t\tmerged.voted_for = closed.voted_for;\n",
+        "",
     ),
     # The closed record's hard state is merged only when the table holds the group closed, not
     # from the log's restaged record after a reopen (driver_close_test lazy_kill_after_reopen).
@@ -67,7 +79,7 @@ MUTANTS = {
     ),
     # A lazy leader refuses reads until its first write (lazy_noop_test election).
     "lazy-refuses-reads": ("core.h",
-        "\t\treturn noop_deferred_ && (commit == last_index() || log_term(commit + 1) == hard_.term);\n",
+        "\t\treturn noop_deferred_ && commit == last_index();\n",
         "\t\treturn false;\n",
     ),
     # GroupState::last reports the commit index instead of the log end.

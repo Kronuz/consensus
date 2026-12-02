@@ -56,6 +56,8 @@ FixedConfiguration config(NodeId local, std::vector<NodeId> voters) {
 // batch), and its last checkpoint. Persists complete at once unless `crash_next_persist`.
 struct Node {
 	FixedConfiguration fixed;
+	Limits limits;
+	RetainedStatePolicy retained;
 	std::unique_ptr<Core> core;
 	std::vector<std::string> journal;
 	std::optional<RecoveredState> checkpoint;
@@ -73,7 +75,7 @@ struct Node {
 		RecoveredState state; state.configuration = fixed;
 		if (fixed.voters.empty()) { state.membership = Membership{}; journal.push_back(encode_join(fixed)); }
 		else { journal.push_back(encode_initialization(fixed)); }
-		core = std::make_unique<Core>(fixed, std::move(state), Limits{}, compact);
+		core = std::make_unique<Core>(fixed, std::move(state), limits, compact, Flow{}, retained);
 	}
 	void step(Event event) { consume(core->step(std::move(event))); }
 	void consume(Actions actions) {
@@ -104,7 +106,7 @@ struct Node {
 		std::size_t from = 0;
 		if (checkpoint) { recovery.restore(*checkpoint, covered); from = covered; }
 		for (std::size_t i = from; i < journal.size(); ++i) { recovery.replay(i + 1, journal[i]); }
-		core = std::make_unique<Core>(fixed, recovery.finish(journal.size()), Limits{}, compact);
+		core = std::make_unique<Core>(fixed, recovery.finish(journal.size()), limits, compact, Flow{}, retained);
 		outbox.clear(); ++nonce;
 	}
 	// A checkpoint at the applied index, as the Worker publishes one.
@@ -115,12 +117,20 @@ struct Node {
 		for (auto b = batches.rbegin(); b != batches.rend(); ++b) { if (b->log && !b->log->entries.empty()) { return b->log->entries.back(); } }
 		return {};
 	}
+	// The log mutations persisted, in order.
+	std::vector<LogMutation> log_batches() const {
+		std::vector<LogMutation> out;
+		for (const auto& b : batches) { if (b.log) { out.push_back(*b.log); } }
+		return out;
+	}
 	bool persists_log_since(std::size_t batch) const {
 		for (std::size_t i = batch; i < batches.size(); ++i) { if (batches[i].log) { return true; } }
 		return false;
 	}
 	// Runs to a lone voter's election: due at once after Start.
 	void elect() { start(); tick(); }
+	// One entry per storage batch (a valid retained policy), from the next restart on.
+	void one_per_batch() { limits.rpc_entries = 1; retained.batch_entries = 1; }
 };
 
 Membership with_learner(const Membership& m, NodeId learner) {
@@ -331,6 +341,35 @@ void reopen() {
 	check(!m.core->reopen(lazy_claim), "a leader with no entry of its term reopens only under condition (1)");
 }
 
+// Row 11: at one entry per batch the NoOp cannot ride with a write, so condition (1) fails: the
+// election appends it in its own batch, the first write places behind it, and a lazy leader's
+// record from a two-entry policy reopens as stale.
+void batch_one() {
+	Node n(1, {1});
+	n.one_per_batch(); n.restart();
+	n.elect();
+	check(n.core->role() == Role::Leader && !n.core->noop_deferred(), "a lone voter at one entry per batch leads, not lazy");
+	auto logs = n.log_batches();
+	check(!n.batches.empty() && n.batches[0].hard && !n.batches[0].log && logs.size() == 1 && logs[0].entries.size() == 1 &&
+		logs[0].entries[0].kind == EntryKind::NoOp && logs[0].entries[0].index == 1, "the ballot, then the NoOp at 1 in a batch of its own");
+	check(n.core->takes(1), "the first proposal is taken");
+	n.step(Propose{1, "a"});
+	logs = n.log_batches();
+	check(n.placed[1] == 2 && n.core->committed() == 2 && logs.size() == 2 && logs[1].entries.size() == 1 && logs[1].entries[0].kind == EntryKind::Command &&
+		logs[1].entries[0].index == 2, "a places at 2, alone in its batch, and commits");
+	// A lazy record from a two-entry policy reopens stale at one entry per batch.
+	Node m(1, {1});
+	m.elect(); m.step(Propose{1, "a"}); m.checkpoint_now();
+	m.restart(); m.elect();
+	auto closed = m.core->closed_state();
+	check(closed && m.core->noop_deferred(), "a lazy leader at two entries per batch has a closed state");
+	if (!closed) { return; }
+	m.one_per_batch(); m.restart();
+	check(!m.core->reopen(*closed), "its record is stale at one entry per batch: an election follows");
+	m.retained = {}; m.limits = {}; m.restart();
+	check(m.core->reopen(*closed), "and matches at two");
+}
+
 // The closed hard state's bytes: round trip, and damage refused.
 void closed_hard() {
 	HardState h{9, 1, 40};
@@ -359,6 +398,15 @@ void supersede() {
 	bool refused = false;
 	try { merged({1, 2, 2}, n.covered); } catch (const kronuz::journal::Corruption&) { refused = true; }
 	check(refused, "a record voting otherwise in the bundle's term is corruption");
+	// A follower's bundle in term T with no vote (it learned T from an append) and its record
+	// voting X in T: recovery keeps X, or the node can vote again in T.
+	auto unvoted = state; unvoted.hard.voted_for.reset();
+	auto unvoted_merge = [&](HardState closed) {
+		Recovery r(n.fixed); r.restore(unvoted, n.covered); r.supersede(n.covered + 1, closed); return r.finish(n.covered + 1).hard;
+	};
+	check(unvoted_merge({1, 2, 2}) == HardState{1, 2, 2}, "a record's vote in the bundle's term, where the bundle has none, is kept");
+	check(unvoted_merge({1, std::nullopt, 2}) == HardState{1, std::nullopt, 2}, "a record with no vote leaves none");
+	check(merged({1, std::nullopt, 2}, n.covered) == state.hard, "a record with no vote leaves the bundle's vote in its term");
 	refused = false;
 	try { merged({3, 1, 9}, n.covered + 1); } catch (const kronuz::journal::Corruption&) { refused = true; }
 	check(refused, "a commit beyond the recovered log is corruption");
@@ -373,6 +421,7 @@ const std::map<std::string, void (*)()> cases{
 	{"election", &election}, {"first_write", &first_write}, {"several_voters", &several_voters},
 	{"crash_commit_below_last", &crash_commit_below_last}, {"change_membership", &change_membership},
 	{"host_request", &host_request}, {"learner_read", &learner_read}, {"reopen", &reopen}, {"closed_hard", &closed_hard},
+	{"batch_one", &batch_one},
 };
 
 } // namespace

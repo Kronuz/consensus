@@ -1413,7 +1413,25 @@ void lazy_append_noop() {
 	check(again->done && current, "a second request is rejected Current: " + what(again->error));
 }
 
+// A created lone voter at one entry per batch (rpc_entries 1, a valid policy): the NoOp cannot
+// ride with a write, so the election appends it, and the first proposal places at 2.
+void lazy_batch_one() {
+	constexpr GroupId g = 151;
+	fl::filesystem disk; Loop loop(disk);
+	auto o = options({1});
+	o.limits.rpc_entries = 1; o.scheduling.retained.batch_entries = 1;
+	loop.driver->open(g, o);
+	std::exception_ptr error;
+	check(loop.settle(loop.driver->create(g, j::Identity{'B', '1'}), error) && !error, "create: " + what(error));
+	auto s = loop.driver->state(g);
+	check(s && s->role == Role::Leader && s->last == 1 && s->committed == 1, "the leader's NoOp is at 1, committed");
+	auto call = loop.start(loop.driver->propose(g, "a"));
+	for (int i = 0; i < 50 && !call->done; ++i) { loop.release(); }
+	check(call->done && !call->error && call->value && call->value->index == 2, "the first proposal places at 2: " + what(call->error));
+}
+
 const std::map<std::string, void (*)()> cases{
+	{"lazy_batch_one", &lazy_batch_one},
 	{"lazy_close", &lazy_close},
 	{"lazy_kill_after_reopen", &lazy_kill_after_reopen},
 	{"lazy_append_noop", &lazy_append_noop},

@@ -1,12 +1,63 @@
 #!/usr/bin/env python3
 # Copies include/ to OUT/include with one seeded fault, which waiter_test, driver_test,
-# membership_test or the Driver simulation must catch (under ASan for the resume-before-unlink
+# driver_close_test, membership_test, lazy_noop_test or the Driver simulation must catch (under ASan for the resume-before-unlink
 # pair). Each names its header, the text it replaces and the replacement, or a list of those:
 #   driver_mutants.py NAME OUT      (NAME "list" prints the names; "check" applies every mutant
 #                                    into OUT and fails if any pattern does not match exactly once)
 import pathlib, shutil, sys
 
 MUTANTS = {
+    # The lazy NoOp (docs/mechanisms/lazy-noop.md) without condition (1)'s commit == last: the D4
+    # handoff's target defers its NoOp (membership_test).
+    "lazy-any-commit": ("core.h",
+        "\t\tif (lone_voter() && durable_.commit_index == last_index()) {\n",
+        "\t\tif (lone_voter()) {\n",
+    ),
+    # Recovery keeps the bundle's hard state over a closed record's: a new process re-elects the
+    # ballot's term (driver_close_test lazy_close; lazy_noop_test supersede).
+    "closed-bundle-only": ("storage.h",
+        "\t\t\thard = merged; sequence_ = sequence;\n",
+        "\t\t\tsequence_ = sequence;\n",
+    ),
+    # The closed record's hard state is merged only when the table holds the group closed, not
+    # from the log's restaged record after a reopen (driver_close_test lazy_kill_after_reopen).
+    "closed-table-only": [
+        ("worker.h",
+         "\t\tscheduling_.async_appends = scheduling_.async_storage = true;\n\t\tvalidate_configuration(admission);\n",
+         "\t\tscheduling_.async_appends = scheduling_.async_storage = true;\n\t\tvalidate_configuration(admission);\n\t\tmutant_host_ = &host; mutant_group_ = group;\n"),
+        ("worker.h",
+         "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n",
+         "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n\t\tconst bool tabled = mutant_host_ && mutant_host_->status(mutant_group_) == kronuz::journal::GroupStatus::closed;\n"),
+        ("worker.h",
+         "recovery.supersede(selected.sequence, decode_closed_hard(selected.closed));",
+         "recovery.supersede(selected.sequence, tabled ? decode_closed_hard(selected.closed) : HardState{});"),
+        ("worker.h",
+         "\tstd::string initialization_;\n",
+         "\tstd::string initialization_;\n\tkronuz::journal::Host* mutant_host_ = nullptr; std::uint64_t mutant_group_ = 0;\n"),
+    ],
+    # A close supersedes batches after a log change: a created group only read forgets its
+    # founding record (driver_close_test lazy_created_close).
+    "ballot-close-ignores-log": ("worker.h",
+        " &&\n\t\t\tlog_sequence_ <= store_.frontier().base_sequence;\n",
+        ";\n",
+    ),
+    # ChangeMembership on a lazy leader answers NotReady without appending the NoOp: it never
+    # passes (lazy_noop_test change_membership).
+    "change-skips-noop": ("core.h",
+        "\t\t\tif (noop_deferred_ && !append_noop({}, output)) { reject(RejectReason::LogFull); return; }\n",
+        "",
+    ),
+    # The continuation pack at the manifest bound before journal-clean-close (332, not 336):
+    # worker_test --continuation-pack pins 1191 bytes and finds 1179.
+    "pack-pre-clean-close-bound": ("worker.h",
+        "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::Journal::append_footprint(tick.appends[i].encoded_bytes).peak);",
+        "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::StorageResources{24 + tick.appends[i].encoded_bytes + 332, 1});",
+    ),
+    # A lazy leader refuses reads until its first write (lazy_noop_test election).
+    "lazy-refuses-reads": ("core.h",
+        "\t\treturn noop_deferred_ && (commit == last_index() || log_term(commit + 1) == hard_.term);\n",
+        "\t\treturn false;\n",
+    ),
     # GroupState::last reports the commit index instead of the log end.
     "group-last-committed": ("driver.h",
         "w.committed(), w.applied_index(), w.last_index(), w.membership()",

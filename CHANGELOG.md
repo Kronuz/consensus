@@ -6,6 +6,14 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-02
+
+### Changed
+
+- A lone voter defers its election NoOp ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md); Detent D176, Xapiand's clean close (b)). When the elected node is the lone voter and its durable commit index is its last index, `become_leader` leads at once (RoleChanged once the ballot is durable) and appends no NoOp: an open without a closed record costs one journal batch, the ballot, where it cost two. The NoOp goes ahead of the first write in the same batch; `ChangeMembership` appends it and answers `NotReady` until it commits; the new `AppendNoOp` event (`Driver::append_noop`) appends it on the host's request, `Current` once the term has its entry. Reads on such a leader are admitted at its commit index while no earlier-term entry sits above it, follower reads included. Every other election appends the NoOp as before: several voters, the D4 TimeoutNow target whose commit lags its log, a recovery with commit below last. The first write's index is unchanged, base + 2 (`lazy_noop_test`; `membership_test` D4; mutants `lazy-any-commit`, `change-skips-noop`, `lazy-refuses-reads`).
+- A group whose batches after its checkpoint hold only hard state (a lazy leader's ballot) closes into the host's table ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md)): the table record carries the durable hard state (RFTHARD1, 36 bytes, journal's `Store::close(closed)` at the pinned `dbd0dc4`) and the log forgets the ballot batches; before, the group was released. A log change after the checkpoint still releases. Recovery from such a record, from the table or from the record a reopen restages in the log, takes the later of the bundle's and the record's hard state (`Recovery::supersede`), so a new process elects the term after the ballot's (`driver_close_test` `lazy_close`, `lazy_kill_after_reopen`, `lazy_created_close`, `lazy_append_noop`; mutants `closed-bundle-only`, `closed-table-only`, `ballot-close-ignores-log`).
+- `Worker::continuation_pack(limits, retained)` names the pack `validate_configuration` checks against `AdmissionLimits::control_pool`: a campaigning Tick's three appends at journal's append footprint, whose manifest bound is an owned manifest's since journal-clean-close (`24 + n + 336` bytes, 4 more per append than before the pin to `dbd0dc4`), 1191 bytes and 3 entries at `worker_test`'s limits (`worker_test --continuation-pack`; mutant `pack-pre-clean-close-bound`).
+
 ## 2026-12-01
 
 ### Changed

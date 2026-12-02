@@ -139,6 +139,9 @@ public:
 	task::task<Placement> propose(GroupId, std::string command, task::cancel_token = {});
 	task::task<void> committed(GroupId, Placement, task::cancel_token = {});
 	task::task<Placement> change_membership(GroupId, Membership next, task::cancel_token = {});
+	// A lazy leader's deferred NoOp (docs/mechanisms/lazy-noop.md): its placement; rejected{Current}
+	// once the term has its entry.
+	task::task<Placement> append_noop(GroupId, task::cancel_token = {});
 	task::task<void> transfer_leadership(GroupId, NodeId target, task::cancel_token = {});
 	task::task<RepairCompleted> repair(GroupId, LogBoundary, task::cancel_token = {});
 	// A follower whose application state is lost asks its leader for its image
@@ -177,7 +180,7 @@ T run(Driver<Sink>& driver, task::blocking_scheduler& scheduler, task::task<T> w
 | any call not yet admitted to Core | - | unlinked, never submitted: `task::cancelled` | `closed` |
 | `create`, `recover` | the group is ready (initialization durable, admission counted) and `Start` delivered | `task::cancelled`; the group finishes its current durable step and stays open | `closed` once that step ends |
 | `create_from_capture` | as `create`: the capture's checkpoint record is durable and `Start` delivered | before the publication starts, the founding ends: the group is absent and the row fenced quietly (Create from a capture); after, it finishes and the group starts; the caller gets `task::cancelled` either way | `closed` once its current durable step ends; a founding not yet published is absent |
-| `propose`, `change_membership` | `ProposalPlaced`: the entry is durable here, not committed; `rejected` on Core's `Reject` | `task::cancelled`; an accepted entry is still written and may commit (unknown outcome) | admitted: completes when its record is written, with its `Placement`; else `closed` |
+| `propose`, `change_membership`, `append_noop` | `ProposalPlaced`: the entry is durable here, not committed; `rejected` on Core's `Reject` | `task::cancelled`; an accepted entry is still written and may commit (unknown outcome) | admitted: completes when its record is written, with its `Placement`; else `closed` |
 | `committed` | the commit index reaches the placement with its term; `superseded` if another term's entry committed there; `compacted` below the retained log | `task::cancelled`; the entry is unaffected | `closed` |
 | `read` | the read index is confirmed and the application has applied through it (`applied`) | `task::cancelled`; the slot is dropped when the index arrives | `closed` |
 | `transfer_leadership` | the target leads (`RoleChanged`); `transfer_failed` when Core's transfer deadline passes or another node leads | `task::cancelled`; Core carries on | `closed` |
@@ -586,6 +589,7 @@ check this.
 | `Read{request}` | `read(group)` |
 | `Receive{...}` | `receive(group, receive)` |
 | `ChangeMembership{request, next}` | `change_membership(group, next)` |
+| `AppendNoOp{request}` | `append_noop(group)` |
 | `TransferLeadership{request, target}` | `transfer_leadership(group, target)` |
 | `Repair{request, boundary}` | `repair(group, boundary)` |
 | `RequestInstall{request}` | `reinstall(group)` |

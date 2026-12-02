@@ -391,8 +391,9 @@ void fenced_row() {
 	constexpr GroupId g = 11;
 	fl::filesystem disk; Loop loop(disk);
 	loop.lone(g);
+	loop.propose(g, "a");  // committed, not applied: the read waits on it
 	auto read = loop.start(loop.driver->read(g));
-	loop.driver->application_failed(g, 1, "the application failed");
+	loop.driver->application_failed(g, loop.sink.committed[g], "the application failed");
 	loop.run();
 	check(read->done && is<fenced>(read->error), "a waiter on the fenced group completes with fenced");
 	check(loop.sink.fenced == 1, "the Sink heard Fenced");
@@ -412,9 +413,10 @@ void fenced_in_flight() {
 	constexpr GroupId g = 12;
 	fl::filesystem disk; Loop loop(disk, true);
 	loop.lone(g);
+	loop.propose(g, "a");  // committed, not applied: the delivery the application fails
 	auto proposal = loop.start(loop.driver->propose(g, "staged"));
 	check(!proposal->done && loop.held.held() > 0, "the proposal's record waits in a held turn");
-	loop.driver->application_failed(g, 1, "the application failed");
+	loop.driver->application_failed(g, loop.sink.committed[g], "the application failed");
 	loop.run();
 	auto closing = loop.start(loop.driver->close(g));
 	loop.release();
@@ -486,12 +488,13 @@ void erase_queued() {
 	constexpr GroupId g = 51, h = 52;
 	fl::filesystem disk; Loop loop(disk);
 	loop.lone(g); loop.lone(h);
+	loop.propose(g, "a");  // committed, not applied: the delivery the application fails
 	std::size_t calls = 0;
 	loop.sink.on_fenced = [&](GroupId id) { ++calls; loop.driver->applied(id, Applied{1}); };
 	// close is queued ahead of the fence, so one step both fences the group and closes it.
 	bool closing_done = false; std::exception_ptr closing_error;
 	task::spawn(task::scheduler_ref::of(loop.scheduler), loop.driver->close(g), [&](std::exception_ptr e) { closing_done = true; closing_error = e; });
-	loop.driver->application_failed(g, 1, "the application failed");
+	loop.driver->application_failed(g, loop.sink.committed[g], "the application failed");
 	loop.run();
 	check(calls == 1, "the Sink queued the group again in its closing step");
 	check(closing_done && !closing_error, "close completes: " + what(closing_error));
@@ -707,6 +710,9 @@ void reopen_rows() {
 	reopen("clean, committed", true);
 	// Clean, staged: a record staged at close, after the checkpoint.
 	place("c"); loop.apply(g);
+	// A read steps the group: the maintenance the writes made due runs now, not ahead of d.
+	auto settled = loop.start(loop.driver->read(g)); loop.release();
+	check(settled->done && !settled->error, "a read after c: " + what(settled->error));
 	attempted.push_back("d");
 	auto staged = loop.start(loop.driver->propose(g, "d"));
 	check(!staged->done && turns.staged(g), "d is staged");
@@ -937,7 +943,8 @@ void close_crash() {
 // Quiescence A1: a lone voter closed at a checkpoint with its closed state reopens on a request
 // leading in its term, and the request costs an open group's two barriers: the journal's
 // re-staged checkpoint record and the entry with the term record in one turn, then the commit
-// index. Reopened without the record it costs five (ballot, no-op, commit, entry, commit).
+// index. Reopened without the record it costs three: the ballot, then the lazy NoOp and the
+// entry in one batch, and the commit (docs/mechanisms/lazy-noop.md).
 // Damaged bytes fail the recover with Corruption.
 void reopen_barriers() {
 	constexpr GroupId g = 121;
@@ -1011,7 +1018,7 @@ void reopen_barriers() {
 	// Without the record: an election before the write.
 	close("third close");
 	cost = reopen_on(std::nullopt, "f");
-	check(cost == 5, "a request reopening without the record costs five barriers, not " + std::to_string(cost));
+	check(cost == 3, "a request reopening without the record costs three barriers, not " + std::to_string(cost));
 	check(loop.driver->state(g)->term > term, "and a new term");
 }
 
@@ -1276,7 +1283,141 @@ void group_last_closed() {
 	check(next && placed && next->index > placed->index && loop.driver->state(g)->last == next->index, "and advances with appends");
 }
 
+// docs/mechanisms/lazy-noop.md, on the Driver over one disk. A group checkpointed and closed
+// into the table: each new process (a Loop on the same disk) recovers it.
+struct LazyGroup {
+	static constexpr GroupId g = 141;
+	fl::filesystem disk;
+	Term founded = 0;  // the term of the checkpoint's bundle
+	Index base = 0;
+	LazyGroup() {
+		Loop loop(disk);
+		std::exception_ptr error;
+		loop.lone(g);
+		loop.propose(g, "a"); loop.apply(g);
+		auto published = loop.start(checkpoint_of(loop, g, {"a"})); loop.release();
+		check(published->done && !published->error, "the checkpoint publishes: " + what(published->error));
+		founded = loop.driver->state(g)->term; base = loop.driver->state(g)->committed;
+		check(loop.close(g, error) && !error && loop.host->status(g) == j::GroupStatus::closed, "the checkpointed group closes into the table: " + what(error));
+	}
+	// Recovers in `loop` and checks a lazy leader in `term` at the base.
+	void lazy(Loop& loop, Term term, const std::string& how, std::optional<std::string> closed = std::nullopt) {
+		std::exception_ptr error;
+		const auto image = loop.recover(g, error, options({1}), std::move(closed));
+		auto s = loop.driver->state(g);
+		check(!error && split(image) == std::vector<std::string>{"a"}, how + ": recovers the image: " + what(error));
+		check(s && s->role == Role::Leader && s->term == term, how + ": leads in term " + std::to_string(term) + ", not " + std::to_string(s ? s->term : 0));
+		check(s && s->last == base && s->committed == base && s->applied == base, how + ": lazy, its log at its base == applied, no NoOp");
+	}
+	// Closes `loop`'s group into the table over its ballot: the record holds `term`'s hard state.
+	void close_over_ballot(Loop& loop, Term term, const std::string& how) {
+		std::exception_ptr error;
+		check(loop.close(g, error) && !error && loop.host->status(g) == j::GroupStatus::closed, how + ": closes into the table over its ballot: " + what(error));
+		auto entry = loop.host->entry(g);
+		check(entry && entry->manifest.find(encode_closed_hard(HardState{term, 1, base})) != std::string::npos, how + ": the table record holds the ballot's hard state");
+		check(!loop.host->driver(0).holds(g), how + ": the log forgets the ballot batch");
+	}
+};
+
+// A1: a group opened in a new process elects itself lazily (the ballot, no NoOp), serves a read
+// at base == applied, and closes into the table holding the ballot's hard state. The next
+// process recovers that term and elects the one after (a mutant that merges only the bundle's
+// hard state re-elects the ballot's). In the same process the closed state reopens the term,
+// lazy; the first write then places the NoOp ahead of it, and a close after it releases.
+void lazy_close() {
+	LazyGroup lazy;
+	const auto t1 = lazy.founded + 1;
+	{
+		Loop loop(lazy.disk);
+		auto& log = loop.host->driver(0).log();
+		const auto before = log.stats().barriers;
+		lazy.lazy(loop, t1, "first reopen");
+		check(log.stats().barriers - before == 1, "the open costs one barrier, the restaged record and the ballot in one turn: " + std::to_string(log.stats().barriers - before));
+		auto read = loop.start(loop.driver->read(LazyGroup::g)); loop.release();
+		check(read->done && !read->error && read->value && read->value->index == lazy.base, "a read is served at the base: " + what(read->error));
+		lazy.close_over_ballot(loop, t1, "first close");
+	}
+	{
+		Loop loop(lazy.disk);
+		lazy.lazy(loop, t1 + 1, "a new process after the closed record");
+		auto closed = loop.driver->closed_state(LazyGroup::g);
+		check(closed.has_value(), "the lazy leader has a closed state");
+		lazy.close_over_ballot(loop, t1 + 1, "second close");
+		lazy.lazy(loop, t1 + 1, "the same process, with the closed state", closed);
+		auto read = loop.start(loop.driver->read(LazyGroup::g)); loop.release();
+		check(read->done && !read->error && read->value && read->value->index == lazy.base, "the reopened lazy leader reads at the base");
+		auto placed = loop.propose(LazyGroup::g, "b");
+		check(placed && placed->index == lazy.base + 2 && placed->term == t1 + 1, "its first write places the NoOp at base + 1, b at base + 2");
+		std::exception_ptr error;
+		check(loop.close(LazyGroup::g, error) && !error && loop.host->status(LazyGroup::g) != j::GroupStatus::closed, "a close with a log change after the checkpoint releases: " + what(error));
+		loop.recover(LazyGroup::g, error, options({1}));
+		loop.apply(LazyGroup::g);
+		check(!error && loop.sink.commands[LazyGroup::g] == std::vector<std::string>{"b"}, "the released group recovers b from its log");
+	}
+}
+
+// A1: a reopen from the table, then a kill before the next ballot persists: recovery from the
+// log's restaged record takes its hard state T and elects T + 1. A mutant that merges the
+// record's hard state only from the table recovers the bundle's term and elects T again.
+void lazy_kill_after_reopen() {
+	LazyGroup lazy;
+	const auto t1 = lazy.founded + 1;
+	{
+		Loop loop(lazy.disk);
+		lazy.lazy(loop, t1, "first reopen");
+		lazy.close_over_ballot(loop, t1, "first close");
+	}
+	std::optional<fl::filesystem> killed;
+	{
+		Loop loop(lazy.disk, true);
+		loop.driver->open(LazyGroup::g, options({1}));
+		auto restore = [](j::ArtifactReader&) {};
+		auto call = loop.start(loop.driver->recover(LazyGroup::g, restore));
+		for (int n = 0; !call->done && loop.held.held() && n < 1000; ++n) { loop.held.complete(loop.held.tickets().front()); loop.run(); }
+		check(call->done && !call->error, "the reopen from the table completes: " + what(call->error));
+		killed.emplace(lazy.disk.snapshot());  // the kill: what the disk holds now, synced or not
+	}
+	Loop loop(*killed);
+	check(loop.host->status(LazyGroup::g) != j::GroupStatus::closed, "after the kill the table holds the group open: its record is the log's");
+	lazy.lazy(loop, t1 + 1, "recovery from the restaged record");
+}
+
+// A created group only read is lazy too, but its founding record follows no checkpoint: the
+// close releases it and recovery replays the founding record and the ballot.
+void lazy_created_close() {
+	constexpr GroupId g = 142;
+	fl::filesystem disk; Loop loop(disk);
+	std::exception_ptr error;
+	loop.lone(g);
+	auto s = loop.driver->state(g);
+	check(s && s->role == Role::Leader && s->last == 0, "a created lone voter leads lazy, its log empty");
+	auto read = loop.start(loop.driver->read(g)); loop.release();
+	check(read->done && !read->error && read->value && read->value->index == 0, "a read is served at 0: " + what(read->error));
+	check(loop.close(g, error) && !error && loop.host->status(g) != j::GroupStatus::closed, "the close releases it: " + what(error));
+	loop.recover(g, error, options({1}));
+	s = loop.driver->state(g);
+	check(!error && s && s->role == Role::Leader && s->term == 2, "it recovers its founding record and ballot, and elects term 2: " + what(error));
+}
+
+// The host's request on the Driver: a lazy leader places its NoOp; Current after.
+void lazy_append_noop() {
+	LazyGroup lazy;
+	Loop loop(lazy.disk);
+	lazy.lazy(loop, lazy.founded + 1, "reopen");
+	auto first = loop.start(loop.driver->append_noop(LazyGroup::g)); loop.release();
+	check(first->done && !first->error && first->value && first->value->index == lazy.base + 1 && first->value->term == lazy.founded + 1, "the NoOp is placed at base + 1 in the term: " + what(first->error));
+	check(loop.driver->state(LazyGroup::g)->committed == lazy.base + 1, "and commits");
+	auto again = loop.start(loop.driver->append_noop(LazyGroup::g)); loop.release();
+	bool current = false;
+	try { if (again->error) { std::rethrow_exception(again->error); } } catch (const rejected& r) { current = r.reason == RejectReason::Current; } catch (...) {}
+	check(again->done && current, "a second request is rejected Current: " + what(again->error));
+}
+
 const std::map<std::string, void (*)()> cases{
+	{"lazy_close", &lazy_close},
+	{"lazy_kill_after_reopen", &lazy_kill_after_reopen},
+	{"lazy_append_noop", &lazy_append_noop},
+	{"lazy_created_close", &lazy_created_close},
 	{"idle_cpu", &idle_cpu},
 	{"created_bytes", &created_bytes},
 	{"idle_bytes", &idle_bytes},

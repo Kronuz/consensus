@@ -126,6 +126,18 @@ public:
 	}
 	Worker(const Worker&) = delete;
 	Worker& operator=(const Worker&) = delete;
+	// The pack the control pool must fund (AdmissionLimits::control_pool): a campaigning Tick's
+	// appends (ballot, NoOp, commit), each at journal's append footprint, whose manifest bound is
+	// an owned manifest's (journal's docs/mechanisms/clean-close.md), and at least the logical
+	// bytes of an append carrying rpc_entries.
+	static kronuz::journal::StorageResources continuation_pack(const Limits& limits, const RetainedStatePolicy& retained) {
+		auto tick = plan_event(Tick{}, false, limits, retained);
+		kronuz::journal::StorageResources pack{};
+		for (std::size_t i = 0; i < tick.count; ++i) { pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::Journal::append_footprint(tick.appends[i].encoded_bytes).peak); }
+		auto rpc = kronuz::journal::Journal::append_footprint(storage_batch_size(true, true, limits.rpc_entries)).peak;
+		pack.logical_bytes = std::max(pack.logical_bytes, rpc.logical_bytes);
+		return pack;
+	}
 	// Before create or recover: the founding membership's roles (D9), when a founding member
 	// is not a voter. A configuration with no voters is a joiner (D5).
 	void found(Membership founding) {
@@ -202,6 +214,8 @@ public:
 					if (decoded.application_format && snapshot_limits_ && *decoded.application_format != snapshot_limits_->application_format) { throw kronuz::journal::Corruption("checkpoint application format conflicts with snapshot policy"); }
 					published_ = Publication{{decoded.state.base_index, decoded.state.base_term}, decoded.application_format, selected.generation};
 					recovery.restore(std::move(decoded.state), decoded.storage_sequence);
+					// A closed record's hard state supersedes the ballot batches it forgot (lazy-noop.md).
+					if (!selected.closed.empty()) { recovery.supersede(selected.sequence, decode_closed_hard(selected.closed)); }
 					restore_application(dependencies[0]); // Build unpublished application state.
 				};
 			auto frontier = store_.recover(replay, restore);
@@ -210,7 +224,10 @@ public:
 				// have been queued when the previous process exited.
 				initialization_ = initial_record();
 				core_ = std::make_unique<Core>(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
-			} else { core_ = std::make_unique<Core>(configuration_, recovery.finish(frontier.sequence), limits_, timing_, scheduling_.flow, scheduling_.retained); }
+			} else {
+				log_sequence_ = recovery.log_sequence();
+				core_ = std::make_unique<Core>(configuration_, recovery.finish(frontier.sequence), limits_, timing_, scheduling_.flow, scheduling_.retained);
+			}
 		} catch (const std::exception& error) { fail(error.what()); throw; }
 	}
 	bool ready() const noexcept { return !closing_ && core_ && initialization_.empty() && store_.accounting().has_value() && !fenced(); }
@@ -571,6 +588,7 @@ private:
 			if (!initialization_.empty()) {
 				auto permit = store_.reserve_append(kronuz::journal::AdmissionClass::Control, initialization_.size());
 				if (!permit) { return TurnResult::Pressure; }
+				log_sequence_ = store_.frontier().sequence + 1;
 				if (scheduling_.async_appends) {
 					io_job_ = store_.begin_append(std::move(*permit), initialization_); io_dispatched_ = false;
 					return TurnResult::IOPending;
@@ -588,6 +606,7 @@ private:
 			}
 			if (persist_) {
 				auto encoded = encode_storage_batch(persist_->batch);
+				if (persist_->batch.log) { log_sequence_ = store_.frontier().sequence + 1; }
 				if (scheduling_.async_appends) {
 					io_job_ = store_.begin_append(std::move(*persist_permit_), encoded); persist_permit_.reset();
 					io_persist_token_ = persist_->token; persist_.reset(); io_dispatched_ = false;
@@ -733,6 +752,8 @@ private:
 			}
 			if (!detail::retire_actions(output_, budget)) { return TurnResult::Maintenance; }
 			terminal_.reset();
+			// Before the Core retires its log: whether the close supersedes the batches after the checkpoint.
+			if (core_ && core_->closed_state()) { ballot_close_ = closes_over_ballot(); }
 			if (core_) { core_->begin_retirement(); core_->retirement_step(budget); }
 			if (!drained()) { return TurnResult::Maintenance; }
 			close_store(); return TurnResult::Idle;
@@ -746,19 +767,31 @@ private:
 		}
 	}
 	// A drained Worker hands its shared group back to the host. Its last record a checkpoint
-	// covering every batch, the Store closes into the host's table and the host keeps nothing
-	// of it; otherwise (fenced, or batches after the checkpoint) the group is released when the
-	// Store ends, its records durable in the log (journal's docs/mechanisms/group-lifetime.md).
-	// A close that fails fences the Store, which then releases the group as a fenced one does;
-	// the host keeps the group in doubt until it reopens (journal's Host::hold refuses it).
+	// covering every batch, or followed only by hard-state batches (a ballot) that its closed hard
+	// state supersedes (docs/mechanisms/lazy-noop.md), the Store closes into the host's table and
+	// the host keeps nothing of it; otherwise (fenced, or a log change after the checkpoint) the
+	// group is released when the Store ends, its records durable in the log (journal's
+	// docs/mechanisms/group-lifetime.md). A close that fails fences the Store, which then releases
+	// the group as a fenced one does; the host keeps the group in doubt until it reopens
+	// (journal's Host::hold refuses it).
 	void close_store() {
 		// A founding never published has no record: the Store's end releases it, absent.
 		if (store_closed_ || !store_.shared() || fenced() || !store_.accounting() || from_capture_) { return; }
 		const auto frontier = store_.frontier();
-		if (frontier.sequence != frontier.base_sequence) { return; }
-		try { store_.close(); store_closed_ = true; }
+		std::string closed;
+		if (frontier.sequence != frontier.base_sequence) {
+			if (!ballot_close_) { return; }
+			closed = encode_closed_hard(core_->durable_hard_state());
+		}
+		try { store_.close(closed); store_closed_ = true; }
 		catch (const std::exception& error) { failed_ = true; store_.fence_storage(); terminal_ = Fenced{error.what()}; }
 		catch (...) { failed_ = true; store_.fence_storage(); terminal_ = Fenced{"closing the store failed"}; }
+	}
+	// The batches after the checkpoint hold only hard state: the Core can close (closed_state)
+	// with its log at its base, and no record that changed the log follows the checkpoint.
+	bool closes_over_ballot() const {
+		return store_.shared() && !fenced() && store_.accounting() && core_->last_index() == core_->base_index() &&
+			log_sequence_ <= store_.frontier().base_sequence;
 	}
 	// The least peak journal's checkpoint_plan gives a checkpoint of this cap: two artifacts,
 	// the bundle at its bound and the application at its cap (a shared group's exact peak; an
@@ -793,12 +826,7 @@ private:
 		Core validate(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
 		if (!scheduling_.foreground_burst || scheduling_.foreground_burst > 1048576 || !scheduling_.scan_entries || scheduling_.scan_entries > 4096 ||
 			admission.control_slots < 3 || admission.maximum_tickets < 5) { throw std::invalid_argument("invalid worker scheduling or control slots"); }
-		auto tick = plan_event(Tick{}, false, limits_, scheduling_.retained);
-		kronuz::journal::StorageResources pack{};
-		for (std::size_t i = 0; i < tick.count; ++i) { pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::Journal::append_footprint(tick.appends[i].encoded_bytes).peak); }
-		auto rpc = kronuz::journal::Journal::append_footprint(storage_batch_size(true, true, limits_.rpc_entries)).peak;
-		pack.logical_bytes = std::max(pack.logical_bytes, rpc.logical_bytes);
-		if (!kronuz::journal::detail::resources_fit(pack, admission.control_pool)) { throw std::invalid_argument("worker control pool cannot fund continuation pack"); }
+		if (!kronuz::journal::detail::resources_fit(continuation_pack(limits_, scheduling_.retained), admission.control_pool)) { throw std::invalid_argument("worker control pool cannot fund continuation pack"); }
 		// Checked bounds for one complete Core action batch, including internal
 		// persistence and checkpoint actions. No unbounded output queue exists.
 		// A leader sends to every member, learners included; a group's limits stay within the
@@ -835,7 +863,7 @@ private:
 			// grows to hold it, and its first proposal reserves the batch's commit continuation.
 			if (proposal) {
 				auto staged = store_.reserve_append(kronuz::journal::AdmissionClass::Normal,
-					storage_batch_size(true, true, core_->staged() + 1, checked_add(core_->staged_bytes(), proposal->command.size())));
+					storage_batch_size(true, true, core_->staged() + 1 + core_->noop_deferred(), checked_add(core_->staged_bytes(), proposal->command.size())));
 				if (!staged) { return SubmitResult::Pressure; }
 				if (!staged_continuation_) {
 					staged_continuation_ = store_.reserve_append(kronuz::journal::AdmissionClass::Control, storage_batch_size(true, false));
@@ -1336,6 +1364,7 @@ private:
 	kronuz::journal::StorageResources replacement_pool_{};
 	std::unique_ptr<Core> core_;
 	std::string initialization_;
+	std::uint64_t log_sequence_ = 0;  // the last record that changed the log: the founding record or a log batch
 	std::array<std::optional<kronuz::journal::AppendReservation>, 3> pack_;
 	// The staged proposals' batch, sized for all of them, and its commit continuation; the batch persist_ writes.
 	std::optional<kronuz::journal::AppendReservation> staged_permit_, staged_continuation_, persist_permit_;
@@ -1370,6 +1399,7 @@ private:
 	std::size_t source_next_ = 0; unsigned maintenance_next_ = 1;
 	bool failed_ = false, capture_funding_pressure_ = false, cutover_debt_ = false, timer_due_ = true, timer_blocked_ = false, closing_ = false, store_closed_ = false;
 	bool started_ = false;    // a Start was admitted
+	bool ballot_close_ = false;  // at retirement: the close supersedes the ballot batches (closes_over_ballot)
 	bool reclaimed_ = false;  // a reclaim pass completed: before Start, every file was examined
 };
 

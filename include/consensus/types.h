@@ -256,7 +256,10 @@ struct PeerLimits { NodeId incarnation; Limits limits; };
 // that a node (Member::node) stopped answering on its connection, for every group it hosts.
 struct Wake {};
 struct LeaderGone { NodeId node; };
-using Event = std::variant<Start, Tick, Receive, Propose, Read, Persisted, Applied, Failed, LocalCheckpoint, StorageFault, InstallPrepared, InstallActivated, InstallActivationFailed, SnapshotSourceReady, SnapshotTransferFailed, Repair, ChangeMembership, TransferLeadership, PeerLimits, Wake, LeaderGone, RequestInstall>;
+// The host asks a lazy leader for its deferred NoOp (docs/mechanisms/lazy-noop.md): placed like
+// a proposal (ProposalPlaced at its index); Current once the term has its entry.
+struct AppendNoOp { RequestId request; };
+using Event = std::variant<Start, Tick, Receive, Propose, Read, Persisted, Applied, Failed, LocalCheckpoint, StorageFault, InstallPrepared, InstallActivated, InstallActivationFailed, SnapshotSourceReady, SnapshotTransferFailed, Repair, ChangeMembership, TransferLeadership, PeerLimits, Wake, LeaderGone, RequestInstall, AppendNoOp>;
 
 enum class Role : std::uint8_t { Follower, Candidate, Leader, Fenced };
 // Current: the leader refused an install request: one image per requester per leader base.

@@ -124,9 +124,10 @@ The threat model is the trusted cluster's: honest faults and the perimeter, not 
   times in 2 s, each wait at least its backoff.
 - `forged_rotating`: the same forger flooding 256 senders, then a new sender per datagram: one
   seed, the same backoff bound, and a genuine node started after the flood joins.
-- `rate`: the burst within 80 ms, then gaps of one interval plus jitter (plus up to 100 ms of a
-  loaded runner's slack); the TTL and interface reach the sending socket; the defaults and every
-  refused option.
+- `rate`: the burst within 80 ms, then gaps of at least one interval and at most one interval
+  plus jitter and the host's measured lag, timed on the source's own datagrams (its sender; a
+  concurrent case on the same port is counted apart); the TTL and interface reach the sending
+  socket; the defaults and every refused option.
 - `recovers`: a `start()` with no file descriptor left fails, retries at 50 and 150 ms, reports
   once, and seeds once descriptors are back.
 - `receive_errors`: a receiving descriptor turned into a pipe fails every receive: 3 to 6 failures

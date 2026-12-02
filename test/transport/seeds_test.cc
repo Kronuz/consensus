@@ -520,7 +520,9 @@ void rate() {
 	o.jitter = 50ms;
 	o.burst = 3;
 	o.burst_spacing = 10ms;
-	// A raw listener timestamps each datagram as it arrives.
+	Seeds seeds(loop.io.get_executor(), identity('R'), {{"node", 1}}, {}, o);
+	// A raw listener timestamps each of this source's datagrams as it arrives; another source on
+	// the port (a concurrent case whose random port matches) is counted apart, never timed.
 	asio::ip::udp::socket raw(loop.io, asio::ip::udp::v4());
 	raw.set_option(asio::socket_base::reuse_address(true));
 #ifdef SO_REUSEPORT
@@ -532,18 +534,22 @@ void rate() {
 		asio::ip::make_address_v4("239.192.168.1"),
 		interface_.empty() ? asio::ip::address_v4::any() : asio::ip::make_address_v4(interface_)));
 	std::vector<Clock::time_point> heard;
+	std::size_t foreign = 0;
 	std::array<char, 1024> buffer;
 	asio::ip::udp::endpoint from;
 	std::function<void()> receive = [&] {
-		raw.async_receive_from(asio::buffer(buffer), from, [&](asio::error_code e, std::size_t) {
+		raw.async_receive_from(asio::buffer(buffer), from, [&](asio::error_code e, std::size_t n) {
 			if (e)
 				return;
-			heard.push_back(Clock::now());
+			Announcement a;
+			if (decode_announcement({buffer.data(), n}, a) == SeedFault::none && a.sender == seeds.sender())
+				heard.push_back(Clock::now());
+			else
+				++foreign;
 			receive();
 		});
 	};
 	receive();
-	Seeds seeds(loop.io.get_executor(), identity('R'), {{"node", 1}}, {}, o);
 	seeds.start();
 	require_multicast(seeds);
 	// The options reached the sending socket: the interface and the TTL.
@@ -566,8 +572,8 @@ void rate() {
 	stop(loop, seeds);
 	raw.close();
 	loop.run_for(20ms);
-	std::printf("rate: %zu datagrams in 1.5 s, %llu sent, the host's lag %lld ms\n", heard.size(),
-				(unsigned long long)seeds.stats().announced, (long long)lagged.count());
+	std::printf("rate: %zu datagrams in 1.5 s, %llu sent, %zu from other sources, the host's lag %lld ms\n",
+				heard.size(), (unsigned long long)seeds.stats().announced, foreign, (long long)lagged.count());
 	// The burst: three within 80 ms of the start (20 ms nominal; without it the third is past 200 ms).
 	assert(heard.size() >= 3 && heard[2] - start < 80ms + lagged);
 	// Then each gap is one interval plus at most its jitter, and the host's lag when it stalled one.

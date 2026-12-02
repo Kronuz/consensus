@@ -52,8 +52,25 @@ connection; the transport does not send it again, and the acceptor dials nothing
 no refusal: `boot_refused` fires only on a dial of its own. `LinkStats::boot_refused` counts both.
 With no `check_boot` every boot is admitted, and a zero boot is none.
 
+`check_boot` may be called more than once per hello, and its last call for a peer names the boot
+that links. An accepted hello's handling calls it in this order:
+
+1. The newcomer's hello. A refusal ends here: the newcomer hears the code.
+2. The held hello, when the lane's held link (or this host's offered dial, its peer's hello read)
+   carries another boot. An admission ends here: the tie-break decides, and the held link stays.
+3. The newcomer's hello again, when the second call refused the held boot. An admission links
+   the newcomer in the held link's place; a refusal refuses it with the code, and a held link
+   ends all the same, so nothing of the node stays linked on that lane (an offered dial is left
+   to its own check).
+
+A caller may keep state from each call, as Xapiand's root gate keeps the peer's boot: a hello
+that links leaves its own boot as the last call's. A refused hello also leaves its own boot last
+while another boot stays linked, as it always has, and the hellos of one peer on two lanes, or two
+at once on one lane, interleave their calls. The linked boot is `Link::remote.boot` at
+`on_established`.
+
 The cost is 28 bytes a hello and one call of the caller's check per connection (two when it
-meets a held link of another boot), none per frame.
+meets a held link of another boot, three when the check refuses that boot), none per frame.
 
 ## Versions
 

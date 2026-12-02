@@ -333,22 +333,22 @@ class Links {
 			if (options_.check_boot)
 				reason = co_await options_.check_boot(remote, loop_);  // the dialer's boot against the directory's (M7)
 			std::shared_ptr<Link> lapsed;
-			if (!reason)
-				lapsed = co_await lapsed_boot(peer, remote);
+			if (!reason && (lapsed = co_await lapsed_boot(peer, remote)))
+				reason = co_await options_.check_boot(remote, loop_);  // again: the last call names the boot that links
 			if (!current(*link))
 				throw std::runtime_error("links: the peer was removed");
 			link->local.reason = reason;
 			link->local.refused = reason || !wins(peer, remote.lane, lapsed.get());
+			if (lapsed && find(peer, remote.lane) == lapsed.get()) {
+				++stats_.boot_refused;  // the held link's boot, refused now: it ends as any aborted link
+				lapsed->connection->abort();
+			}
 			if (reason) {
 				++stats_.boot_refused;
 			} else if (link->local.refused) {
 				++stats_.refused;
 			} else {
 				slots_[{peer, remote.lane}].offered = nullptr;  // this host's own dial lost, if any
-				if (lapsed && find(peer, remote.lane) == lapsed.get()) {
-					++stats_.boot_refused;  // the held link's boot, refused now: it ends as any aborted link
-					lapsed->connection->abort();
-				}
 				if (reserve(link))  // before the reply, so nothing else takes the slot
 					reserved = link;
 			}

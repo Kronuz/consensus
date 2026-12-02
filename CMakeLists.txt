@@ -417,9 +417,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_transport_rpc_host_${c} COMMAND consensus_transport_rpc_host_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_rpc_host_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 150)
 	endforeach()
-	# TEMPORARY (consensus-stalled-peer-flake): stalled-peer 30 more times, one at a time.
+	# TEMPORARY (consensus-stalled-peer-flake): stalled-peer 30 more times, one at a time, each
+	# with the fetch case started 2.5 to 3.5 s into it (CI's three failures all ran beside fetch).
 	foreach(i RANGE 1 30)
-		add_test(NAME consensus_transport_rpc_host_stalled-peer-${i} COMMAND consensus_transport_rpc_host_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture stalled-peer)
+		math(EXPR whole "(25 + (${i} % 11)) / 10")
+		math(EXPR tenth "(25 + (${i} % 11)) % 10")
+		add_test(NAME consensus_transport_rpc_host_stalled-peer-${i} COMMAND sh -c "\"$1\" \"$2\" stalled-peer & p=$!; sleep $3; \"$1\" \"$2\" fetch >/dev/null; wait $p"
+			sh $<TARGET_FILE:consensus_transport_rpc_host_test> ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${whole}.${tenth})
 		set_tests_properties(consensus_transport_rpc_host_stalled-peer-${i} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 150 RESOURCE_LOCK stalled_peer_loop)
 	endforeach()
 	# Latency bounds a runner that stops the process can break (D100): `ctest -LE timing` skips them; CI runs them.

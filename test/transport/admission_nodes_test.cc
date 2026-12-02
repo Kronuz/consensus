@@ -33,9 +33,7 @@
 #include "consensus/transport/admission_join.h"
 #include "consensus/transport/host_transport.h"
 #include <completion/posix.h>
-#if __has_include("faultlab/faultfs.h")
 #include "faultlab/faultfs.h"
-#endif
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <atomic>
@@ -1586,7 +1584,6 @@ void save_case() {
 	std::filesystem::remove_all(dir);
 }
 
-#if __has_include("faultlab/faultfs.h")
 // What faultfs keeps of `name` in `io`'s directory: its bytes, or nothing when absent.
 std::optional<std::string> kept(kronuz::faultlab::io &io, const char *name) {
 	auto file = io.open_reclaim_candidate_read_only(name);
@@ -1690,9 +1687,6 @@ void crash_case() {
 	std::printf("  macOS plain, Joined::save returned: %zu crashes kept a file neither old nor new\n", torn);
 	check(torn > 0, "the control: macOS plain-mode syncs leave a returned save's file torn at some crash");
 }
-#else
-void crash_case() { check(false, "crash: faultlab is not linked to this test"); }
-#endif
 } // namespace
 
 int main(int argc, char **argv) {

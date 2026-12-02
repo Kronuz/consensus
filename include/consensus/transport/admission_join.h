@@ -7,15 +7,16 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/write.hpp>
 #include <cerrno>
-#include <fcntl.h>
+#include <completion/io.h>
 #include <filesystem>
 #include <journal/codec.h>
 #include <mutex>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <span>
 #include <system_error>
 #include <task_asio.hh>
-#include <unistd.h>
+#include <vector>
 
 // Joining (D150, docs/mechanisms/admission.md, Joining): a node with a saved key and no
 // certificate joins with the cluster's token v2, which names the cluster and pins its CA's key. It
@@ -386,50 +387,72 @@ inline void close(Stream &stream) {
 	stream.lowest_layer().close(ignored);
 }
 
-// Writes `bytes` whole to `<name>.new` in `directory`, syncs it and renames it over `name`, so a
-// crash leaves the old file or the new one, never a part; `secret` creates it owner-only. Throws
-// std::system_error naming the file.
-inline std::string replace_file(const std::filesystem::path &directory, const char *name, const std::string &bytes, bool secret) {
-	const auto path = directory / name, staged = directory / (std::string(name) + ".new");
-	const auto fail = [&](const char *what, int fd = -1) {
-		const int error = errno ? errno : EIO;
-		if (fd >= 0)
-			::close(fd);
-		::unlink(staged.c_str());
-		throw std::system_error(error, std::generic_category(), std::string("join: ") + what + " " + path.string());
-	};
-	errno = 0;
-	::unlink(staged.c_str());  // a failed save's
-	const int fd = ::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, secret ? 0600 : 0666);
-	if (fd < 0)
-		fail("create");
-	for (std::size_t done = 0; done != bytes.size();) {
-		errno = 0;
-		const auto n = ::write(fd, bytes.data() + done, bytes.size() - done);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			fail("write", fd);
-		done += std::size_t(n);
+// One identity file to publish: its name in the directory, its bytes, and whether its owner alone
+// may read it.
+struct IdentityFile {
+	const char *name;
+	std::string_view bytes;
+	bool secret;
+};
+// Runs `step`, rethrowing its std::system_error as one naming `what` and the file.
+template <class Step> decltype(auto) naming(const char *what, const char *name, Step &&step) {
+	try {
+		return step();
+	} catch (const std::system_error &e) {
+		throw std::system_error(e.code(), std::string("join: ") + what + " " + name);
 	}
-	if (::fsync(fd) != 0)
-		fail("sync", fd);
-	if (::close(fd) != 0)
-		fail("close");
-	if (::rename(staged.c_str(), path.c_str()) != 0)
-		fail("rename");
-	return path.string();
 }
-// Makes the renames in `directory` durable.
-inline void sync_directory(const std::filesystem::path &directory) {
-	const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0 || ::fsync(fd) != 0) {
-		const int error = errno;
-		if (fd >= 0)
-			::close(fd);
-		throw std::system_error(error, std::generic_category(), "join: sync " + directory.string());
+inline std::string staged_name(const char *name) { return std::string(name) + ".new"; }
+// Writes `file` whole to `<name>.new` through `io`, unsynced, over a failed save's leftover. A
+// secret file is refused before its first byte when `io` creates files others can read.
+inline std::unique_ptr<kronuz::journal::File> stage(kronuz::journal::IO &io, const IdentityFile &file) {
+	const auto staged = staged_name(file.name);
+	auto handle = naming("create", file.name, [&] {
+		io.remove(staged);
+		return io.create_exclusive(staged);
+	});
+	naming("write", file.name, [&] {
+		if (file.secret && (handle->inspect().permissions & 077))
+			throw std::system_error(EACCES, std::generic_category());  // the IO's file mode
+		for (std::size_t done = 0; done != file.bytes.size();) {
+			const auto n = handle->write_at(done, file.bytes.substr(done));
+			if (!n)
+				throw std::system_error(EIO, std::generic_category());
+			done += n;
+		}
+	});
+	return handle;
+}
+// Publishes `files` in `io`'s directory with `io`'s syncs, each crash-whole: every file is staged
+// and synced, each renamed over its name, the last after a directory sync makes the others'
+// renames durable, and a directory sync makes the last's. A crash leaves each file old or new,
+// never a part, and the last new only with the others new. A failure removes the staged files and
+// throws std::system_error naming the file.
+inline void publish(kronuz::journal::IO &io, std::span<const IdentityFile> files) {
+	try {
+		std::vector<std::unique_ptr<kronuz::journal::File>> staged;
+		for (const auto &file : files)
+			staged.push_back(stage(io, file));
+		std::vector<kronuz::journal::File *> handles;
+		for (const auto &handle : staged)
+			handles.push_back(handle.get());
+		naming("sync", files.front().name, [&] { io.sync_files(handles); });
+		staged.clear();
+		for (std::size_t i = 0; i < files.size(); ++i) {
+			const auto name = files[i].name;
+			if (i && i + 1 == files.size())
+				naming("sync the directory before", name, [&] { io.sync_directory(); });
+			naming("rename", name, [&] { io.replace(staged_name(name), name); });
+		}
+		naming("sync the directory after", files.back().name, [&] { io.sync_directory(); });
+	} catch (...) {
+		for (const auto &file : files)
+			try {
+				io.remove(staged_name(file.name));
+			} catch (const std::system_error &) {  // a powered-off or failing device: the next save's
+			}
+		throw;
 	}
-	::close(fd);
 }
 } // namespace join_detail
 
@@ -752,31 +775,32 @@ inline std::string fresh_join_key() {
 		throw std::runtime_error("join: key");
 	return join_detail::pem([&](BIO *b) { return PEM_write_bio_PrivateKey(b, key.get(), nullptr, nullptr, 0, nullptr, nullptr); });
 }
-// Saves `key` (PEM) as `directory`/node.key, owner-only, by rename.
-inline std::string save_join_key(const std::filesystem::path &directory, const std::string &key) {
-	std::filesystem::create_directories(directory);
-	auto path = join_detail::replace_file(directory, "node.key", key, true);
-	join_detail::sync_directory(directory);
-	return path;
+// Saves `key` (PEM) as node.key, owner-only, through `io` (join_detail::publish): a completion IO
+// over the identity directory with the journal's flush mode, so the key is as durable as the log.
+inline void save_join_key(kronuz::journal::IO &io, const std::string &key) {
+	const join_detail::IdentityFile files[] = {{"node.key", key, true}};
+	join_detail::publish(io, files);
+}
+// The files a joiner's identity directory holds, as the options a Peer context loads them with.
+inline reactor::tls::Options joined_files(const std::filesystem::path &directory) {
+	reactor::tls::Options files;
+	files.private_key = (directory / "node.key").string();
+	files.certificate_authority = (directory / "ca.pem").string();
+	files.certificate = (directory / "node.pem").string();
+	return files;
 }
 
 // What a joiner holds once issued: its node, its own key, its certificate and the CA's, as PEM.
 struct Joined {
 	kronuz::consensus::NodeId node = 0;
 	std::string key, certificate, ca;
-	// Writes the three files into `directory` and returns the options a Peer context loads them
-	// with. Each is written whole to `<name>.new`, synced and renamed over the old one, the key
-	// owner-only; the certificate goes last, so a crash before it leaves the saved key and no new
-	// certificate, which joins again as the same node. Throws std::system_error naming the file.
-	reactor::tls::Options save(const std::filesystem::path &directory) const {
-		std::filesystem::create_directories(directory);
-		using join_detail::replace_file;
-		reactor::tls::Options files;
-		files.private_key = replace_file(directory, "node.key", key, true);
-		files.certificate_authority = replace_file(directory, "ca.pem", ca, false);
-		files.certificate = replace_file(directory, "node.pem", certificate, false);
-		join_detail::sync_directory(directory);
-		return files;
+	// Writes the key, the CA and the certificate (joined_files) through `io`, as save_join_key
+	// does, the key owner-only. The certificate goes last, so a crash before it leaves the saved
+	// key and the old certificate, which joins again as the same node. Throws std::system_error
+	// naming the file.
+	void save(kronuz::journal::IO &io) const {
+		const join_detail::IdentityFile files[] = {{"node.key", key, true}, {"ca.pem", ca, false}, {"node.pem", certificate, false}};
+		join_detail::publish(io, files);
 	}
 };
 

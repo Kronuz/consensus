@@ -33,10 +33,24 @@ mutant_commit.MUTANTS = {
     # A2: the issuer signs each request anew (issue: two joins with one key get two certificates)
     "sign-each-time": (T + "admission_join.h", "if (recent.node != assignment.node || recent.certificate.empty()) {", "if (true) {"),
     # A2: Joined::save writes each file in place (save: a killed save leaves a part)
-    "save-in-place": [
-        (T + "admission_join.h", "const int fd = ::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, secret ? 0600 : 0666);",
-         "const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, secret ? 0600 : 0666);"),
-        (T + "admission_join.h", "\tif (::rename(staged.c_str(), path.c_str()) != 0)\n", "\tif (false)\n"),
+    "save-in-place": (T + "admission_join.h", 'inline std::string staged_name(const char *name) { return std::string(name) + ".new"; }',
+                      "inline std::string staged_name(const char *name) { return std::string(name); }"),
+    # join-identity-sync A1: the identity files synced with a raw fsync, outside the IO's flush
+    # mode (save: macOS full mode makes no F_FULLFSYNC for them; Linux's seam sees no fsync)
+    "save-raw-fsync": [
+        (T + "admission_join.h", "#include <completion/io.h>\n", "#include <completion/io.h>\n#include <completion/posix_file.h>\n"),
+        (T + "admission_join.h", '\t\tnaming("sync", files.front().name, [&] { io.sync_files(handles); });\n',
+         '\t\tnaming("sync", files.front().name, [&] {\n'
+         "\t\t\tfor (auto *handle : handles)\n"
+         "\t\t\t\tif (::fsync(dynamic_cast<kronuz::journal::detail::PosixFile &>(*handle).native_handle()) != 0)\n"
+         "\t\t\t\t\tthrow std::system_error(errno, std::generic_category());\n"
+         "\t\t});\n"),
+    ],
+    # join-identity-sync A1: the renames never made durable (save: no directory sync is counted)
+    "save-no-directory-sync": [
+        (T + "admission_join.h", '\t\t\t\tnaming("sync the directory before", name, [&] { io.sync_directory(); });\n',
+         "\t\t\t\t(void)0;\n"),
+        (T + "admission_join.h", '\t\tnaming("sync the directory after", files.back().name, [&] { io.sync_directory(); });\n', ""),
     ],
     # connection_test peer_gone: a connection's writes raise SIGPIPE on a closed peer
     "send-signals": (T + "connection.h", "data, std::size_t(n), MSG_NOSIGNAL);", "data, std::size_t(n), 0);"),
@@ -45,21 +59,9 @@ mutant_commit.MUTANTS = {
     # the joiner sends its secret to a member whose own leaf is another CA's (issue)
     "join-unchained-issuer": (T + "admission_join.h",
                               "!chains_to(member.get(), SSL_get_peer_cert_chain(stream.native_handle()), ca.get()))", "false)"),
-    # Joined::save writes the key through an ofstream, then chmods it (save); the checked writer
-    # stays, unused
-    "save-chmod-after": [
-        (T + "admission_join.h", "#include <filesystem>\n", "#include <filesystem>\n#include <fstream>\n"),
-        (T + "admission_join.h", "inline std::string replace_file(const std::filesystem::path &directory, const char *name, const std::string &bytes, bool secret) {\n",
-         "inline std::string replace_file(const std::filesystem::path &directory, const char *name, const std::string &bytes, bool secret) {\n"
-         "\tconst auto path = directory / name;\n"
-         "\tstd::filesystem::remove(path);\n"
-         "\tstd::ofstream(path, std::ios::binary) << bytes;\n"
-         "\tif (secret)\n"
-         "\t\tstd::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);\n"
-         "\treturn path.string();\n"
-         "}\n"
-         "[[maybe_unused]] inline std::string checked_file(const std::filesystem::path &directory, const char *name, const std::string &bytes, bool secret) {\n"),
-    ],
+    # Joined::save takes any IO's file mode for the key (save: a 0644 IO's key is written)
+    "save-key-any-mode": (T + "admission_join.h", "\t\tif (file.secret && (handle->inspect().permissions & 077))\n",
+                          "\t\tif (false)\n"),
     # A4: pins over the certificate's DER, not its key (renew: a renewed certificate is refused)
     "pin-der": (T + "node_pins.h", "\t\tconst auto digest = key_pin(leaf.get());", "\t\tconst auto digest = certificate_fingerprint(leaf.get());"),
     # A4: a reload keeps the links whose chain no longer verifies (reload)

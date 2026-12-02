@@ -562,7 +562,13 @@ bool stalled_peer() {
 		});
 	}, 10s);
 	const auto stalled = steady::now();
-	two.post(two.transport->bulk_loop_of_node(1), [] { std::this_thread::sleep_for(4000ms); });
+	std::atomic<std::int64_t> slept{-1}, woke{-1};  // host 2's stall, in ms after `stalled`
+	const auto since = [&stalled] { return std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - stalled).count(); };
+	two.post(two.transport->bulk_loop_of_node(1), [&] {
+		slept = since();
+		std::this_thread::sleep_for(4000ms);
+		woke = since();
+	});
 	std::this_thread::sleep_for(100ms);
 	one.at(2, [&] {
 		for (auto &c : held) {
@@ -592,6 +598,21 @@ bool stalled_peer() {
 	std::printf("stalled-peer: host 2 stopped with 16 MiB credited; host 1's rpc_outgoing_bytes held %zu of %zu; the echo to host 3 took %llu ms, %s host 2 resumed; the stopped calls %s; pools freed: %s %s\n",
 				outgoing, std::size_t(2) << 20, (unsigned long long)took, before ? "before" : "after", ok_all ? "all ok" : "NOT ok",
 				freed ? "yes" : "no", ok ? "ok" : "FAILED");
+	if (!ok) {
+		std::printf("stalled-peer: host 2's bulk loop slept at %lld ms and woke at %lld ms after the stall was posted\n",
+					(long long)slept.load(), (long long)woke.load());
+		for (std::size_t i = 0; i != held.size(); ++i) {
+			const auto &c = held[i];
+			std::printf("stalled-peer: held call %zu: %s, outcome %d code %u '%s', ended %lld ms after the stall; sent %llu of %llu; write failed %d\n",
+						i, c->done ? "done" : "OPEN", int(c->status.outcome), c->status.code, c->status.text.c_str(),
+						c->done ? (long long)std::chrono::duration_cast<std::chrono::milliseconds>(c->finished - stalled).count() : -1LL,
+						(unsigned long long)c->out.sent, (unsigned long long)c->out.total, int(c->out.failed.load()));
+		}
+		for (auto *h : {&one, &two})
+			std::printf("stalled-peer: host %d: links %llu, dead %llu, stuck %llu, failed %llu\n", h == &one ? 1 : 2,
+						(unsigned long long)h->total(&HostTransportStats::links), (unsigned long long)h->total(&HostTransportStats::dead),
+						(unsigned long long)h->total(&HostTransportStats::stuck), (unsigned long long)h->total(&HostTransportStats::failed));
+	}
 	one.stop();
 	two.stop();
 	three.stop();

@@ -68,8 +68,10 @@ MUTANTS = {
     "node-gone-unreported": (T + "host_transport.h", "if (link.lane == LinkLane::Control && !loops_[k].stopping)", "if (false)"),
     "leader-gone-ignored": ("include/consensus/core.h", "\t\tfollower(0, output); leader_contact_ = 0;\n", "\t\t(void)output;\n"),
     # links.h (A4's tie-break, A1's lookup)
-    "refuse-when-offered": (T + "links.h", "return !offered || peer < pins_.local();", "return !offered;"),
-    "accept-when-offered": (T + "links.h", "return !offered || peer < pins_.local();", "return true || offered;"),
+    "refuse-when-offered": (T + "links.h", "return !offered || offered == lapsed || peer < pins_.local();", "return !offered || offered == lapsed;"),
+    "accept-when-offered": (T + "links.h", "return !offered || offered == lapsed || peer < pins_.local();", "return true || offered;"),
+    # links.h (consensus-links-boot-tiebreak): a held or offered link of another boot is never checked again
+    "skip-boot-recheck": (T + "links.h", "held->remote.boot == remote.boot || !options_.check_boot)", "held->remote.boot == remote.boot || true)"),
     "draining-counts": (T + "links.h", "it->second.link && !it->second.link->connection->draining() ? &*it->second.link",
                         "it->second.link ? &*it->second.link"),
     "lookup-no-wake": (T + "links.h", "\t\t\troute.endpoints = interleave(found, route.address.port);\n\t\troute.waiting.wake_all();",

@@ -795,7 +795,9 @@ bool idle_race() {
 bool shutdown() {
 	Host one(1, 2), two(2, 2);
 	Server server;
-	one.open(addresses({&two}));
+	HostTransportOptions client;
+	client.rpc.drain_deadline = 15s;  // past the echo's time under TSan load; the 5 s default is not
+	one.open(addresses({&two}), client);
 	two.open(addresses({&one}));
 	server.install(*two.transport);
 	one.start();
@@ -1733,7 +1735,9 @@ bool drain_mid_send() {
 	Server server;
 	SendStall::armed = SendStall::fired = false;
 	SendStall::ms = 1500;
-	one.open(addresses({&two}), {}, [](asio::ssl::context &tls) { SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on); });
+	HostTransportOptions client;
+	client.rpc.drain_deadline = 20s;  // past the echo's time under TSan load (3.6-6.4 s); the 5 s default is not
+	one.open(addresses({&two}), client, [](asio::ssl::context &tls) { SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on); });
 	two.open(addresses({&one}));
 	server.install(*two.transport);
 	const GroupId g = groups_on(L, 0, 1)[0];

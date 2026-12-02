@@ -23,20 +23,31 @@
 //   redial   a call within the redial spacing after a failed dial dials once the spacing passes
 //   flood    the join pool on the transport port: a stalled joiner cut at the slot deadline, the
 //            address's cap, the rate, and a node's redials unharmed by the flood (A3)
-//   save     a joined node's files: the key owner-only, a failed write throws naming its file,
-//            and a save killed at any file leaves every file whole
+//   save     a joined node's files through a completion IO: each file and the directory synced
+//            with the journal's calls for its flush mode (the sync seam, by value), the key
+//            owner-only, a failed write throws naming its file, and a killed save leaves every
+//            file whole
+//   crash    the same saves on faultfs (faultlab), power cut at every mutation: each file absent
+//            or whole, the certificate last, and all new once a save returned, in full mode
 //   consensus_transport_admission_nodes_test <fixture dir> case [ca|pins]
 #include "consensus/transport/admission_join.h"
 #include "consensus/transport/host_transport.h"
+#include <completion/posix.h>
+#if __has_include("faultlab/faultfs.h")
+#include "faultlab/faultfs.h"
+#endif
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <csignal>
+#include <fcntl.h>
 #include <openssl/core_names.h>
 #include <openssl/param_build.h>
 #include <openssl/pem.h>
@@ -1189,7 +1200,9 @@ void issue_case() {
 	const auto key = fresh_join_key();
 	const auto dir = fixture / "joined5";
 	std::filesystem::remove_all(dir);
-	save_join_key(dir, key);
+	std::filesystem::create_directories(dir);
+	kronuz::journal::PosixIO identity(dir, {kronuz::journal::FlushMode::full});
+	save_join_key(identity, key);
 	auto joining = [&](JoinToken t, std::string k, NodeId requested = 0) {
 		return join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), endpoint, std::move(t), std::move(k),
 					"detail", requested);
@@ -1251,7 +1264,8 @@ void issue_case() {
 	const auto six = run(joiner, joining(token, fresh_join_key()));
 	check(six.node == 6 && issuer.signatures() == 2, "another key is another node");
 	check(a.key == key, "the joined node keeps the key its caller saved");
-	const auto files = a.save(dir);
+	a.save(identity);
+	const auto files = joined_files(dir);
 	check(files.certificate_authority == (dir / "ca.pem").string() && files.private_key == (dir / "node.key").string(),
 		  "it keeps the key, certificate and CA it was handed");
 	{
@@ -1361,8 +1375,39 @@ mode_t mode_of(const std::filesystem::path &path) {
 	struct stat s {};
 	return ::stat(path.c_str(), &s) == 0 ? s.st_mode & 0777 : 07777;
 }
-// Joined::save: the key is its owner's alone from its first byte on disk; a failed write throws.
+// The sync calls a seamed PosixIO makes, counted by kind.
+std::atomic<int> fsyncs{0}, full_fsyncs{0}, fdatasyncs{0};
+int counted_fsync(int fd) { return ++fsyncs, ::fsync(fd); }
+#ifdef __APPLE__
+int counted_fcntl(int fd, int command) { return full_fsyncs += command == F_FULLFSYNC, ::fcntl(fd, command); }
+#endif
+#ifdef __linux__
+int counted_fdatasync(int fd) { return ++fdatasyncs, ::fdatasync(fd); }
+#endif
+struct Syncs {
+	int fsync = 0, full_fsync = 0, fdatasync = 0;
+	bool operator==(const Syncs &) const = default;
+};
+// What `save` syncs through a PosixIO over `dir` in `mode`, its sync calls seamed.
+template <class Save> Syncs synced(const std::filesystem::path &dir, kronuz::journal::FlushMode mode, Save save) {
+	kronuz::journal::PosixIO io(dir, {mode});
+#ifdef __APPLE__
+	io.replace_sync_calls(counted_fsync, counted_fcntl);
+#elif defined(__linux__)
+	io.replace_sync_calls(counted_fsync, counted_fdatasync, nullptr);
+#else
+	io.replace_sync_calls(counted_fsync);
+#endif
+	fsyncs = full_fsyncs = fdatasyncs = 0;
+	save(io);
+	return {fsyncs.load(), full_fsyncs.load(), fdatasyncs.load()};
+}
+// Joined::save and save_join_key: each file and the directory synced with the journal's call for
+// the IO's flush mode, the key its owner's alone from its first byte on disk, a failed write
+// throws naming the file, and a save killed at any file leaves every file whole.
 void save_case() {
+	using kronuz::journal::FlushMode;
+	using kronuz::journal::PosixIO;
 	const auto dir = fixture / "save";
 	const Joined joined{5, std::string(4096, 'k') + "\n", "certificate\n", "ca\n"};
 	const auto fresh = [&] {
@@ -1375,13 +1420,63 @@ void save_case() {
 				return true;
 		return false;
 	};
+	const auto read = [&](const char *name) {
+		std::ifstream in(dir / name, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(in), {});
+	};
 	::umask(022);
+
+	// The journal's calls, by value: three files staged and synced as one batch (macOS: an
+	// fsync each, then one F_FULLFSYNC for their device in full mode), then two directory syncs
+	// (an fsync each, and an F_FULLFSYNC each in full mode); one file and one directory sync for
+	// the key alone. Linux: fsync, in either mode.
+	for (const auto mode : {FlushMode::full, FlushMode::plain}) {
+		const bool full = mode == FlushMode::full;
+#ifdef __APPLE__
+		const Syncs key_syncs{2, full ? 2 : 0, 0}, save_syncs{5, full ? 3 : 0, 0};
+#else
+		const Syncs key_syncs{2, 0, 0}, save_syncs{5, 0, 0};
+#endif
+		fresh();
+		const auto key = synced(dir, mode, [&](PosixIO &io) { save_join_key(io, joined.key); });
+		std::printf("  %s: save_join_key %d fsync, %d F_FULLFSYNC, %d fdatasync\n", full ? "full" : "plain", key.fsync,
+					key.full_fsync, key.fdatasync);
+		check(key == key_syncs && read("node.key") == joined.key && !staged(),
+			  full ? "save_join_key, full mode: the key and its directory synced with the journal's full-mode calls"
+				   : "save_join_key, plain mode: the key and its directory synced with the journal's plain-mode calls");
+		const auto all = synced(dir, mode, [&](PosixIO &io) { joined.save(io); });
+		std::printf("  %s: Joined::save %d fsync, %d F_FULLFSYNC, %d fdatasync\n", full ? "full" : "plain", all.fsync,
+					all.full_fsync, all.fdatasync);
+		check(all == save_syncs && read("node.key") == joined.key && read("ca.pem") == joined.ca &&
+				  read("node.pem") == joined.certificate && !staged(),
+			  full ? "Joined::save, full mode: the three files and the directory synced with the journal's full-mode calls"
+				   : "Joined::save, plain mode: the three files and the directory synced with the journal's plain-mode calls");
+	}
+
 	fresh();
-	joined.save(dir);
-	std::printf("  modes: node.key %03o, node.pem %03o, ca.pem %03o\n", unsigned(mode_of(dir / "node.key")),
-				unsigned(mode_of(dir / "node.pem")), unsigned(mode_of(dir / "ca.pem")));
-	check(mode_of(dir / "node.key") == 0600 && mode_of(dir / "node.pem") == 0644 && mode_of(dir / "ca.pem") == 0644 && !staged(),
-		  "under umask 022: the key 0600, the certificates 0644, nothing staged left");
+	{
+		PosixIO io(dir, {FlushMode::full});
+		joined.save(io);
+	}
+	const auto files = joined_files(dir);
+	std::printf("  modes: node.key %03o, node.pem %03o, ca.pem %03o\n", unsigned(mode_of(files.private_key)),
+				unsigned(mode_of(files.certificate)), unsigned(mode_of(files.certificate_authority)));
+	check(mode_of(files.private_key) == 0600 && mode_of(files.certificate) == 0600 && mode_of(files.certificate_authority) == 0600 &&
+			  !staged(),
+		  "under umask 022 through an owner-only IO: every file 0600, nothing staged left");
+
+	// An IO that creates files others can read: the key is refused before its first byte.
+	fresh();
+	std::string what;
+	try {
+		PosixIO io(dir, {FlushMode::full}, 0644);
+		save_join_key(io, joined.key);
+	} catch (const std::system_error &e) {
+		what = e.what();
+	}
+	std::printf("  a readable IO: %s\n", what.empty() ? "returned" : what.c_str());
+	check(what.find("node.key") != std::string::npos && !std::filesystem::exists(dir / "node.key") && !staged(),
+		  "an IO creating 0644 files is refused for the key, naming it, and leaves no key behind");
 
 	// A child stopped by SIGXFSZ at the key's write: whatever of the key reached the disk.
 	fresh();
@@ -1393,7 +1488,8 @@ void save_case() {
 		::setrlimit(RLIMIT_CORE, &none);
 		::setrlimit(RLIMIT_FSIZE, &small);
 		try {
-			joined.save(dir);
+			PosixIO io(dir, {FlushMode::full});
+			joined.save(io);
 		} catch (...) {
 			::_exit(1);
 		}
@@ -1419,9 +1515,10 @@ void save_case() {
 	auto small = limit;
 	small.rlim_cur = 1024;
 	::setrlimit(RLIMIT_FSIZE, &small);
-	std::string what;
+	what.clear();
 	try {
-		joined.save(dir);
+		PosixIO io(dir, {FlushMode::full});
+		joined.save(io);
 	} catch (const std::system_error &e) {
 		what = e.what();
 	}
@@ -1434,10 +1531,6 @@ void save_case() {
 
 	// A save over a whole one, the process killed (SIGXFSZ) while writing one file: every file
 	// reads whole, the old bytes or the new, and the one being written reads old.
-	const auto read = [&](const char *name) {
-		std::ifstream in(dir / name, std::ios::binary);
-		return std::string(std::istreambuf_iterator<char>(in), {});
-	};
 	const auto killed = [&](const Joined &next) {
 		std::fflush(stdout);
 		const pid_t child = ::fork();
@@ -1447,7 +1540,8 @@ void save_case() {
 			::setrlimit(RLIMIT_CORE, &none);
 			::setrlimit(RLIMIT_FSIZE, &small);
 			try {
-				next.save(dir);
+				PosixIO io(dir, {FlushMode::full});
+				next.save(io);
 			} catch (...) {
 				::_exit(1);
 			}
@@ -1458,16 +1552,19 @@ void save_case() {
 		return WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ;
 	};
 	const Joined old{5, "old key\n", "old certificate\n", "old ca\n"};
-	fresh();
-	old.save(dir);
+	const auto save_old = [&] {
+		fresh();
+		PosixIO io(dir, {FlushMode::full});
+		old.save(io);
+	};
+	save_old();
 	check(killed({5, std::string(4096, 'k'), "new certificate\n", "new ca\n"}) && read("node.key") == old.key &&
 			  read("ca.pem") == old.ca && read("node.pem") == old.certificate,
 		  "killed writing the key: the old key, CA and certificate read whole");
-	fresh();
-	old.save(dir);
-	check(killed({5, "new key\n", std::string(4096, 'c'), "new ca\n"}) && read("node.key") == "new key\n" &&
-			  read("ca.pem") == "new ca\n" && read("node.pem") == old.certificate,
-		  "killed writing the certificate, the last: the new key and CA, the old certificate whole");
+	save_old();
+	check(killed({5, "new key\n", std::string(4096, 'c'), "new ca\n"}) && read("node.key") == old.key &&
+			  read("ca.pem") == old.ca && read("node.pem") == old.certificate,
+		  "killed writing the certificate, the last staged: the old key, CA and certificate read whole");
 
 	// A directory it cannot write: the first file's creation fails.
 	if (::geteuid() == 0) {
@@ -1478,7 +1575,8 @@ void save_case() {
 	std::filesystem::permissions(dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
 	what.clear();
 	try {
-		joined.save(dir);
+		PosixIO io(dir, {FlushMode::full});
+		joined.save(io);
 	} catch (const std::system_error &e) {
 		what = e.what();
 	}
@@ -1487,17 +1585,125 @@ void save_case() {
 	check(what.find("node.key") != std::string::npos, "an unwritable directory throws, naming node.key, the first");
 	std::filesystem::remove_all(dir);
 }
+
+#if __has_include("faultlab/faultfs.h")
+// What faultfs keeps of `name` in `io`'s directory: its bytes, or nothing when absent.
+std::optional<std::string> kept(kronuz::faultlab::io &io, const char *name) {
+	auto file = io.open_reclaim_candidate_read_only(name);
+	if (!file)
+		return std::nullopt;
+	std::string bytes(file->size(), '\0');
+	for (std::size_t done = 0, n = 1; done < bytes.size() && n; done += n)
+		n = file->read_at(done, std::span(bytes).subspan(done));
+	return bytes;
+}
+// Joined::save and save_join_key on faultfs, power cut at every mutation and crashed with 32
+// seeds a cut: in full mode (macOS's F_FULLFSYNC, Linux's fsync) each file is absent or whole,
+// old or new, the certificate new only with the key and CA new, and every file new once the save
+// returned. macOS's plain mode, whose fsync leaves the bytes in the drive's cache, is the control:
+// some crash after a returned save keeps a file neither old nor new.
+void crash_case() {
+	namespace fl = kronuz::faultlab;
+	const Joined old{5, "old key\n", "old certificate\n", "old ca\n"};
+	const Joined next{5, std::string(1500, 'k'), std::string(1300, 'c'), std::string(700, 'a')};
+	struct Saved {
+		std::optional<std::string> key, ca, certificate;
+	};
+	// Every cut of `save` after `before` on a fresh disk in `mode` on `platform`: `judge` sees what
+	// each crash kept and whether the save returned.
+	const auto cuts = [&](fl::flush_mode mode, fl::sync_platform platform, auto before, auto save, auto judge) {
+		const auto boot = [&](fl::filesystem &disk) {
+			disk.set_flush_mode(mode, platform);
+			disk.make_directory("id");
+			fl::io io(disk, "id");
+			before(io);
+			io.flush_device();  // `before` whole and durable in any mode
+		};
+		std::uint64_t total;
+		{
+			fl::filesystem disk;
+			boot(disk);
+			const auto from = disk.mutations();
+			fl::io io(disk, "id");
+			save(io);
+			total = disk.mutations() - from;
+		}
+		std::size_t crashes = 0;
+		for (std::uint64_t cut = 0; cut <= total; ++cut)
+			for (std::uint64_t seed = 0; seed < 32; ++seed, ++crashes) {
+				fl::filesystem disk;
+				boot(disk);
+				disk.power_off_after(cut);
+				bool returned = false;
+				try {
+					fl::io io(disk, "id");
+					save(io);
+					returned = true;
+				} catch (const std::system_error &) {
+				}
+				disk.crash(seed);
+				fl::io io(disk, "id");
+				judge(Saved{kept(io, "node.key"), kept(io, "ca.pem"), kept(io, "node.pem")}, returned);
+			}
+		return std::pair{total, crashes};
+	};
+	const auto either = [](const std::optional<std::string> &bytes, const std::optional<std::string> &before, const std::string &after) {
+		return bytes == before || bytes == after;
+	};
+	const auto nothing = [](fl::io &) {};
+	for (const auto [platform, label] : {std::pair{fl::sync_platform::macos, "macOS full"}, {fl::sync_platform::linux_kernel, "Linux full"}}) {
+		bool whole = true, durable = true;
+		const auto [mutations, crashes] = cuts(
+			fl::flush_mode::full, platform, nothing, [&](fl::io &io) { save_join_key(io, next.key); },
+			[&](const Saved &s, bool returned) {
+				whole &= either(s.key, std::nullopt, next.key);
+				durable &= !returned || s.key == next.key;
+			});
+		std::printf("  %s, save_join_key: %llu mutations, %zu crashes\n", label, (unsigned long long)mutations, crashes);
+		check(whole && durable, platform == fl::sync_platform::macos
+									? "macOS full, save_join_key at every cut: the key absent or whole, whole once returned"
+									: "Linux, save_join_key at every cut: the key absent or whole, whole once returned");
+		bool ordered = true;
+		whole = durable = true;
+		const auto [save_mutations, save_crashes] = cuts(
+			fl::flush_mode::full, platform, [&](fl::io &io) { old.save(io); }, [&](fl::io &io) { next.save(io); },
+			[&](const Saved &s, bool returned) {
+				whole &= either(s.key, old.key, next.key) && either(s.ca, old.ca, next.ca) &&
+						 either(s.certificate, old.certificate, next.certificate);
+				ordered &= s.certificate != next.certificate || (s.key == next.key && s.ca == next.ca);
+				durable &= !returned || (s.key == next.key && s.ca == next.ca && s.certificate == next.certificate);
+			});
+		std::printf("  %s, Joined::save over a whole one: %llu mutations, %zu crashes\n", label,
+					(unsigned long long)save_mutations, save_crashes);
+		check(whole && ordered && durable,
+			  platform == fl::sync_platform::macos
+				  ? "macOS full, Joined::save at every cut: each file old or new, the certificate last, all new once returned"
+				  : "Linux, Joined::save at every cut: each file old or new, the certificate last, all new once returned");
+	}
+	std::size_t torn = 0;
+	cuts(
+		fl::flush_mode::plain, fl::sync_platform::macos, [&](fl::io &io) { old.save(io); }, [&](fl::io &io) { next.save(io); },
+		[&](const Saved &s, bool returned) {
+			torn += returned && !(either(s.key, old.key, next.key) && either(s.ca, old.ca, next.ca) &&
+								  either(s.certificate, old.certificate, next.certificate));
+		});
+	std::printf("  macOS plain, Joined::save returned: %zu crashes kept a file neither old nor new\n", torn);
+	check(torn > 0, "the control: macOS plain-mode syncs leave a returned save's file torn at some crash");
+}
+#else
+void crash_case() { check(false, "crash: faultlab is not linked to this test"); }
+#endif
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> policy|join|refused|renew|remove|epoch|issue|save|expired|reload|flood|boot|redial|forged [ca|pins]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> policy|join|refused|renew|remove|epoch|issue|save|crash|expired|reload|flood|boot|redial|forged [ca|pins]\n", argv[0]);
 		return 2;
 	}
 	fixture = argv[1];
 	const std::string which = argv[2];
 	by_ca = argc < 4 || std::string(argv[3]) == "ca" || std::string(argv[3]) == "crossed";
-	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged";
+	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "crash" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged";
 	std::printf("%s (%s)\n", which.c_str(), one_policy || by_ca ? "cluster CA" : "pre-approved pins");
 	watchdog(120s);
 	if (which == "policy")
@@ -1514,6 +1720,8 @@ int main(int argc, char **argv) {
 		issue_case();
 	else if (which == "save")
 		save_case();
+	else if (which == "crash")
+		crash_case();
 	else if (which == "renew")
 		renew_case();
 	else if (which == "expired")

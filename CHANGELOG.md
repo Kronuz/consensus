@@ -6,6 +6,16 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-02
+
+### Fixed
+
+- A joined node's identity files are as durable as its journal ([docs/mechanisms/admission.md](docs/mechanisms/admission.md), Joining). `save_join_key` and `Joined::save` synced the files and their directory with a raw `fsync`, outside the journal's flush mode: on macOS that leaves the bytes in the drive's cache, so a power cut after a join could lose the node's key or certificate while the journal, in full mode, kept its records. They now write through a completion `IO` and sync with its calls (`F_FULLFSYNC` in full mode on macOS, `fsync` on Linux): every file is staged and synced, the key and CA renamed and the directory synced, then the certificate renamed and the directory synced, so a power cut leaves each file absent or whole and the certificate new only with the key and CA new (`admission_nodes_test save`, the sync seam by value; `crash`, faultlab at every cut; mutants `save-raw-fsync`, `save-no-directory-sync`).
+
+### Changed
+
+- `save_join_key(io, key)` and `Joined::save(io)` take the identity directory's completion `IO` (a `PosixIO` built with the journal's flush mode) in place of a path, and return nothing; `joined_files(directory)` gives the paths a Peer context loads. The IO creates every file in its mode, so the CA and certificate are 0600 under a default `PosixIO`, and a `PosixIO` refuses a directory another user owns or can write, as the journal's does; the key is refused, naming it, before its first byte when the IO's mode lets others read it.
+
 ## 2026-12-01
 
 ### Changed

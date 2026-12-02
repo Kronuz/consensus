@@ -15,7 +15,9 @@
 //               Bulk connection, a group's frames on it and the next call go on (control:
 //               local-throw-closes)
 //   stalled-peer a peer that stops reading holds at most its connection's queue of the host's
-//               rpc_outgoing_bytes, so a call to another peer goes on (A3; control: rpc-no-queue-cap)
+//               rpc_outgoing_bytes, so a call to another peer goes on (A3; control: rpc-no-queue-cap);
+//               once it resumes, a send held 6 s against a 15 s dead_after keeps its calls
+//               (control: stalled-peer-default-dead)
 //   hold        T3: hold(node) keeps a lane-only Bulk connection past lane_idle; release drains
 //               it, Drain then close_notify (control: hold-ignored)
 //   idle-race   D7, T8: host 1's lane_idle drains the connection while host 2, its loop held, starts
@@ -530,18 +532,50 @@ bool local_throw() {
 	two.stop();
 	return ok;
 }
+// A send the kernel holds (macOS's sosend sleeps in its M_WAIT cluster allocation, 3.5 s on CI):
+// once armed, the first TLS record of 16 KB or more that a host writes sleeps `ms` inside
+// SSL_write, on the thread of the loop that writes it. Set on that host's context alone.
+struct SendStall {
+	static inline std::atomic<bool> armed{false}, fired{false};
+	static inline std::atomic<std::uint64_t> ms{0};
+	static inline std::atomic<std::thread::id> thread{};
+	static void on(int write_p, int, int content_type, const void *buf, std::size_t len, SSL *, void *) {
+		if (!write_p || content_type != SSL3_RT_HEADER || len < 5 || !armed)
+			return;
+		const auto *header = static_cast<const unsigned char *>(buf);
+		if ((std::size_t(header[3]) << 8 | header[4]) < 16384 || fired.exchange(true))
+			return;
+		thread = std::this_thread::get_id();
+		std::this_thread::sleep_for(std::chrono::milliseconds(ms.load()));
+	}
+	// The loop of `host` whose thread the stall held, or -1.
+	static int loop_of(const Host &host) {
+		for (std::size_t k = 0; k != host.loops.size(); ++k)
+			if (host.loops[k]->thread.get_id() == thread.load())
+				return int(k);
+		return -1;
+	}
+};
+
 // A3 (R2, Xapiand:a3b4b4903): four calls to host 2 hold 16 MiB of its credit when host 2 stops
 // reading for 4 s; host 1's 2 MiB rpc_outgoing_bytes holds at most host 2's connection queue, so a
-// 1 MiB echo to host 3 completes while host 2 is still stopped.
+// 1 MiB echo to host 3 completes while host 2 is still stopped. Once host 2 resumes, host 1's next
+// 16 KB record is held 6 s in SSL_write (SendStall, past CI's 5.2 s kernel hold and the default
+// 5 s dead_after); the hosts' 15 s dead_after outlasts both, so the stopped calls end ok.
 bool stalled_peer() {
 	constexpr std::uint32_t L = 2;
+	constexpr auto stall = 4000ms, send_hold = 6000ms;
 	Host one(1, L), two(2, L), three(3, L);
 	Server s2, s3;
-	HostTransportOptions options;
+	HostTransportOptions peer;
+	peer.links.connection.dead_after = 15s;
+	HostTransportOptions options = peer;
 	options.rpc.outgoing_bytes = 2 << 20;
-	one.open(addresses({&two, &three}), options);
-	two.open(addresses({&one}));
-	three.open(addresses({&one}));
+	SendStall::armed = SendStall::fired = false;
+	SendStall::ms = std::uint64_t(send_hold.count());
+	one.open(addresses({&two, &three}), options, [](asio::ssl::context &tls) { SSL_CTX_set_msg_callback(tls.native_handle(), &SendStall::on); });
+	two.open(addresses({&one}), peer);
+	three.open(addresses({&one}), peer);
 	s2.install(*two.transport);
 	s3.install(*three.transport);
 	one.start();
@@ -566,8 +600,9 @@ bool stalled_peer() {
 	const auto since = [&stalled] { return std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - stalled).count(); };
 	two.post(two.transport->bulk_loop_of_node(1), [&] {
 		slept = since();
-		std::this_thread::sleep_for(4000ms);
+		std::this_thread::sleep_for(stall);
 		woke = since();
+		SendStall::armed = true;
 	});
 	std::this_thread::sleep_for(100ms);
 	one.at(2, [&] {
@@ -582,7 +617,7 @@ bool stalled_peer() {
 	auto live = start_call(one, 3, echo, 1 << 20, 30s);
 	const bool done = until([&] { return live->done.load(); }, 10s);
 	const auto took = live->done ? std::uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(live->finished - live->started).count()) : 0;
-	const bool before = live->done && live->finished < stalled + 4000ms;
+	const bool before = live->done && live->finished < stalled + stall;
 	const bool all = until([&] {
 		for (auto &c : held)
 			if (!c->done)
@@ -593,10 +628,14 @@ bool stalled_peer() {
 	for (auto &c : held)
 		ok_all &= c->status.outcome == rpc::Outcome::ok && !c->out.failed;
 	const bool freed = until([&] { return pools_empty(one) && pools_empty(two) && pools_empty(three); }, 5s);
+	const int held_loop = SendStall::loop_of(one);
+	const bool send_held = SendStall::fired && held_loop == int(one.transport->bulk_loop_of_node(2));
+	SendStall::armed = false;
 	const bool ok = credited && done && before && live->status.outcome == rpc::Outcome::ok && live->received == 1 << 20 &&
-					!live->mismatched && ok_all && freed;
-	std::printf("stalled-peer: host 2 stopped with 16 MiB credited; host 1's rpc_outgoing_bytes held %zu of %zu; the echo to host 3 took %llu ms, %s host 2 resumed; the stopped calls %s; pools freed: %s %s\n",
-				outgoing, std::size_t(2) << 20, (unsigned long long)took, before ? "before" : "after", ok_all ? "all ok" : "NOT ok",
+					!live->mismatched && send_held && ok_all && freed;
+	std::printf("stalled-peer: host 2 stopped with 16 MiB credited; host 1's rpc_outgoing_bytes held %zu of %zu; the echo to host 3 took %llu ms, %s host 2 resumed; host 1's send to it then held %llu ms %s (its loop %d, node 2's bulk loop %u); the stopped calls %s; pools freed: %s %s\n",
+				outgoing, std::size_t(2) << 20, (unsigned long long)took, before ? "before" : "after", (unsigned long long)send_hold.count(),
+				SendStall::fired ? "yes" : "NEVER", held_loop, one.transport->bulk_loop_of_node(2), ok_all ? "all ok" : "NOT ok",
 				freed ? "yes" : "no", ok ? "ok" : "FAILED");
 	if (!ok) {
 		std::printf("stalled-peer: host 2's bulk loop slept at %lld ms and woke at %lld ms after the stall was posted\n",
@@ -884,31 +923,6 @@ public:
 			thread_.join();
 	}
 	~Turns() { stop(); }
-};
-
-// A send the kernel holds (macOS's sosend sleeps in its M_WAIT cluster allocation, 3.5 s on CI):
-// once armed, the first TLS record of 16 KB or more that a host writes sleeps `ms` inside
-// SSL_write, on the thread of the loop that writes it. Set on that host's context alone.
-struct SendStall {
-	static inline std::atomic<bool> armed{false}, fired{false};
-	static inline std::atomic<std::uint64_t> ms{0};
-	static inline std::atomic<std::thread::id> thread{};
-	static void on(int write_p, int, int content_type, const void *buf, std::size_t len, SSL *, void *) {
-		if (!write_p || content_type != SSL3_RT_HEADER || len < 5 || !armed)
-			return;
-		const auto *header = static_cast<const unsigned char *>(buf);
-		if ((std::size_t(header[3]) << 8 | header[4]) < 16384 || fired.exchange(true))
-			return;
-		thread = std::this_thread::get_id();
-		std::this_thread::sleep_for(std::chrono::milliseconds(ms.load()));
-	}
-	// The loop of `host` whose thread the stall held, or -1.
-	static int loop_of(const Host &host) {
-		for (std::size_t k = 0; k != host.loops.size(); ++k)
-			if (host.loops[k]->thread.get_id() == thread.load())
-				return int(k);
-		return -1;
-	}
 };
 
 // D8, A4: fetch beside a maximal upload on one Bulk connection, against heartbeats. With `stall`,

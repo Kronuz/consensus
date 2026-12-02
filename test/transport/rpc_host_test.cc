@@ -42,8 +42,9 @@
 //               links, a call's events, the handler and the reader run; host 2's stop ends a call
 //               connection_aborted and reports node 2 gone on group loops only; remove_node mid
 //               fetch; a Bulk link that ends dead re-queues a group's frames; stop() and drain()
-//               while a bulk loop is held in a send (controls: bulk-on-group-loops, accept-by-node,
-//               remove-control-only)
+//               while a bulk loop is held in a send; a Bulk link replaced by another boot of its
+//               node ends its call connection_aborted (controls: bulk-on-group-loops, accept-by-node,
+//               remove-control-only, skip-boot-recheck)
 //   reader      T5: with host 2's other loop held 2 s, calls whose frames its connection's loop
 //               reads keep their latency (control: lane-via-other-loop)
 //   stop-drain  F18, D102: host 2 runs in a child process that stops itself (SIGSTOP) inside its
@@ -561,7 +562,13 @@ bool stalled_peer() {
 		});
 	}, 10s);
 	const auto stalled = steady::now();
-	two.post(two.transport->bulk_loop_of_node(1), [] { std::this_thread::sleep_for(4000ms); });
+	std::atomic<std::int64_t> slept{-1}, woke{-1};  // host 2's stall, in ms after `stalled`
+	const auto since = [&stalled] { return std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - stalled).count(); };
+	two.post(two.transport->bulk_loop_of_node(1), [&] {
+		slept = since();
+		std::this_thread::sleep_for(4000ms);
+		woke = since();
+	});
 	std::this_thread::sleep_for(100ms);
 	one.at(2, [&] {
 		for (auto &c : held) {
@@ -591,6 +598,21 @@ bool stalled_peer() {
 	std::printf("stalled-peer: host 2 stopped with 16 MiB credited; host 1's rpc_outgoing_bytes held %zu of %zu; the echo to host 3 took %llu ms, %s host 2 resumed; the stopped calls %s; pools freed: %s %s\n",
 				outgoing, std::size_t(2) << 20, (unsigned long long)took, before ? "before" : "after", ok_all ? "all ok" : "NOT ok",
 				freed ? "yes" : "no", ok ? "ok" : "FAILED");
+	if (!ok) {
+		std::printf("stalled-peer: host 2's bulk loop slept at %lld ms and woke at %lld ms after the stall was posted\n",
+					(long long)slept.load(), (long long)woke.load());
+		for (std::size_t i = 0; i != held.size(); ++i) {
+			const auto &c = held[i];
+			std::printf("stalled-peer: held call %zu: %s, outcome %d code %u '%s', ended %lld ms after the stall; sent %llu of %llu; write failed %d\n",
+						i, c->done ? "done" : "OPEN", int(c->status.outcome), c->status.code, c->status.text.c_str(),
+						c->done ? (long long)std::chrono::duration_cast<std::chrono::milliseconds>(c->finished - stalled).count() : -1LL,
+						(unsigned long long)c->out.sent, (unsigned long long)c->out.total, int(c->out.failed.load()));
+		}
+		for (auto *h : {&one, &two})
+			std::printf("stalled-peer: host %d: links %llu, dead %llu, stuck %llu, failed %llu\n", h == &one ? 1 : 2,
+						(unsigned long long)h->total(&HostTransportStats::links), (unsigned long long)h->total(&HostTransportStats::dead),
+						(unsigned long long)h->total(&HostTransportStats::stuck), (unsigned long long)h->total(&HostTransportStats::failed));
+	}
 	one.stop();
 	two.stop();
 	three.stop();
@@ -1780,9 +1802,73 @@ bool drain_mid_send() {
 	return ok;
 }
 
+// A held link replaced by another boot of its node (host-connection.md, A held link of another
+// boot): host 1 calls node 2 at C (boot c), whose handler never answers. Host 1's check then
+// refuses c, and B (node 2, boot b) calls node 1: its Bulk dial replaces C's link, so the call on
+// that link ends connection_aborted on host 1's bulk loop, as on any lost link, and C's served
+// call ends; B's call completes, and host 1's next call to node 2 reaches B.
+bool boot_replaced() {
+	const auto served_by = [](Server &s) {
+		std::lock_guard hold(s.mutex);
+		return s.calls.size();
+	};
+	const auto boot = [](char ch) {
+		Identity id{};
+		id.fill(ch);
+		return id;
+	};
+	std::atomic<bool> refuse_c{false};
+	Server at_one, at_c, at_b;
+	Host one(1, 2), c(2, 2), b(2, 2);
+	HostTransportOptions o1, oc, ob;
+	o1.links.boot = boot('a');
+	oc.links.boot = boot('c');
+	ob.links.boot = boot('b');
+	o1.links.check_boot = [&refuse_c, c_boot = boot('c')](const NodeHello &peer, task::scheduler_ref) -> task::task<std::uint32_t> {
+		co_return refuse_c && peer.boot == c_boot ? 7 : 0;
+	};
+	one.open(addresses({&c}), o1);
+	c.open(addresses({&one}), oc);
+	b.open(addresses({&one}), ob);
+	at_one.install(*one.transport);
+	at_c.install(*c.transport);
+	at_b.install(*b.transport);
+	one.start();
+	c.start();
+	b.start();
+	auto held = call_of(one, 2, hang, "held", 30s);
+	const bool served = until([&] { return at_c.last() != nullptr; }, 10s);
+	refuse_c = true;
+	auto from_b = call_of(b, 1, echo, "from b", 10s);
+	const bool linked = until([&] { return from_b->done.load(); }, 10s) && from_b->status.outcome == rpc::Outcome::ok;
+	const bool ended = served && until([&] { return held->done.load() && at_c.last()->done.load(); }, 10s);
+	const auto bulk = one.transport->bulk_loop_of_node(2);
+	auto next = call_of(one, 2, echo, "to b", 10s);
+	const bool reached = until([&] { return next->done.load(); }, 10s) && next->status.outcome == rpc::Outcome::ok &&
+						 at_b.last() != nullptr && served_by(at_c) == 1;
+	std::uint64_t boot_refused = 0;
+	for (std::uint32_t k = 0; k != one.loops.size(); ++k)
+		boot_refused += one.loops[k]->at([&] { return one.transport->link_stats(k).boot_refused; });
+	bool ok = said("boot-replaced: B's call to node 1 links while host 1 holds C's Bulk link", served && linked);
+	ok &= said("boot-replaced: the call on C's link ends connection_aborted on host 1's bulk loop, and C's served call ends",
+			   ended && held->status.outcome == rpc::Outcome::connection_aborted && held->on == int(bulk));
+	ok &= said("boot-replaced: host 1's next call to node 2 reaches B; host 1 counted one refused boot", reached && boot_refused == 1);
+	std::printf("bulk-loops: boot-replaced: B's call %d; the held call %d on loop %d (bulk %u); C's served call %s; the next call %d; "
+				"boot_refused %llu\n",
+				int(from_b->status.outcome), int(held->status.outcome), held->on.load(), bulk,
+				at_c.last() && at_c.last()->done ? "ended" : "OPEN", int(next->status.outcome), (unsigned long long)boot_refused);
+	one.stop();
+	c.stop();
+	b.stop();
+	return ok;
+}
+
 // The Events table of host-transport.md's Bulk loops, row by row (accept, dial, Control and Bulk
-// link ends, remove_node, stop() and drain() with a bulk loop mid-send).
-bool bulk_loops() { return placement() & removed_mid_fetch() & readmitted() & requeued() & stop_mid_send() & drain_mid_send(); }
+// link ends, remove_node, stop() and drain() with a bulk loop mid-send), and a Bulk link replaced
+// by another boot of its node.
+bool bulk_loops() {
+	return placement() & removed_mid_fetch() & readmitted() & requeued() & stop_mid_send() & drain_mid_send() & boot_replaced();
+}
 
 // T5: host 2's loop that does not read node 1's connection is held 2 s; calls served on the
 // connection's loop keep their latency, since a lane frame never waits on another loop.
@@ -1821,7 +1907,7 @@ bool reader() {
 
 int main(int argc, char **argv) {
 	if (argc != 3 && argc != 4) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|reader|stop-drain\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|boot-replaced|reader|stop-drain\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -1860,6 +1946,8 @@ int main(int argc, char **argv) {
 		ok = fetch() & fetch_dead() & fetch_ends();
 	else if (which == "bulk-loops")
 		ok = bulk_loops();
+	else if (which == "boot-replaced")  // bulk-loops' part alone, for its control
+		ok = boot_replaced();
 	else if (which == "fetch-stall")
 		ok = fetch(3000ms);
 	else if (which == "fetch-dead")  // fetch's parts alone, for their controls

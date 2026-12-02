@@ -332,10 +332,17 @@ class Links {
 			std::uint32_t reason = 0;
 			if (options_.check_boot)
 				reason = co_await options_.check_boot(remote, loop_);  // the dialer's boot against the directory's (M7)
+			std::shared_ptr<Link> lapsed;
+			if (!reason && (lapsed = co_await lapsed_boot(peer, remote)))
+				reason = co_await options_.check_boot(remote, loop_);  // again: the last call names the boot that links
 			if (!current(*link))
 				throw std::runtime_error("links: the peer was removed");
 			link->local.reason = reason;
-			link->local.refused = reason || !wins(peer, remote.lane);
+			link->local.refused = reason || !wins(peer, remote.lane, lapsed.get());
+			if (lapsed && find(peer, remote.lane) == lapsed.get()) {
+				++stats_.boot_refused;  // the held link's boot, refused now: it ends as any aborted link
+				lapsed->connection->abort();
+			}
 			if (reason) {
 				++stats_.boot_refused;
 			} else if (link->local.refused) {
@@ -455,12 +462,25 @@ class Links {
 	}
 	// The tie-break (T6) for an incoming hello from `peer`: an undrained link of the lane wins;
 	// else, when this host's own dial already offered its hello, the dial of the lower node wins.
-	bool wins(kronuz::consensus::NodeId peer, LinkLane lane) const {
-		if (find(peer, lane))
-			return false;
+	// `lapsed`, a held or offered link whose boot check refuses now, never wins.
+	bool wins(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed) const {
+		if (const auto *held = find(peer, lane))
+			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
-		const bool offered = it != slots_.end() && it->second.offered;
-		return !offered || peer < pins_.local();
+		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
+		return !offered || offered == lapsed || peer < pins_.local();
+	}
+	// The lane's undrained link, else this host's offered dial once its peer's hello is read, when
+	// that hello's boot differs from `remote`'s and check_boot refuses it now: a second process of
+	// the node, admitted under an answer that has since changed. Null otherwise.
+	task::task<std::shared_ptr<Link>> lapsed_boot(kronuz::consensus::NodeId peer, const NodeHello &remote) {
+		std::shared_ptr<Link> held;
+		if (const auto it = slots_.find({peer, remote.lane}); it != slots_.end())
+			held = find(peer, remote.lane) ? it->second.link : it->second.offered;
+		if (!held || held->remote.node != peer || held->remote.boot == remote.boot || !options_.check_boot)
+			co_return nullptr;
+		const auto reason = co_await options_.check_boot(held->remote, loop_);
+		co_return reason ? held : nullptr;
 	}
 	// Whether the link's peer's chain verifies against the CAs trusted now, and the peer is pinned
 	// and was not removed since its connection began authenticating.

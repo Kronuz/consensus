@@ -134,6 +134,7 @@ public:
 	std::optional<j::EntryInspection> inspect_entry(std::string_view n) override { return cut([&] { return backend->inspect_entry(n); }); }
 	void order_files_and_directory(std::span<j::File* const> files) override { cut([&] { return backend->order_files_and_directory(files); }); }
 	void sync_directory() override { cut([&] { return backend->sync_directory(); }); }
+	void flush_device() override { cut([&] { return backend->flush_device(); }); }
 protected:
 	std::unique_ptr<j::OwnerLock> lock_owner(const j::OwnerLockOptions& o) override { return cut([&] { return backend->acquire_owner(o); }); }
 private:
@@ -257,6 +258,7 @@ public:
 		return footprint;
 	}
 	void sync_directory() override {}
+	void flush_device() override {}
 protected:
 	std::unique_ptr<j::OwnerLock> lock_owner(const j::OwnerLockOptions&) override { Uncounted scope; return std::make_unique<j::OwnerLock>(); }
 };

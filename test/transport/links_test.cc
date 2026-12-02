@@ -11,7 +11,9 @@
 #include <condition_variable>
 #include <mutex>
 #include <cassert>
+#include <deque>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <openssl/pem.h>
@@ -497,6 +499,224 @@ void resolver_outlives() {
 	assert(returned);
 }
 
+// A boot whose 16 bytes are all `c`; '\0' is none.
+kronuz::consensus::Identity boot(char c) {
+	kronuz::consensus::Identity id{};
+	id.fill(c);
+	return id;
+}
+// A host's boot check, on its loop: refuses the boots in `refused` with `code`, appends each
+// checked hello's boot to `log`, and holds the first check of boot `hold` until `released`.
+struct BootCheck {
+	static constexpr std::uint32_t code = 7;
+	std::string refused, log;
+	char hold = 1;  // no boot's
+	bool holding = false, released = false;
+	std::vector<std::uint32_t> heard;  // this host's dials' refusals, by reason
+	LinkOptions options(char own) {
+		LinkOptions o;
+		o.boot = boot(own);
+		o.check_boot = [this](const NodeHello &peer, task::scheduler_ref loop) -> task::task<std::uint32_t> {
+			const char b = peer.boot[0];
+			log += b;
+			if (b == hold && !holding) {
+				holding = true;
+				while (!released) {
+					late_deadline wait(loop, 5ms);
+					co_await wait.wait();
+				}
+			}
+			co_return refused.find(b) != std::string::npos ? code : 0;
+		};
+		o.boot_refused = [this](NodeId, std::uint32_t reason) { heard.push_back(reason); };
+		return o;
+	}
+};
+// Node 1 (`one`) and copies of node 2, each its own process and boot, on one loop. Node 1 logs
+// the boot each link it ends had and each frame's link's boot.
+struct Copies {
+	BootCheck check;
+	std::deque<BootCheck> checks;  // each copy's, in the order of `twos`
+	std::string ended, framed;
+	Loop loop;
+	Host one{1, loop};
+	std::deque<Host> twos;
+	// Node 1 dials node 2 at `dials`, if any.
+	void open(Host *dials = nullptr) {
+		one.open(dials ? to(*dials) : std::map<NodeId, PeerAddress>{}, check.options('a'));
+		one.links->on_ended = [this](const Link &l) { ended += l.remote.boot[0]; };
+		one.links->on_frame = [this](const Link &l, std::string_view) { framed += l.remote.boot[0]; };
+	}
+	Host &copy(char b) {
+		auto &h = twos.emplace_back(2, loop);
+		h.open(to(one), checks.emplace_back().options(b));
+		return h;
+	}
+	BootCheck &check_of(const Host &h) {
+		for (std::size_t i = 0; i != twos.size(); ++i)
+			if (&twos[i] == &h)
+				return checks[i];
+		std::abort();
+	}
+	// Node 1 ended `h`'s link, and so did `h`.
+	bool ended_at_both(Host &h) {
+		return loop.until([&] { return !ended.empty() && !h.links->find(1, LinkLane::Control); });
+	}
+	bool dial(Host &h) {
+		Result<bool> r;
+		r.spawn(loop, h.links->dial(1, LinkLane::Control));
+		assert(loop.until([&] { return r.value.has_value(); }));
+		return *r.value;
+	}
+	char held() { return one.links->find(2, LinkLane::Control) ? one.links->find(2, LinkLane::Control)->remote.boot[0] : 0; }
+	// Node 1's last check_boot call named the boot it holds now (hello.md, The boot check).
+	bool last_names_held() { return !check.log.empty() && check.log.back() == held(); }
+	void stop() {
+		one.stop();
+		for (auto &h : twos)
+			h.stop();
+	}
+};
+
+// Xapiand's B29 (A1): node 1 admits every boot and C (node 2, boot c) links. Node 1's check then
+// refuses c, and B (node 2, boot b) dials: node 1 checks C's held hello again, then B's once more,
+// B links, and C's link ends at both ends. Frames go to B and come from B; C's redial hears the
+// check's code.
+void boot_lapsed() {
+	Copies k;
+	k.open();
+	auto &c = k.copy('c');
+	auto &b = k.copy('b');
+	assert(k.dial(c) && k.held() == 'c');
+	k.check.refused = "c";
+	const bool linked = k.dial(b);
+	std::printf("boot_lapsed: node 1 holds c's link and now refuses c; b's dial %s; node 1 checked boots '%s'\n",
+				linked ? "linked" : "was REFUSED", k.check.log.c_str());
+	assert(linked);
+	assert(k.ended_at_both(c));
+	assert(k.held() == 'b' && k.ended == "c" && k.check.log == "cbcb" && k.last_names_held());
+	const auto &s = k.one.links->stats();
+	assert(s.established == 2 && s.boot_refused == 1 && s.refused == 0);
+	k.loop.call([&] {
+		k.one.links->find(2, LinkLane::Control)->connection->send("to b");
+		b.links->find(1, LinkLane::Control)->connection->send("from b");
+	});
+	assert(k.loop.until([&] { return b.frames == 1 && k.framed.size() == 1; }));
+	assert(b.received[0] == "to b" && k.framed == "b" && c.frames == 0);
+	const bool again = k.dial(c);
+	std::printf("boot_lapsed: c's link ended at node 1 ('%s') and at c; frames to and from b; c's redial %s, heard %zu reason %u\n",
+				k.ended.c_str(), again ? "LINKED" : "refused", k.check_of(c).heard.size(),
+				k.check_of(c).heard.empty() ? 0 : k.check_of(c).heard[0]);
+	assert(!again && k.check_of(c).heard == std::vector<std::uint32_t>{BootCheck::code} && k.check.log == "cbcbc");
+	assert(s.boot_refused == 2 && s.established == 2 && k.held() == 'b');
+	k.stop();
+}
+
+// The held link wins, as before, in the other pairings: a newcomer of the held link's boot (no
+// second check); of another boot while the check still admits the held one (checked again, kept);
+// and of a boot the check refuses (refused with its code before the tie-break, no second check).
+void boot_kept() {
+	struct Row {
+		const char *name;
+		char newcomer;
+		const char *refused, *log;
+		std::uint64_t refusals, boot_refusals;
+		std::vector<std::uint32_t> heard;
+	};
+	const Row rows[] = {{"same boot", 'c', "", "cc", 1, 0, {}},
+						{"another boot, the held one admitted", 'b', "", "cbc", 1, 0, {}},
+						{"another boot, refused itself", 'b', "b", "cb", 0, 1, {BootCheck::code}}};
+	for (const auto &row : rows) {
+		Copies k;
+		k.open();
+		auto &c = k.copy('c');
+		auto &n = k.copy(row.newcomer);
+		assert(k.dial(c));
+		k.check.refused = row.refused;
+		const bool linked = k.dial(n);
+		const auto &s = k.one.links->stats();
+		std::printf("boot_kept: %s: the newcomer %s; node 1 checked '%s', refused %llu, boot_refused %llu; c's link %s\n", row.name,
+					linked ? "LINKED" : "was refused", k.check.log.c_str(), (unsigned long long)s.refused,
+					(unsigned long long)s.boot_refused, k.held() == 'c' ? "kept" : "LOST");
+		assert(!linked && k.held() == 'c' && k.ended.empty() && k.check.log == row.log);
+		assert(k.last_names_held() == (row.boot_refusals == 0));  // a refused newcomer's own call stays last
+		assert(s.established == 1 && s.refused == row.refusals && s.boot_refused == row.boot_refusals);
+		assert(k.check_of(n).heard == row.heard && k.check_of(c).heard.empty());
+		k.loop.call([&] { k.one.links->find(2, LinkLane::Control)->connection->send("to c"); });
+		assert(k.loop.until([&] { return c.frames == 1; }) && n.frames == 0);
+		k.stop();
+	}
+}
+
+// Crossed dials: node 1 (the higher node's dial loses to it only when node 1's own dial is out)
+// dials node 2 and reaches C while B dials node 1. With C's hello read and node 1's check of it
+// held: a refused c loses to B (checked again), an admitted c wins as before. With C's reply not
+// yet sent (C's check of node 1 held), node 1's dial wins as before, with no second check.
+void boot_crossed() {
+	struct Row {
+		const char *name;
+		bool read;
+		const char *refused, *log;
+		bool b_links;
+	};
+	const Row rows[] = {{"c's hello read, c refused now", true, "c", "cbcb", true},
+						{"c's hello read, c admitted", true, "", "cbc", false},
+						{"c's hello unread", false, "", "bc", false}};
+	for (const auto &row : rows) {
+		Copies k;
+		auto &c = k.copy('c');
+		auto &b = k.copy('b');
+		k.open(&c);
+		k.check.refused = row.refused;
+		auto &holds = row.read ? k.check : k.check_of(c);  // node 1's check of c, or c's of node 1
+		holds.hold = row.read ? 'c' : 'a';
+		Result<bool> dialed;
+		dialed.spawn(k.loop, k.one.links->dial(2, LinkLane::Control));
+		assert(k.loop.until([&] { return holds.holding; }));
+		const bool linked = k.dial(b);
+		holds.released = true;
+		assert(k.loop.until([&] { return dialed.value.has_value(); }));
+		const auto &s = k.one.links->stats();
+		std::printf("boot_crossed: %s: b's dial %s, node 1's %s; node 1 checked '%s', refused %llu, boot_refused %llu\n", row.name,
+					linked ? "linked" : "was refused", *dialed.value ? "linked" : "lost", k.check.log.c_str(),
+					(unsigned long long)s.refused, (unsigned long long)s.boot_refused);
+		assert(linked == row.b_links && *dialed.value == !row.b_links && k.check.log == row.log);
+		assert(k.held() == (row.b_links ? 'b' : 'c') && s.established == 1 && k.last_names_held());
+		// The refused c is refused by node 1's own check of it too; an admitted c wins over b.
+		assert(s.boot_refused == (row.b_links ? 1 : 0) && s.refused == (row.b_links ? 0 : 1));
+		if (row.b_links)  // c accepted node 1's dial and started its link: it ends
+			assert(k.loop.until([&] { return !c.links->find(1, LinkLane::Control); }) && c.links->stats().established == 1);
+		k.stop();
+	}
+}
+// Both refused: C holds the lane, B's own check admits b, and node 1 checks C's held hello again
+// (refused), while the check comes to refuse b too before B's last call. B is refused with the
+// code, and C's link ends all the same: nothing of node 2 stays linked to a boot the check refuses.
+void boot_both_refused() {
+	Copies k;
+	k.open();
+	auto &c = k.copy('c');
+	auto &b = k.copy('b');
+	assert(k.dial(c) && k.held() == 'c');
+	k.check.refused = "c";
+	k.check.hold = 'c';  // the second check of c, on C's held hello
+	Result<bool> r;
+	r.spawn(k.loop, b.links->dial(1, LinkLane::Control));
+	assert(k.loop.until([&] { return k.check.holding; }));
+	k.check.refused = "cb";
+	k.check.released = true;
+	assert(k.loop.until([&] { return r.value.has_value(); }));
+	const auto &s = k.one.links->stats();
+	std::printf("boot_both_refused: b's dial %s, heard %zu reason %u; node 1 checked '%s', holds '%c', ended '%s'; refused %llu, "
+				"boot_refused %llu\n",
+				*r.value ? "LINKED" : "was refused", k.check_of(b).heard.size(), k.check_of(b).heard.empty() ? 0 : k.check_of(b).heard[0],
+				k.check.log.c_str(), k.held() ? k.held() : '-', k.ended.c_str(), (unsigned long long)s.refused,
+				(unsigned long long)s.boot_refused);
+	assert(!*r.value && k.check_of(b).heard == std::vector<std::uint32_t>{BootCheck::code} && k.check.log == "cbcb");
+	assert(k.ended_at_both(c) && k.held() == 0 && k.ended == "c");
+	assert(s.established == 1 && s.refused == 0 && s.boot_refused == 2);
+	k.stop();
+}
 struct Case {
 	const char *name;
 	void (*run)();
@@ -504,7 +724,9 @@ struct Case {
 constexpr Case cases[] = {{"dial", dial},	  {"simultaneous", simultaneous},	  {"draining", draining},
 						  {"lookup", lookup}, {"threads", threads}, {"abandoned_dial", abandoned_dial},
 						  {"flood", flood}, {"churn", churn},
-						  {"resolver_outlives", resolver_outlives}};
+						  {"resolver_outlives", resolver_outlives}, {"boot_lapsed", boot_lapsed},
+						  {"boot_kept", boot_kept}, {"boot_crossed", boot_crossed},
+						  {"boot_both_refused", boot_both_refused}};
 } // namespace
 
 int main(int argc, char **argv) {

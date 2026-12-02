@@ -121,6 +121,13 @@ MUTANTS = {
         "\t\t\t\tif (auto refused = refuse(*call.group, accept)) { call.fail(std::move(refused)); }\n\t\t\t\tcall.group->opened = true;\n\t\t\t}\n\t\t\tcatch (...) { call.fail(opening_error(id)); }\n\t\t}\n\t\tco_await call;\n",
         "\t\t\t\tcall.group->opened = true;\n\t\t\t}\n\t\t\tcatch (...) { call.fail(opening_error(id)); }\n\t\t}\n\t\tco_await call;\n\t\tif (auto* g = live(id)) { if (auto refused = refuse(*g, accept)) { std::rethrow_exception(refused); } }\n",
     ),
+    # create_from_capture takes its group with create, whose first records (an empty checkpoint,
+    # then the founding batch) are durable before the capture's artifacts: a cut between them
+    # reopens a fresh group at base 0, term 0 (driver_found_test cut).
+    "found-by-create": ("worker.h",
+        "\t\t\tstore_.found(identity, capture_sequence); store_.inventory_step(scheduling_.scan_entries);\n",
+        "\t\t\tstore_.create(identity); initialization_ = initial_record(); store_.inventory_step(scheduling_.scan_entries);\n",
+    ),
     # A witness incarnation may become a learner or voter (R16).
     "witness-becomes-data": ("core.h",
         "\t\t\tif (old && old->role == MemberRole::Witness && x.role != MemberRole::Witness) { reject(RejectReason::InvalidMembership); return; }\n",

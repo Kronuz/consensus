@@ -824,9 +824,16 @@ void compacted_index_exhaustion() {
 			// A lone voter defers its no-op (docs/mechanisms/lazy-noop.md): a proposal that needs it
 			// and its own index is refused, and the no-op alone stays admissible.
 			check(core.role() == Role::Leader && core.noop_deferred() && !find<Persist>(elected), "the near-exhausted lone voter leads lazily");
+			if (base == std::numeric_limits<Index>::max() - 3) {
+				// Room for both: the no-op at max - 2, the command at max - 1, the last representable index.
+				auto placed = core.step(Propose{1, "fits"}); auto batch = find<Persist>(placed);
+				check(batch && batch->batch.log && batch->batch.log->entries.size() == 2 && batch->batch.log->entries.front().kind == EntryKind::NoOp &&
+					batch->batch.log->entries.back().index == std::numeric_limits<Index>::max() - 1 && !core.noop_deferred(), "the no-op and a proposal fit below the exhausted index");
+				continue;
+			}
 			auto refused = core.step(Propose{1, "cannot wrap"});
 			check(find<Reject>(refused) && !find<Persist>(refused) && core.last_index() == base && core.noop_deferred(), "index exhaustion counts the deferred no-op against a proposal");
-			auto noop = find<Persist>(core.step(AppendNoOp{2})); check(noop && noop->batch.log->entries.back().index == base + 1, "final representable election no-op remains admissible");
+			auto requested = core.step(AppendNoOp{2}); auto noop = find<Persist>(requested); check(noop && noop->batch.log->entries.back().index == base + 1, "final representable election no-op remains admissible");
 			if (!noop) { continue; } auto commit = core.step(Persisted{noop->token}); auto persist_commit = find<Persist>(commit);
 			if (persist_commit) { core.step(Persisted{persist_commit->token}); }
 			auto proposal = core.step(Propose{1, "cannot wrap"});

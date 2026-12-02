@@ -69,6 +69,7 @@ public:
 	void open_existing_read_only_into(std::string_view name, kronuz::journal::File& destination) override { backend.open_existing_read_only_into(name, destination); }
 	bool open_reclaim_candidate_read_only_into(std::string_view name, kronuz::journal::File& destination) override { return backend.open_reclaim_candidate_read_only_into(name, destination); }
 	void sync_directory() override { if (fail_sync || (syncs_until_failure && --syncs_until_failure == 0)) { fail_sync = false; throw std::runtime_error("injected worker directory barrier failure"); } backend.sync_directory(); ++directory_syncs; }
+	void flush_device() override { backend.flush_device(); }
 private:
 	class ReadFile final : public kronuz::journal::File {
 	public:
@@ -448,14 +449,14 @@ void partial_control_pack() {
 	auto directory = std::filesystem::current_path() / ".scratch" / ("worker-control-" + std::to_string(::getpid()));
 	std::filesystem::create_directories(directory); ::chmod(directory.c_str(), 0700);
 	struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
-	kronuz::journal::AdmissionLimits scarce{{1343, 100}, {1179, 3}, {0, 0}, 5, 3};
+	kronuz::journal::AdmissionLimits scarce{{1359, 100}, {1191, 3}, {0, 0}, 5, 3};  // the least that funds the election
 	{
 		kronuz::journal::PosixIO io(directory, full_flush); Worker worker(io, configuration(), scarce, limits(), compact);
 		kronuz::journal::Identity identity{}; identity[0] = 'P'; worker.create(identity);
 		while (!worker.ready()) { worker.run_one({100, 100}); }
 		worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
 		for (unsigned turn = 0; turn < 30 && worker.committed() < 1; ++turn) { worker.run_one({100, 100}); worker.take_actions(); }
-		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < 1179, "election consumes protection when no unprotected bytes remain");
+		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < 1191, "election consumes protection when no unprotected bytes remain");
 		auto used = worker.accounting()->used;
 		check(worker.try_submit(Tick{100, 100}) == SubmitResult::Accepted && worker.accounting()->used == used, "leader tick needs no campaign pack or storage growth under pressure");
 	}

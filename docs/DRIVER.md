@@ -27,11 +27,12 @@ struct transfer_failed : std::runtime_error;    // transfer_leadership(): deadli
 struct needs_peer : std::runtime_error;         // consensus::run only: the call needs another voting member
 struct close_in_doubt : std::runtime_error;     // create(), recover(), leave(): the host holds the id in doubt after a failed close or delete, until it reopens
 struct recover_refused : fenced { LogBoundary base; Index last; Membership membership; };  // recover() with accept: the log retains none (Recover gate)
+struct exists : std::logic_error;              // create_from_capture(): the host holds the group (stored, closed or lost), or this Driver opened it
 using stalled = kronuz::journal::stalled;       // consensus::run only: a lost wake
 
 struct GroupOptions {
 	FixedConfiguration configuration;
-	std::optional<Membership> founding{};       // create() founds the group with these roles (Worker::found)
+	std::optional<Membership> founding{};       // create() and create_from_capture() found the group with these roles (Worker::found)
 	kronuz::journal::AdmissionLimits admission;
 	Limits limits{};
 	Timing timing{};
@@ -124,6 +125,9 @@ public:
 	// Task calls, from any scheduler: a call made off the loop hops there (one post) and resumes
 	// the caller on its own scheduler. Each completes per its D8 row (below).
 	task::task<void> create(GroupId, kronuz::journal::Identity, task::cancel_token = {});
+	// Founds the group from an application capture at the capture's base and `term` (Create from
+	// a capture, below).
+	template <capture Capture> task::task<void> create_from_capture(GroupId, kronuz::journal::Identity, Capture, Term term, task::cancel_token = {});
 	template <class Restore> task::task<void> recover(GroupId, Restore, task::cancel_token = {});
 	// recover, then reopen with the RFTCLOS1 bytes closed_state() gave at close: a matching record
 	// resumes its term with no election (docs/mechanisms/quiescence.md); damaged or another
@@ -172,6 +176,7 @@ T run(Driver<Sink>& driver, task::blocking_scheduler& scheduler, task::task<T> w
 |---|---|---|---|
 | any call not yet admitted to Core | - | unlinked, never submitted: `task::cancelled` | `closed` |
 | `create`, `recover` | the group is ready (initialization durable, admission counted) and `Start` delivered | `task::cancelled`; the group finishes its current durable step and stays open | `closed` once that step ends |
+| `create_from_capture` | as `create`: the capture's checkpoint record is durable and `Start` delivered | before the publication starts, the founding ends: the group is absent and the row fenced quietly (Create from a capture); after, it finishes and the group starts; the caller gets `task::cancelled` either way | `closed` once its current durable step ends; a founding not yet published is absent |
 | `propose`, `change_membership` | `ProposalPlaced`: the entry is durable here, not committed; `rejected` on Core's `Reject` | `task::cancelled`; an accepted entry is still written and may commit (unknown outcome) | admitted: completes when its record is written, with its `Placement`; else `closed` |
 | `committed` | the commit index reaches the placement with its term; `superseded` if another term's entry committed there; `compacted` below the retained log | `task::cancelled`; the entry is unaffected | `closed` |
 | `read` | the read index is confirmed and the application has applied through it (`applied`) | `task::cancelled`; the slot is dropped when the index arrives | `closed` |
@@ -273,6 +278,62 @@ not). An empty `accept` is no gate (a damaged replica's, a witness's); `Worker::
 `driver_test recover_gate_lone`, `recover_gate_closed`, `recover_gate_follower` and
 `recover_gate_accepts` check it by value; `test/driver_mutants.py gate-after-start` runs the gate
 after Start, which they catch.
+
+## Create from a capture
+
+`create_from_capture(id, identity, capture, term)` founds a group whose base is an application
+state captured elsewhere (Xapiand strata's refound, strata `docs/design/refound.md`): the
+capture's `metadata()` gives its boundary `(through, capture term)`, and `read()` its bytes, as
+`checkpoint` reads them. The group opens at
+
+- base `(through, capture term)`, applied and committed through `through`, no log suffix;
+- hard state `{term, no vote, commit through}`, where `term >= capture term` (strata passes its
+  base term plus 2^32);
+- epoch 0, and the configuration and founding roles from the row's `GroupOptions`, as `create`.
+
+The application artifact is the capture's bytes, and the bundle encodes that state at storage
+sequence 1, so the group's first batch is 2, as after a created group's founding record. The
+capture may be as large as the group's replacement pool funds once its Store's census is done.
+A `Start` then campaigns at `term + 1`.
+
+**The durable order.** The group's first record is the capture's checkpoint, and its turn barrier
+is the only step that makes the group exist (journal's `Store::found`, journal
+docs/mechanisms/group-lifetime.md, Founding):
+
+1. `found` takes the group's hold and a new incarnation's table entry (one table commit, which
+   removes an earlier incarnation's orphaned artifacts first) and stages no record.
+2. The application artifact: the capture's chunks, then its file and directory syncs.
+3. The bundle artifact, the same way.
+4. The publication's record, in the loop's next turn, and that turn's barrier: the commit point.
+5. The Worker builds the group's Core from that state; the Driver delivers `Tick` and `Start`,
+   and the call completes.
+
+**Crash outcomes.** A cut before step 4's barrier reopens the group absent (`GroupStatus::none`):
+its entry holds no record, and its artifacts are orphans that the id's next `create`,
+`create_from_capture` or `leave` removes. A cut after it reopens the group whole, and `recover`
+restores the capture's state at its base and term. No cut reopens a group at base 0, term 0, as a
+`create` cut before a capture's checkpoint would.
+
+**Refusals,** before any IO, the disk unchanged: a group the host holds (stored, closed or lost)
+or this Driver already opened, `exists`; a term below the capture's, `std::invalid_argument`
+("the founding term is below the capture's"); a joiner's configuration (no voters), or a capture
+with no boundary, `std::invalid_argument`; a cancelled token, `task::cancelled`. The journal's
+own `found` refusals reach the call as `create`'s do (`EWOULDBLOCK` while a deleted or released
+incarnation's records are unsettled; `EIO` on a failed loop).
+
+**Ending early.** A cancel, or a capture's `read` that throws, before the publication starts ends
+the founding: the Worker fences, the call fails with `task::cancelled` or the read's exception,
+and, as at the Recover gate, the Sink hears no `Fenced` and the peers no `Gone`. Later calls on
+the row fail with `fenced` and that reason. `close` erases the row, and the Store's end releases
+the entry: the group is absent (`GroupStatus::none`) in the same host, and the id founds again.
+Once the publication starts, every chunk is read and the founding finishes.
+
+`driver_found_test found` checks the founded state by value, read back past the Driver, and a
+leader at `term + 1` committing at `through + 1`; `refused` and `abandoned` the refusals and the
+early ends; `cut` cuts the power at every operation of the founding, each cut ended 18 ways (16
+crash seeds, the crash that keeps only synced bytes, the one that keeps every write).
+`test/driver_mutants.py found-by-create` takes the group with `create`, whose founding records are
+durable before the artifacts: `cut` catches the group reopened at base 0, term 0.
 
 ## Leave and rejoin
 

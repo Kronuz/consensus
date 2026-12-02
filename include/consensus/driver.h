@@ -79,6 +79,8 @@ struct compacted : std::runtime_error { compacted() : std::runtime_error("the pl
 struct transfer_failed : std::runtime_error { transfer_failed() : std::runtime_error("leadership transfer failed") {} };
 struct needs_peer : std::runtime_error { needs_peer() : std::runtime_error("the call needs another voting member") {} };
 struct close_in_doubt : std::runtime_error { using std::runtime_error::runtime_error; };
+// create_from_capture of a group the host holds (stored, closed or lost) or this Driver opened.
+struct exists : std::logic_error { exists() : std::logic_error("the group exists") {} };
 using stalled = kronuz::journal::stalled;
 
 struct GroupOptions {
@@ -338,6 +340,32 @@ public:
 			try {
 				if (call.group->founding) { call.group->worker->found(std::move(*call.group->founding)); call.group->founding.reset(); }
 				call.group->worker->create(identity); call.group->opened = true;
+			}
+			catch (...) { call.fail(opening_error(id)); }
+		}
+		co_await call;
+	}
+	// Founds the group from a capture (docs/DRIVER.md, Create from a capture): the capture is the
+	// base checkpoint at (through, its term), and the hard state {term, no vote, commit through}.
+	// Completes once that record is durable and the group started, as create does; a crash before
+	// leaves the group absent. Refused before any IO: a group the host or this Driver holds
+	// (`exists`), a term below the capture's (std::invalid_argument), a cancelled token. A cancel
+	// or a capture's throw before the publication starts ends the founding, absent, the row fenced.
+	template <capture Capture>
+	task::task<void> create_from_capture(GroupId id, kronuz::journal::Identity identity, Capture source, Term term, task::cancel_token token = {}) {
+		Call call(*this, Kind::open, std::move(token));
+		co_await call.enter();
+		if (call.begin(id, false)) {
+			auto& g = *call.group;
+			try {
+				if (g.opened || host_.status(id) != kronuz::journal::GroupStatus::none) { throw exists(); }
+				if (g.founding) { g.worker->found(std::move(*g.founding)); g.founding.reset(); }
+				auto metadata = source.metadata();
+				g.worker->create_from_capture(identity, metadata, term);
+				auto& w = call.waiter;
+				w.capture = &source;
+				w.read = [](void* c, std::span<char> out) -> std::size_t { return static_cast<Capture*>(c)->read(out); };
+				g.opened = true;
 			}
 			catch (...) { call.fail(opening_error(id)); }
 		}
@@ -744,6 +772,7 @@ private:
 			// D8: before publication it is discarded; after, it finishes and the Sink hears.
 			try { (void)g.worker->cancel_checkpoint(*w.checkpoint); } catch (...) {}
 		}
+		if (w.kind == Kind::open && w.capture && g.worker) { d.abandon_capture(g, "consensus: the founding was cancelled before its publication"); }
 		d.unlink(g, w);
 		d.mark_ready(g);
 	}
@@ -937,7 +966,14 @@ private:
 	bool admit(Group& g) {
 		auto& w = *g.worker;
 		if (!g.started) {
-			if (!g.opened || !w.ready()) { return false; }
+			if (!g.opened) { return false; }
+			if (!w.ready()) {
+				bool fed = false;
+				for (auto* x = g.head; x && !g.closing; x = x->next) {
+					if (x->kind == Kind::open && x->capture) { fed |= feed(g, *x); }
+				}
+				return fed;
+			}
 			// D5/X5: a Tick first, so Start sees the loop's clock, then Start.
 			if (w.try_submit(tick(g)) != SubmitResult::Accepted || w.try_submit(Start{start_nonce()}) != SubmitResult::Accepted) { return false; }
 			g.started = true;
@@ -1022,10 +1058,26 @@ private:
 			x.ahead.resize(next); x.chunk_final = next == 0;
 			return true;
 		} catch (...) {
-			try { (void)w.cancel_checkpoint(*x.checkpoint); } catch (...) {}
+			if (x.kind == Kind::open) { abandon_capture(g, "consensus: the founding's capture failed before its publication"); }
+			else { try { (void)w.cancel_checkpoint(*x.checkpoint); } catch (...) {} }
 			complete(g, x, std::current_exception());
 			return true;
 		}
+	}
+	// create_from_capture: offers the capture's chunks once the founding checkpoint is reserved.
+	bool feed(Group& g, Waiter& x) {
+		if (!x.checkpoint) {
+			x.checkpoint = g.worker->capture_checkpoint();
+			if (!x.checkpoint) { return false; }
+			x.chunk.resize(chunk_bytes); x.ahead.resize(chunk_bytes);
+		}
+		return offer(g, x);
+	}
+	// Ends a founding before its publication: the row fences quietly, as recover's gate does (the
+	// call carries the error; the Sink hears no Fenced), and only closes.
+	void abandon_capture(Group& g, std::string reason) {
+		if (!g.worker->abandon_capture(reason)) { return; }
+		g.fence_reason = std::move(reason); g.fence_seen = true;
 	}
 
 	Waiter* find(Group& g, RequestId request) {

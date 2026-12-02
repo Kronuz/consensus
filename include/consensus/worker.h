@@ -151,6 +151,39 @@ public:
 			core_ = std::make_unique<Core>(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
 		} catch (const std::exception& error) { fail(error.what()); throw; }
 	}
+	// Founds the group from a capture (docs/DRIVER.md, Create from a capture): its first record is
+	// the checkpoint of the capture's chunks, published at storage sequence 1 with base (through,
+	// the capture's term) and hard state {term, no vote, commit through}, epoch 0. The chunks go
+	// through offer_application_chunk once capture_checkpoint() names the checkpoint; the Worker
+	// is ready once that record is durable. Refusals change nothing on disk.
+	void create_from_capture(kronuz::journal::Identity identity, CaptureMetadata capture, Term term) {
+		unopened();
+		if (!store_.shared()) { throw std::logic_error("only a host's group is founded from a capture"); }
+		if (configuration_.voters.empty()) { throw std::invalid_argument("a joiner is not founded from a capture"); }
+		if (!capture.through || !capture.term) { throw std::invalid_argument("invalid capture boundary"); }
+		if (term < capture.term) { throw std::invalid_argument("the founding term is below the capture's"); }
+		auto founding = std::make_unique<CaptureFounding>(CaptureFounding{capture, initial_state()});
+		auto& state = founding->state;
+		state.base_index = state.applied_index = state.hard.commit_index = capture.through;
+		state.base_term = capture.term; state.hard.term = term;
+		Core validate(configuration_, state, limits_, timing_, scheduling_.flow, scheduling_.retained);
+		try {
+			store_.found(identity, capture_sequence); store_.inventory_step(scheduling_.scan_entries);
+			from_capture_ = std::move(founding);
+		} catch (const std::exception& error) { fail(error.what()); throw; }
+	}
+	// The founding checkpoint the capture's chunks go to, once reserved.
+	std::optional<CheckpointId> capture_checkpoint() const {
+		if (!from_capture_ || !checkpoint_ || fenced()) { return std::nullopt; }
+		return CheckpointId(checkpoint_owner_, checkpoint_->token);
+	}
+	// Ends a founding before its publication starts: the Worker fences with `reason`, and the
+	// Store's end, at close, releases the group absent (journal's group-lifetime.md, Founding).
+	// False once the publication started, which finishes.
+	bool abandon_capture(std::string reason) {
+		if (!from_capture_ || fenced() || (checkpoint_ && publication_started(checkpoint_->phase))) { return false; }
+		fail(std::move(reason)); return true;
+	}
 	template <class Restore> void recover(Restore restore_application) {
 		unopened();
 		try {
@@ -512,14 +545,14 @@ private:
 		if (closing_) { return retirement_turn(); }
 		if (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }
 		if (fenced()) { return TurnResult::Fenced; }
-		if (!core_) { throw std::logic_error("worker not opened"); }
+		if (!core_ && !from_capture_) { throw std::logic_error("worker not opened"); }
 		refresh_source();
-		core_->retire_log();
+		if (core_) { core_->retire_log(); }  // a founding has no Core until its record is durable
 		try {
 			if (maintenance_io_) {
 				if (!maintenance_io_->done()) {
-					if (core_->busy()) { ingest(core_->step(current_time)); }
-					else if (!persist_ && !completion_ && !application_ && output_.empty() && !cutover_debt_) { submit(current_time, true); }
+					if (core_ && core_->busy()) { ingest(core_->step(current_time)); }
+					else if (core_ && !persist_ && !completion_ && !application_ && output_.empty() && !cutover_debt_) { submit(current_time, true); }
 					return TurnResult::IOPending;
 				}
 				finish_maintenance_io(); return fenced() ? TurnResult::Fenced : TurnResult::Maintenance;
@@ -544,6 +577,7 @@ private:
 				}
 				store_.append(*permit, initialization_); initialization_.clear(); return TurnResult::Stored;
 			}
+			if (from_capture_) { return founding_step(); }
 			if (maintenance_due() && !(scheduling_.async_storage && persist_)) {
 				if (timer_due_ && !cutover_debt_ && !core_->busy() && output_.empty() && !completion_ && !application_) {
 					auto result = submit(current_time, true);
@@ -611,6 +645,36 @@ private:
 		} catch (const std::exception& error) { fail(error.what()); return TurnResult::Fenced; }
 	}
 private:
+	// A capture's founding (create_from_capture), past the Store's census: the checkpoint's
+	// reservation, the application chunks, the bundle, and the publication, whose durable turn
+	// readies the group.
+	TurnResult founding_step() {
+		if (!checkpoint_) {
+			// The capture's size is not known ahead: the application takes what the pool funds now.
+			const auto floor = checkpoint_floor(0);
+			const auto available = store_.accounting()->replacement_available;
+			if (!kronuz::journal::detail::resources_fit(floor, available)) { throw checkpoint_exceeds_pool(); }
+			const auto cap = std::min(available.logical_bytes - floor.logical_bytes, artifact_limit(snapshot_limits_));
+			auto replacement = store_.reserve_replacement(cap, checkpoint_detail::maximum_size(limits_));
+			if (!replacement) { throw std::logic_error("the founding checkpoint's replacement was refused"); }
+			try {
+				checkpoint_ = std::make_unique<Checkpoint>(*replacement, ++next_checkpoint_, cap, checkpoint_detail::maximum_size(limits_));
+				checkpoint_->mode.emplace<Local>(Local{from_capture_->capture});
+				checkpoint_->sequence = capture_sequence; checkpoint_->phase = Phase::BeginApplication;
+			} catch (...) { checkpoint_.reset(); store_.cancel_replacement(*replacement); throw; }
+			return TurnResult::Maintenance;
+		}
+		if (!preparation_runnable()) { return TurnResult::Blocked; }  // the next chunk
+		prepare_one();
+		return fenced() ? TurnResult::Fenced : maintenance_io_ ? TurnResult::IOPending : TurnResult::Maintenance;
+	}
+	// The founding's record is durable: the group opens at the capture's state, unstarted.
+	void founded() {
+		const auto& capture = from_capture_->capture;
+		core_ = std::make_unique<Core>(configuration_, std::move(from_capture_->state), limits_, timing_, scheduling_.flow, scheduling_.retained);
+		published_ = Publication{{capture.through, capture.term}, snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt, store_.frontier().generation};
+		checkpoint_.reset(); from_capture_.reset();
+	}
 	// D15: while a batch persists, holds a follower's next Append request when it continues
 	// the held chain from the same leader within the bounds; plan_event validated it.
 	bool hold(Event& event) {
@@ -688,7 +752,8 @@ private:
 	// A close that fails fences the Store, which then releases the group as a fenced one does;
 	// the host keeps the group in doubt until it reopens (journal's Host::hold refuses it).
 	void close_store() {
-		if (store_closed_ || !store_.shared() || fenced() || !store_.accounting()) { return; }
+		// A founding never published has no record: the Store's end releases it, absent.
+		if (store_closed_ || !store_.shared() || fenced() || !store_.accounting() || from_capture_) { return; }
 		const auto frontier = store_.frontier();
 		if (frontier.sequence != frontier.base_sequence) { return; }
 		try { store_.close(); store_closed_ = true; }
@@ -910,6 +975,10 @@ private:
 				cancel_snapshot(SnapshotId(checkpoint_owner_, operation.token), SnapshotReason::InvalidImage); return;
 			}
 			operation.phase = Phase::OpenVerification;
+		} else if (from_capture_) {
+			// A founding's bundle is the capture's state, which no Core step changes: encoded whole.
+			operation.bundle = encode_checkpoint(from_capture_->state, capture_sequence, descriptor, limits_, snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt, scheduling_.retained);
+			operation.phase = Phase::BeginBundle;
 		} else { operation.phase = Phase::Cutover; cutover_debt_ = true; }
 	}
 	void finish_maintenance_io() {
@@ -949,9 +1018,12 @@ private:
 					chunk.offset = incoming.verifier->offset(); chunk.length = incoming.verifier->finish_read_next(read); std::copy(bytes.begin(), bytes.end(), chunk.bytes.begin()); chunk.token = validation_token(); incoming.view = true; break;
 				}
 				case MaintenanceKind::BeginBundle: operation.phase = Phase::Bundle; break;
-				case MaintenanceKind::Bundle: operation.offset += maintenance_bytes_; operation.bundle.clear(); if (operation.encoder->done()) { operation.phase = Phase::SealBundle; } break;
+				case MaintenanceKind::Bundle: operation.offset += maintenance_bytes_; operation.bundle.clear(); if (!operation.encoder || operation.encoder->done()) { operation.phase = Phase::SealBundle; } break;
 				case MaintenanceKind::SealBundle: operation.bundle.clear(); operation.encoder.reset(); operation.phase = Phase::Publish; break;
-				case MaintenanceKind::Publish: if (completion_) { throw std::logic_error("checkpoint completion slot occupied"); } completion_ = Persisted{operation.persistence_token}; operation.phase = Phase::Completion; break;
+				case MaintenanceKind::Publish:
+					if (from_capture_) { founded(); break; }
+					if (completion_) { throw std::logic_error("checkpoint completion slot occupied"); }
+					completion_ = Persisted{operation.persistence_token}; operation.phase = Phase::Completion; break;
 				default: throw std::logic_error("unknown maintenance continuation");
 				}
 			}
@@ -1100,6 +1172,10 @@ private:
 			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_artifact_operation(operation.replacement, ArtifactPart::Bundle), MaintenanceKind::BeginBundle); break; }
 			store_.begin_artifact(operation.replacement, ArtifactPart::Bundle); operation.phase = Phase::Bundle; break;
 		case Phase::Bundle: {
+			if (from_capture_) {  // encoded whole at the application's seal, within one chunk
+				if (operation.bundle.empty() || operation.bundle.size() > 65536) { throw std::logic_error("founding bundle not one chunk"); }
+				maintenance_bytes_ = operation.bundle.size(); start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(operation.bundle)), MaintenanceKind::Bundle); break;
+			}
 			if (!operation.encoder || !operation.bundle.empty()) { throw std::logic_error("checkpoint encoding slot occupied"); }
 			std::array<char, 65536> bytes{};
 			auto count = operation.encoder->next(bytes, 256);
@@ -1142,7 +1218,7 @@ private:
 		return std::max(std::uint64_t{512ull * 1024 * 1024}, limits ? limits->application_bytes : 0);
 	}
 	bool maintenance_due() const noexcept { return foreground_ >= scheduling_.foreground_burst; }
-	void unopened() const { if (core_ || failed_) { throw std::logic_error("worker already opened or fenced"); } }
+	void unopened() const { if (core_ || from_capture_ || failed_) { throw std::logic_error("worker already opened or fenced"); } }
 	void release_pack() { for (auto& permit : pack_) { permit.reset(); } pack_count_ = pack_next_ = 0; }
 	void release_permits() { release_pack(); staged_permit_.reset(); staged_continuation_.reset(); persist_permit_.reset(); }
 	void ingest_capture(Core::CapturedActions result) {
@@ -1247,6 +1323,11 @@ private:
 	}
 	FixedConfiguration configuration_;
 	std::unique_ptr<Membership> founding_;  // before create: the founding roles, off the idle object
+	// create_from_capture's capture and the state it founds, until its record is durable.
+	struct CaptureFounding { CaptureMetadata capture; RecoveredState state; };
+	std::unique_ptr<CaptureFounding> from_capture_;
+	// A founding's checkpoint covers storage sequence 1, as a created group's first batch is 1.
+	static constexpr std::uint64_t capture_sequence = 1;
 	Limits limits_;
 	Timing timing_;
 	WorkerLimits scheduling_;

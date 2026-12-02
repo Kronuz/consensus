@@ -14,6 +14,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Fixed
 
+- A learner's first install flight installs ([docs/mechanisms/snapshot-channel.md](docs/mechanisms/snapshot-channel.md)). `SnapshotChannel` stamped a received frame's transfer with its own clock, the last `run_one` tick, which is zero on a channel that never ticked: the Driver creates a learner's channel at its first frame, so the Begin was stamped at 0 and the tick right after it, on a loop clock past `snapshot_timeout`, closed the session as idle and canceled the transfer. The leader's flight then waited out its `snapshot_timeout` (60 s by default) and the second flight installed. A frame now marks its transfer heard and the next `run_one` stamps it at its tick, so a stale clock, a resting group's included, never ends a live transfer; a flight that genuinely fails still ends at the leader's `snapshot_timeout` and retries (`snapshot_first_flight_test first`, `gone`, `corrupt`; Xapiand B39).
 - A received `TimeoutNow` reserves the no-op and commit that a sole voter's immediate win appends, as a `Tick` does, so a lone-voter leader's handoff to a promoted learner commits instead of fencing on "persistence lacks preowned reservation" (`membership_test`, lone-voter handoff on Workers and on Cores, and an admission audit; Xapiand B28).
 
 ### Added

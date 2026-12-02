@@ -132,6 +132,8 @@ public:
 			}
 		}
 		if (receiving_) {
+			// A frame stamps its transfer at this tick's clock: receive() may run on a clock older than the frame's.
+			if (receiving_->heard) { receiving_->active = now_; receiving_->heard = false; }
 			if (receiving_->connected && !receiving_->final && now_ - receiving_->active >= timeout_) { session_closed(receiving_->session); }
 			if (worker_.snapshot_validated(receiving_->id)) { worker_.request_install(receiving_->id); }
 			if (auto result = worker_.pending_snapshot_result(); result && result->snapshot == receiving_->id) {
@@ -190,7 +192,7 @@ private:
 	};
 	struct Flight { Token chunk, output; std::uint64_t next; bool final; };
 	struct Sending { explicit Sending(SourceInfo source) : info(std::move(source)) {} SourceInfo info; bool accepted = false, final = false; std::deque<Flight> flights; };
-	struct Receiving { TrustedSession session; SnapshotId id; SnapshotKey key; SnapshotDescriptor descriptor; std::uint64_t offset, active; bool connected = true, final = false, canceling = false; };
+	struct Receiving { TrustedSession session; SnapshotId id; SnapshotKey key; SnapshotDescriptor descriptor; std::uint64_t offset, active; bool connected = true, final = false, canceling = false, heard = true; };
 	void cancel_receiving() {
 		auto result = worker_.cancel_snapshot(receiving_->id);
 		if (result == CancelResult::Pending || result == CancelResult::Canceled) { receiving_->canceling = true; }
@@ -253,7 +255,7 @@ private:
 			if (channel.control && !replaces) { return false; }
 			auto offered = worker_.offer_snapshot_chunk(receiving_->id, offset, body, final); if (offered.result == SubmitResult::Busy) { return false; }
 			if (offered.result != SubmitResult::Accepted) { throw Corruption("receiver cannot accept Chunk"); }
-			receiving_->offset = offered.next_offset; receiving_->final = final; receiving_->active = now_; if (replaces) { channel.control.reset(); } control(channel, TransferKind::Credit, key, transfer_chunk_body(token, offered.next_offset, {}, final, true)); return true;
+			receiving_->offset = offered.next_offset; receiving_->final = final; receiving_->heard = true; if (replaces) { channel.control.reset(); } control(channel, TransferKind::Credit, key, transfer_chunk_body(token, offered.next_offset, {}, final, true)); return true;
 		}
 		case TransferKind::Credit: {
 			if (!sending_ || sending_->info.peer != session.peer || sending_->info.key != key) { return true; }

@@ -417,15 +417,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_transport_rpc_host_${c} COMMAND consensus_transport_rpc_host_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_rpc_host_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 150)
 	endforeach()
-	# TEMPORARY (consensus-stalled-peer-flake): stalled-peer 30 more times, one at a time, each
-	# beside 2 to 11 busy loops: CI's failures came on runners slow at the time (fetch 22-29 s
-	# there against 19-20.5 s in passing runs).
-	foreach(i RANGE 1 30)
-		math(EXPR hogs "2 + (${i} % 10)")
-		add_test(NAME consensus_transport_rpc_host_stalled-peer-${i} COMMAND sh -c "h=; for k in $(seq $3); do (while :; do :; done) & h=\"$h $!\"; done; \"$1\" \"$2\" stalled-peer; r=$?; kill $h; exit $r"
-			sh $<TARGET_FILE:consensus_transport_rpc_host_test> ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${hogs})
-		set_tests_properties(consensus_transport_rpc_host_stalled-peer-${i} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 150 RESOURCE_LOCK stalled_peer_loop)
-	endforeach()
 	# Latency bounds a runner that stops the process can break (D100): `ctest -LE timing` skips them; CI runs them.
 	set_tests_properties(consensus_transport_rpc_host_group-full consensus_transport_rpc_host_call-full
 		consensus_transport_rpc_host_stream consensus_transport_rpc_host_reader PROPERTIES LABELS timing)

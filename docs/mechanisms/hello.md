@@ -42,7 +42,9 @@ answers 0 to admit or a nonzero code to refuse; it is asynchronous and gets the 
 fetch the directory first when the hello names a version newer than its own, within the handshake
 deadline. The acceptor checks before the tie-break and replies with the refusal flag and the code
 in `reason`; the dialer calls `LinkOptions::boot_refused(peer, reason)`, so a copy or a stale
-restart learns why (`duplicate`, `stale`: the caller's codes) and nothing links. The dialer also
+restart learns why (`duplicate`, `stale`: the caller's codes) and nothing links. When the lane's
+held link carries another boot, the acceptor also checks that held hello again and replaces the
+link if the check refuses it now (host-connection.md, A held link of another boot). The dialer also
 checks the acceptor's accepting hello and aborts on a refusal, since a copy may be the one
 accepting. The acceptor started its link at the reply, so a call it bound there before the abort
 ends with the link (`connection_aborted`, or `not_processed` if it never left), as on any lost
@@ -50,7 +52,8 @@ connection; the transport does not send it again, and the acceptor dials nothing
 no refusal: `boot_refused` fires only on a dial of its own. `LinkStats::boot_refused` counts both.
 With no `check_boot` every boot is admitted, and a zero boot is none.
 
-The cost is 28 bytes a hello and one call of the caller's check per connection, none per frame.
+The cost is 28 bytes a hello and one call of the caller's check per connection (two when it
+meets a held link of another boot), none per frame.
 
 ## Versions
 

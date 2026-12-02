@@ -107,12 +107,51 @@ Two nodes may dial each other at once. The hellos settle it before any frame:
 
 1. A dial's hello counts from the moment it is sent. Before that, a dial that finds a link
    already established gives up quietly: its connection is aborted and released.
-2. An acceptor refuses a hello for a lane it holds undrained.
+2. An acceptor refuses a hello for a lane it holds undrained, unless the held link is of
+   another boot that the boot check refuses now (below).
 3. When its own dial's hello is out, the dial of the lower node wins: the higher node accepts
    the lower one's dial, and the lower node refuses the higher one's. Both ends reach the same
    answer from the same two facts.
 4. The refusal is the acceptor's hello with `refused` set. Frames flow only after the dialer
    reads an accepting hello, and after the acceptor sends one.
+
+### A held link of another boot
+
+The tie-break assumes the held link is the same process as the newcomer: a crossed or repeated
+dial. Hellos carry boots (hello.md, The boot check), so a held link of another boot is a second
+process of the node, and a link admitted under one `check_boot` answer outlives that answer. So
+when a hello passes `check_boot` and the lane's undrained link, or this host's offered dial once
+its peer's hello is read, carries another boot, the acceptor runs `check_boot` again on that held
+hello before the tie-break:
+
+| Held or offered | Newcomer | Second check | Outcome |
+|---|---|---|---|
+| any | refused by `check_boot` | none | refused with `reason`; the held link stays |
+| link, same boot | admitted | none | refused (`reason` 0); the held link stays |
+| link, other boot | admitted | admits it | refused (`reason` 0); the held link stays |
+| link, other boot | admitted | refuses it | the held link is aborted; the newcomer links |
+| offered dial, hello unread | admitted | none | the dial of the lower node wins, as above |
+| offered dial, same boot | admitted | none | the dial of the lower node wins, as above |
+| offered dial, other boot | admitted | admits it | the dial of the lower node wins, as above |
+| offered dial, other boot | admitted | refuses it | the newcomer wins; the dial gives up when its own check returns |
+
+What each peer sees, with no frame or field changed:
+
+- **The newcomer the tie-break refuses** reads the acceptor's hello with `refused` set and
+  `reason` 0, counts `LinkStats::refused`, and hears no `boot_refused`; its caller redials. The
+  tie-break never carries a boot check's code: a `duplicate` or `stale` comes only from
+  `check_boot` on the dialer's own hello, which runs first.
+- **The replaced peer** sees its established connection end without a hello or a code, as any
+  aborted link: its calls on it end `connection_aborted` (`not_processed` if never sent), and
+  `on_ended` fires at both ends. Its next dial to this host meets `check_boot` on its own hello,
+  is refused with the check's code, and calls `boot_refused(peer, reason)`.
+- **The acceptor** counts the replaced link in `LinkStats::boot_refused`; the newcomer's link
+  becomes the lane's at once, and the replaced link's `on_ended` may follow the newcomer's
+  `on_established`, as a draining link's does.
+
+The cost is one more `check_boot` call per admitted newcomer whose boot differs from the held
+link's, and none otherwise. A cold restart whose previous process still holds the lane links as
+soon as the check refuses the previous boot, instead of after that link's `dead_after`.
 
 A draining connection does not count: once `close()` starts, or the peer's `close_notify`
 arrives, a new connection of the lane may be dialed or accepted while the old one finishes. The
@@ -157,6 +196,7 @@ belongs to the network (an allowlist of the cluster's addresses).
 | A send queue draining during the wait keeps it, sampled after this end's writes | `connection_test` `coarse_writer` (the writer wakes only at an empty 1.5 MiB queue, 3 s or more against a 2 s `dead_after`; where the low-water mark takes, a drained expiry must occur; a failed run whose queue the host held half of `dead_after` runs again, at most twice); mutants `stuck-ignores-drain`, `stuck-samples-before-flush` |
 | A peer that never reads ends the writer `failed` | `connection_test` `nonreader` (a relay stops forwarding to the peer, which keeps sending keepalives); mutants `stuck-never-fails`, `stuck-equal-drains` |
 | Dial, tie-break, draining, lookup, two loops | `links_test`; mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
+| A held link of another boot, each row of its table | `links_test` `boot_lapsed`, `boot_kept`, `boot_crossed`; `rpc_host_test boot-replaced` (in `bulk-loops`: the call on the replaced Bulk link); mutant `skip-boot-recheck` |
 | A given-up dial released; the pre-authentication bounds | `links_test` `abandoned_dial`, `flood`; mutants `abandon-keeps-dial`, `refuse-newest`, `no-source-cap` |
 
 Mutants are commits written by `test/transport/mutant_commit.py`; the plain test run at one must

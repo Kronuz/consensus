@@ -1130,12 +1130,12 @@ void lone_voter() {
 	g.tick(1);
 	expect(r.core->term() == term + 1 && !r.roles.empty() && r.roles[0].role == Role::Candidate, "a stale record's reopen elects");
 
-	// The control: the same closed state reopened without its record elects, and its first
-	// write costs five barriers (ballot, no-op, commit, entry, commit).
+	// The control: the same closed state reopened without its record elects lazily, and its
+	// first write costs three barriers (ballot; no-op and entry; commit; lazy-noop.md).
 	r.core.reset(); r.durable = durable; before = r.barriers;
 	expect(!g.open(1, std::nullopt), "no record");
 	g.tick(1);
-	expect(g.write(1, "c") && r.barriers - before == 5, "without the record the first write costs five barriers, not " + std::to_string(r.barriers - before));
+	expect(g.write(1, "c") && r.barriers - before == 3, "without the record the first write costs three barriers, not " + std::to_string(r.barriers - before));
 	expect(r.core->term() == term + 1, "without the record the reopen raises the term");
 }
 

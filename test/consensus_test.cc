@@ -243,7 +243,13 @@ void delayed_completions_do_not_campaign() {
 		if (++completions > 4) { check(false, "single-voter continuation chain is bounded"); return; }
 		auto token = persist->token; single.step(Tick{1000 + completions * 1000, 100}); actions = single.step(Persisted{token});
 	}
-	check(completions == 3 && single.role() == Role::Leader && single.committed() == 1 && find<Committed>(actions), "slow single-voter ballot no-op and commit finish without an extra tick");
+	check(completions == 1 && single.role() == Role::Leader && single.noop_deferred(), "slow single-voter ballot finishes its lazy election without an extra tick (lazy-noop.md)");
+	actions = single.step(AppendNoOp{98});
+	while (auto persist = find<Persist>(actions)) {
+		if (++completions > 4) { check(false, "single-voter continuation chain is bounded"); return; }
+		auto token = persist->token; single.step(Tick{1000 + completions * 1000, 100}); actions = single.step(Persisted{token});
+	}
+	check(completions == 3 && single.committed() == 1 && find<Committed>(actions), "its requested no-op and commit finish without an extra tick");
 	single.step(Applied{1});
 	check(find<ReadReady>(single.step(Read{99})), "application delivery and fresh single-voter reads still complete immediately");
 	TestCore leader(config(1), empty(1)); leader.step(Start{});
@@ -502,6 +508,7 @@ void affirmative_majority_and_inheritance() {
 void simultaneous_completions() {
 	Network cluster(1); auto& host = cluster.host(1); host.auto_apply = false;
 	cluster.start(); cluster.elect();
+	cluster.consume(1, host.core->step(AppendNoOp{900}));  // the lazy lone voter's no-op (lazy-noop.md)
 	check(host.applying && host.core->committed() == 1, "application completion may lag durable no-op commitment");
 	host.auto_persist = false;
 	cluster.consume(1, host.core->step(Propose{1, "next"}));
@@ -805,7 +812,7 @@ void local_checkpoint_core() {
 
 
 void compacted_index_exhaustion() {
-	for (Index base : {std::numeric_limits<Index>::max() - 1, std::numeric_limits<Index>::max() - 2}) {
+	for (Index base : {std::numeric_limits<Index>::max() - 1, std::numeric_limits<Index>::max() - 2, std::numeric_limits<Index>::max() - 3}) {
 		auto state = empty(1, 1); state.base_index = state.applied_index = state.hard.commit_index = base;
 		state.base_term = state.hard.term = 1;
 		TestCore core(config(1, 1), state); core.step(Start{}); auto election = campaign(core, Tick{100, 100});
@@ -814,7 +821,12 @@ void compacted_index_exhaustion() {
 		if (base == std::numeric_limits<Index>::max() - 1) {
 			check(core.role() == Role::Follower && !find<Persist>(elected) && core.last_index() == base, "index exhaustion prevents an unrepresentable election no-op");
 		} else {
-			auto noop = find<Persist>(elected); check(noop && noop->batch.log->entries.back().index == base + 1, "final representable election no-op remains admissible");
+			// A lone voter defers its no-op (docs/mechanisms/lazy-noop.md): a proposal that needs it
+			// and its own index is refused, and the no-op alone stays admissible.
+			check(core.role() == Role::Leader && core.noop_deferred() && !find<Persist>(elected), "the near-exhausted lone voter leads lazily");
+			auto refused = core.step(Propose{1, "cannot wrap"});
+			check(find<Reject>(refused) && !find<Persist>(refused) && core.last_index() == base && core.noop_deferred(), "index exhaustion counts the deferred no-op against a proposal");
+			auto noop = find<Persist>(core.step(AppendNoOp{2})); check(noop && noop->batch.log->entries.back().index == base + 1, "final representable election no-op remains admissible");
 			if (!noop) { continue; } auto commit = core.step(Persisted{noop->token}); auto persist_commit = find<Persist>(commit);
 			if (persist_commit) { core.step(Persisted{persist_commit->token}); }
 			auto proposal = core.step(Propose{1, "cannot wrap"});

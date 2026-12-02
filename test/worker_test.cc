@@ -494,14 +494,17 @@ void failures_and_multi_action_output() {
 			worker.take_actions();
 			worker.try_submit(Receive{2, PreVoteResponse{worker.term(), worker.term() + 1, true}});
 		}
-		// A lone voter's election is its ballot alone (docs/mechanisms/lazy-noop.md): the injected
-		// failure is the ballot's sync, behind the candidate's RoleChanged.
-		if (inject) { io.fail_sync = true; }
-		else { check(worker.run_one({100, 100}) == TurnResult::Stored && worker.run_one({100, 100}) == TurnResult::Completed, "worker establishes candidate output through matching durable completion"); }
+		check(worker.run_one({100, 100}) == TurnResult::Stored && worker.run_one({100, 100}) == TurnResult::Completed, "worker establishes candidate output through matching durable completion");
 		if (inject) {
+			// A lone voter elects itself lazily (docs/mechanisms/lazy-noop.md): a change on it answers
+			// NotReady at once, occupying output, and appends the NoOp, whose sync fails.
+			worker.take_actions();
+			Membership next = *worker.membership(); next.members.push_back({2, next.next_incarnation, MemberRole::Learner}); ++next.next_incarnation;
+			check(worker.try_submit(ChangeMembership{7, next}) == SubmitResult::Accepted, "a change on the lazy leader is admitted");
+			io.fail_sync = true;
 			check(worker.run_one({100, 100}) == TurnResult::Fenced && worker.role() == Role::Fenced && !worker.ready(), "storage failure fences Core and Store while output is occupied");
 			auto retained = worker.take_actions(); auto terminal = worker.take_actions();
-			check(retained.size() == 1 && std::holds_alternative<RoleChanged>(retained[0]) && terminal.size() == 1 && std::holds_alternative<Fenced>(terminal[0]), "terminal notice survives behind retained output without overwrite");
+			check(retained.size() == 1 && std::holds_alternative<Reject>(retained[0]) && terminal.size() == 1 && std::holds_alternative<Fenced>(terminal[0]), "terminal notice survives behind retained output without overwrite");
 			check(worker.take_actions().empty() && worker.accounting()->tainted, "terminal notice drains exactly once and uncertain accounting stays fenced");
 		} else {
 			check(worker.try_submit(Read{1}) == SubmitResult::Busy && worker.run_one({100, 100}) == TurnResult::Blocked, "multi-action output blocks protocol steps under pressure");

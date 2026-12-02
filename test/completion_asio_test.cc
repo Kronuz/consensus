@@ -134,7 +134,7 @@ task::task<void> worker_exercise(task::asio_scheduler &scheduler, kronuz::consen
 	asio::steady_timer timer(executor);
 	asio::ip::udp::socket socket(executor, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0));
 	std::optional<CheckpointId> capture;
-	bool started = false, delayed = false, final_accepted = false;
+	bool started = false, delayed = false, final_accepted = false, noop_requested = false;
 	unsigned pending_ticks = 0, published = 0;
 	std::exception_ptr io_error, failure;
 	bool active = false;
@@ -174,6 +174,11 @@ task::task<void> worker_exercise(task::asio_scheduler &scheduler, kronuz::consen
 			if (worker.ready() && !started) {
 				worker.try_submit(Start{});
 				started = true;
+			}
+			// A lone voter elects itself lazily (docs/mechanisms/lazy-noop.md): the checkpoint
+			// covers its term's no-op, which the fixture requests.
+			if (started && !noop_requested && worker.role() == Role::Leader) {
+				noop_requested = worker.try_submit(AppendNoOp{91}) == SubmitResult::Accepted;
 			}
 			if (!capture && worker.applied_index() == 1) {
 				capture = worker.reserve_checkpoint(65553);

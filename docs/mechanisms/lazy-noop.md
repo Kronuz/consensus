@@ -35,9 +35,15 @@ is durable, with no NoOp batch after it.
 | closed record of a deferred leader | reopen, then Start | leader in the closed term, deferred | `lazy_noop_test reopen`, `driver_close_test lazy_close` |
 | closed record naming a leader with no entry of its term, (1) false | reopen | refused as stale: an election follows | `lazy_noop_test reopen` |
 
+A change is a host's call: `Driver::change_membership` on a lazy leader rejects `NotReady` once,
+with the NoOp appended, and passes on the retry; a host that changes membership right after an
+election asks for the NoOp first (`append_noop`, then `committed`). `Core::can_change_membership()`
+stays false on a lazy leader until its NoOp commits, as D3(a) reads.
+
 The NoOp shares the first write's batch, so a lazy leader's first write costs an open group's
 two barriers: the batch, and the commit index after it. The staged batch's entry cap, the Worker's
-staged permit and the log caps count the deferred NoOp; the uncommitted-entries bound does not, as
+staged permit, the log caps and the index bound count the deferred NoOp, and the pipeline's depth
+does not; the uncommitted-entries bound does not, as
 an elected NoOp never was. `leader_at_rest` needs an entry of the term, so a lazy leader with
 learners rests only after its first write. A Tick's admission plan still reserves ballot, NoOp and
 commit, for the elections that append it.
@@ -81,4 +87,7 @@ seeded faults in `test/driver_mutants.py`: `lazy-any-commit` (drops commit == la
 defers), `closed-bundle-only` (keeps the bundle's term; a new process re-elects T),
 `closed-table-only` (merges only from the table; recovery after a reopen and a kill re-elects T),
 `ballot-close-ignores-log` (a created group forgets its founding record), `change-skips-noop`,
-`lazy-refuses-reads`, and `pack-pre-clean-close-bound` (worker_test `--continuation-pack`).
+`lazy-refuses-reads`, `lazy-index-ignores-noop` (consensus_test: a proposal near index exhaustion
+must leave room for the NoOp ahead of it), `staged-counts-noop` (driver_pipeline_test: the NoOp
+is no proposal in the pipeline's depth), and `pack-pre-clean-close-bound` (worker_test
+`--continuation-pack`).

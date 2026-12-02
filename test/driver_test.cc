@@ -334,6 +334,13 @@ void rows() {
 		loop.lone(g);
 		Membership next; next.members = {{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Learner}}; next.next_incarnation = 3;
 		std::exception_ptr error; std::optional<Placement> placed;
+		// A lazy leader (docs/mechanisms/lazy-noop.md): the first change appends the term's no-op
+		// and rejects NotReady; the retry is placed.
+		loop.settle(loop.driver->change_membership(g, next), placed, error);
+		bool not_ready = false;
+		try { if (error) { std::rethrow_exception(error); } } catch (const rejected& r) { not_ready = r.reason == RejectReason::NotReady; } catch (...) {}
+		check(not_ready && !placed, "on a lazy leader the first change rejects NotReady: " + what(error));
+		error = nullptr;
 		check(loop.settle(loop.driver->change_membership(g, next), placed, error) && !error && placed, "a membership change is placed");
 		auto state = loop.driver->state(g);
 		check(state && state->membership == next, "the membership in force is the proposed one");
@@ -908,10 +915,12 @@ void group_last() {
 		return placed;
 	};
 	Index last = 0;
+	// A lone voter elects itself lazily (docs/mechanisms/lazy-noop.md): its first write places
+	// the term's no-op ahead of it.
 	{  // a plain log of N entries: the leader's no-op, then N-1 commands, none checkpointed
 		Loop loop(disk);
 		loop.lone(g);
-		check(loop.driver->state(g)->last == 1, "a created lone voter's log is its no-op: " + std::to_string(loop.driver->state(g)->last));
+		check(loop.driver->state(g)->last == 0, "a created lone voter's log is empty until its first write: " + std::to_string(loop.driver->state(g)->last));
 		for (int n = 0; n < 5; ++n) {
 			auto placed = place(loop, g, "c" + std::to_string(n));
 			check(placed && loop.driver->state(g)->last == placed->index, "last advances with append " + std::to_string(n));
@@ -923,21 +932,20 @@ void group_last() {
 		Loop loop(disk);
 		recover(loop);
 		auto s = loop.driver->state(g);
-		// The recovered lone voter leads a new term: its no-op follows the log it read.
-		check(s && s->last == last + 1, "recovered from a plain log, last is its end plus the new term's no-op: " + std::to_string(s ? s->last : 0) + " of " + std::to_string(last));
-		if (s) { last = s->last; }
+		// The recovered lone voter leads a new term lazily: its log is the log it read.
+		check(s && s->last == last, "recovered from a plain log, last is its end: " + std::to_string(s ? s->last : 0) + " of " + std::to_string(last));
 		auto placed = place(loop, g, "after");
-		check(placed && loop.driver->state(g)->last == placed->index && placed->index > last, "and advances after recover");
+		check(placed && loop.driver->state(g)->last == placed->index && placed->index == last + 2, "and its first write follows the new term's no-op");
 		if (placed) { last = placed->index; }
 	}
 	{  // a checkpoint at the applied index, then a tail above it
 		Loop loop(disk);
 		recover(loop);
-		loop.apply(g);
-		const auto through = loop.sink.last_committed(g);
 		auto s = loop.driver->state(g);
-		check(s && s->last == last + 1, "recovered again, last follows the log read by the new no-op: " + std::to_string(s ? s->last : 0));
-		if (s) { last = s->last; }
+		check(s && s->last == last, "recovered again, last is the log read: " + std::to_string(s ? s->last : 0));
+		place(loop, g, "term");  // the new term's no-op and an entry: the checkpoint's through is in its term
+		const auto through = loop.sink.last_committed(g);
+		last = through;
 		std::optional<CheckpointPublished> published;
 		check(loop.settle(loop.driver->checkpoint(g, 1 << 20, Capture{std::string(5000, 'x'), 0, through, s ? s->term : 0}), published, error) && !error && published, "the checkpoint publishes: " + what(error));
 		for (int n = 0; n < 3; ++n) { auto placed = place(loop, g, "tail" + std::to_string(n)); if (placed) { last = placed->index; } }
@@ -947,7 +955,7 @@ void group_last() {
 		Loop loop(disk);
 		recover(loop);
 		auto s = loop.driver->state(g);
-		check(s && s->last == last + 1, "recovered from a checkpoint plus a tail, last is the tail's end plus the no-op: " + std::to_string(s ? s->last : 0) + " of " + std::to_string(last));
+		check(s && s->last == last, "recovered from a checkpoint plus a tail, last is the tail's end: " + std::to_string(s ? s->last : 0) + " of " + std::to_string(last));
 		auto placed = place(loop, g, "more");
 		check(placed && loop.driver->state(g)->last == placed->index, "last advances after appends on the recovered log");
 	}
@@ -959,7 +967,7 @@ void group_last() {
 		auto call = loop.start(loop.driver->propose(g, "staged"));
 		check(!call->done, "the record waits in a held turn");
 		const auto during = *loop.driver->state(g);
-		check(during.last == before.last + 1 && during.committed == before.committed, "last counts the staged entry, committed does not: " + std::to_string(during.last) + " / " + std::to_string(during.committed));
+		check(during.last == before.last + 2 && during.committed == before.committed, "last counts the staged entries (the lazy no-op and the command), committed does not: " + std::to_string(during.last) + " / " + std::to_string(during.committed));
 		loop.release();
 		check(call->done && !call->error && loop.driver->state(g)->last == during.last, "and last stays once it is written");
 	}
@@ -1059,7 +1067,7 @@ void recover_gate_lone() {
 	check(!error, "accepted at its last entry, it starts: " + what(error));
 	loop.apply(g);
 	auto s = loop.driver->state(g);
-	check(s && s->role == Role::Leader && s->term == term + 1 && s->last == last + 1, "and leads the next term, its no-op after the recovered log");
+	check(s && s->role == Role::Leader && s->term == term + 1 && s->last == last, "and leads the next term lazily, its log the recovered one");
 	auto after = gate::terms(loop.sink, g);
 	after.erase(last + 1);
 	check(after == before, "every recovered entry replays with its original term");
@@ -1158,7 +1166,7 @@ void recover_gate_accepts() {
 		Loop loop(disk);
 		auto error = gate::recover(loop, g, std::move(accept));
 		auto s = loop.driver->state(g);
-		check(!error && s && s->role == Role::Leader && s->term == term + 1 && s->last == last + 1, when + ": starts and leads: " + what(error));
+		check(!error && s && s->role == Role::Leader && s->term == term + 1 && s->last == last, when + ": starts and leads lazily: " + what(error));
 		if (s) { last = s->last; term = s->term; }
 	};
 	auto refuses = [&](std::vector<LogBoundary> accept, const std::string& when) {

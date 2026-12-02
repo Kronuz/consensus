@@ -53,6 +53,18 @@ MUTANTS = {
         "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::Journal::append_footprint(tick.appends[i].encoded_bytes).peak);",
         "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::StorageResources{24 + tick.appends[i].encoded_bytes + 332, 1});",
     ),
+    # A lazy leader's index bound forgets the deferred NoOp: a proposal near exhaustion lands at
+    # maximum - 1 behind it (consensus_test compacted_index_exhaustion).
+    "lazy-index-ignores-noop": ("core.h",
+        "if (last_index() + entries + noop_deferred_ >= maximum - 1 ||",
+        "if (last_index() + entries >= maximum - 1 ||",
+    ),
+    # The staged flush counts the lazy NoOp as a proposal: a depth-1 pipeline holds two
+    # (driver_pipeline_test lone).
+    "staged-counts-noop": ("core.h",
+        "\t\treturn count - noops;\n",
+        "\t\treturn count;\n",
+    ),
     # A lazy leader refuses reads until its first write (lazy_noop_test election).
     "lazy-refuses-reads": ("core.h",
         "\t\treturn noop_deferred_ && (commit == last_index() || log_term(commit + 1) == hard_.term);\n",

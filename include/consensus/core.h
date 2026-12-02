@@ -729,14 +729,15 @@ private:
 		output.emplace_back(Persist{id, std::move(batch)});
 	}
 	// Places the staged proposals at the log's end, in order, each checked as a lone proposal
-	// would be; returns how many the batch carries.
+	// would be; returns how many proposals the batch carries (a lazy leader's NoOp is not one).
 	std::size_t take_staged(StorageBatch& batch, Actions& deferred, Actions& output) {
 		std::vector<Entry> placed;
+		std::size_t noops = 0;
 		for (auto& proposal : staged_) {
 			if (auto refused = proposal_refusal(proposal.command.size(), 0, 0)) { output.emplace_back(Reject{proposal.request, *refused}); continue; }
 			// A lazy leader's NoOp goes ahead of its first accepted command, in the same batch.
 			if (std::exchange(noop_deferred_, false)) {
-				Entry noop{last_index() + 1, hard_.term, EntryKind::NoOp, {}}; entries_.push_back(noop); placed.push_back(std::move(noop));
+				Entry noop{last_index() + 1, hard_.term, EntryKind::NoOp, {}}; entries_.push_back(noop); placed.push_back(std::move(noop)); noops = 1;
 			}
 			Entry entry{last_index() + 1, hard_.term, EntryKind::Command, std::move(proposal.command)};
 			log_bytes_ += entry.payload.size(); entries_.push_back(entry); note_append(entry);
@@ -748,7 +749,7 @@ private:
 		if (hard_ != durable_) { batch.hard = hard_; }
 		const Index first = placed.front().index; const std::size_t count = placed.size();
 		batch.log = LogMutation{first, std::move(placed)};
-		return count;
+		return count - noops;
 	}
 	// Refuses the staged proposals, which no batch carries: the node no longer leads.
 	void drop_staged(RejectReason reason, Actions& output) {
@@ -1134,7 +1135,7 @@ private:
 		auto byte_cap = std::min(limits.log_bytes, retained_.log_bytes);
 		// A deferred NoOp takes its place ahead of the first command, as an elected one would have.
 		const auto charged_entries = entries_.charged_entries() + entries + noop_deferred_, charged_bytes = entries_.charged_bytes() + bytes_before;
-		if (last_index() + entries >= maximum - 1 || limits.control_entries >= entry_cap || charged_entries >= entry_cap - limits.control_entries || charged_bytes > byte_cap || bytes > byte_cap - charged_bytes) {
+		if (last_index() + entries + noop_deferred_ >= maximum - 1 || limits.control_entries >= entry_cap || charged_entries >= entry_cap - limits.control_entries || charged_bytes > byte_cap || bytes > byte_cap - charged_bytes) {
 			return RejectReason::LogFull;
 		}
 		return std::nullopt;

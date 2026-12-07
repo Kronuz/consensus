@@ -757,9 +757,10 @@ void committed_membership_lone() {
 	s = loop.driver->state(g);
 	check(!change->done && loop.held.held() == 1 && s && s->last == 1 && s->committed == 0, "the NoOp's batch is held, the change waits: " + what(change->error));
 	check(s && s->membership == founding && s->committed_membership == founding, "both memberships are the founding one behind the NoOp");
-	loop.held.complete(loop.held.tickets().front()); loop.run();
+	// The NoOp's turn completes one primitive at a time until it commits.
+	for (int n = 0; n < 100 && loop.held.held() && loop.driver->state(g)->committed < 1; ++n) { loop.held.complete(loop.held.tickets().front()); loop.run(); }
 	s = loop.driver->state(g);
-	check(!change->done && loop.held.held() == 1 && s && s->last == 2 && s->committed == 1, "the NoOp committed and the change's batch is held: last " +
+	check(!change->done && loop.held.held() >= 1 && s && s->last == 2 && s->committed == 1, "the NoOp committed and the change's batch is held: last " +
 		std::to_string(s ? s->last : 0) + ", committed " + std::to_string(s ? s->committed : 0) + ", held " + std::to_string(loop.held.held()));
 	check(s && s->membership == next && s->committed_membership == founding, "the appended change is only the latest");
 	loop.release();

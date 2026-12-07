@@ -210,6 +210,7 @@ public:
 			bool started = false;  // a checkpoint restored, or the founding record replayed
 			auto replay = [&](auto sequence, auto bytes) {
 				if (!after_closed.empty() || (!started && sequence > 1)) { after_closed.emplace_back(sequence, std::string(bytes)); return; }
+				if (sequence == 1) { options_founded_ = options_record(bytes); }
 				started = true; recovery.replay(sequence, bytes);
 			};
 			auto restore = [&](const auto& selected, auto& bundle, auto dependencies) {
@@ -227,7 +228,7 @@ public:
 					published_ = Publication{{decoded.state.base_index, decoded.state.base_term}, decoded.application_format, selected.generation};
 					recovery.restore(std::move(decoded.state), decoded.storage_sequence);
 					// A closed record's hard state supersedes the ballot batches it forgot (lazy-noop.md).
-					if (!selected.closed.empty()) { recovery.supersede(selected.sequence, decode_closed_hard(selected.closed)); }
+					if (!selected.closed.empty()) { recovery.supersede(selected.sequence, decode_closed_hard(selected.closed, configuration_)); }
 					restore_application(dependencies[0]); // Build unpublished application state.
 				};
 			auto frontier = store_.recover(replay, restore);
@@ -238,12 +239,15 @@ public:
 				core_ = std::make_unique<Core>(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
 			} else {
 				if (bare(frontier) && !frontier.closed.empty()) {
-					// Closed over the options' own founding record: it is rebuilt from them, the
-					// record's hard state supersedes the batches through it, and those after follow.
+					// Closed over the options' own founding record (its configuration digest matches): it
+					// is rebuilt from them, the record's hard state supersedes the batches through it,
+					// and those after follow.
 					const auto at = frontier.sequence - after_closed.size();
-					if (started || at == 0 || !options_founding()) { throw kronuz::journal::Corruption("a closed record over a founding record the options do not give"); }
-					recovery.replay(1, initial_record());
-					recovery.supersede(at, decode_closed_hard(frontier.closed));
+					if (started || at == 0) { throw kronuz::journal::Corruption("a closed record over a founding record the options do not give"); }
+					const auto hard = decode_closed_hard(frontier.closed, configuration_);
+					options_founded_ = true;
+					recovery.replay(1, encode_initialization(configuration_));
+					recovery.supersede(at, hard);
 					for (const auto& [sequence, bytes] : after_closed) { recovery.replay(sequence, bytes); }
 				} else if (!after_closed.empty()) { throw kronuz::journal::Corruption("storage sequence mismatch"); }
 				log_sequence_ = recovery.log_sequence();
@@ -611,7 +615,7 @@ private:
 			if (!initialization_.empty()) {
 				auto permit = store_.reserve_append(kronuz::journal::AdmissionClass::Control, initialization_.size());
 				if (!permit) { return TurnResult::Pressure; }
-				log_sequence_ = store_.frontier().sequence + 1;
+				log_sequence_ = store_.frontier().sequence + 1; options_founded_ = options_record(initialization_);
 				if (scheduling_.async_appends) {
 					io_job_ = store_.begin_append(std::move(*permit), initialization_); io_dispatched_ = false;
 					return TurnResult::IOPending;
@@ -804,7 +808,7 @@ private:
 		std::string closed;
 		if (frontier.sequence != frontier.base_sequence) {
 			if (!ballot_close_) { return; }
-			closed = encode_closed_hard(core_->durable_hard_state());
+			closed = encode_closed_hard(core_->durable_hard_state(), configuration_);
 		}
 		try { store_.close(closed, close_deferred_ ? Close::deferred : Close::now); store_closed_ = true; }
 		catch (const std::exception& error) { failed_ = true; store_.fence_storage(); terminal_ = Fenced{error.what()}; }
@@ -816,7 +820,7 @@ private:
 	bool closes_over_ballot() const {
 		if (!store_.shared() || fenced() || !store_.accounting() || core_->last_index() != core_->base_index()) { return false; }
 		const auto frontier = store_.frontier();
-		return log_sequence_ <= frontier.base_sequence || (log_sequence_ == 1 && bare(frontier) && options_founding());
+		return log_sequence_ <= frontier.base_sequence || (log_sequence_ == 1 && bare(frontier) && options_founded_);
 	}
 	// A created group's frontier: its first record, a checkpoint record with no checkpoint.
 	static bool bare(const kronuz::journal::Frontier& frontier) noexcept {
@@ -834,15 +838,12 @@ private:
 
 	std::optional<Membership> founding() const { return founding_ ? std::optional<Membership>(*founding_) : std::nullopt; }
 	std::string initial_record() const { return configuration_.voters.empty() ? encode_join(configuration_) : encode_initialization(configuration_, founding()); }
-	// The founding record is the options' own (a voter's, no founding roles or limits), so the
-	// options alone rebuild the state it founds.
-	bool options_founding() const {
-		return !configuration_.voters.empty() && (!founding_ || encode_initialization(configuration_, founding()) == encode_initialization(configuration_));
-	}
+	// A founding record the options alone rebuild: a voter's, with no founding roles or limits.
+	bool options_record(std::string_view record) const { return !configuration_.voters.empty() && record == encode_initialization(configuration_); }
 	RecoveredState initial_state() const {
 		RecoveredState state{configuration_, {}, 0, 0, {}, 0};
 		if (configuration_.voters.empty()) { state.membership = Membership{}; }
-		else if (!options_founding()) { state.membership = *founding_; }
+		else if (founding_ && !options_record(initial_record())) { state.membership = *founding_; }
 		return state;
 	}
 	// The group's largest record, an operating-limit batch or the founding record, must fit one
@@ -1399,6 +1400,7 @@ private:
 	std::unique_ptr<Core> core_;
 	std::string initialization_;
 	std::uint64_t log_sequence_ = 0;  // the last record that changed the log: the founding record or a log batch
+	bool options_founded_ = false;  // the log's founding record is the options' own (options_record): a close may supersede it
 	std::array<std::optional<kronuz::journal::AppendReservation>, 3> pack_;
 	// The staged proposals' batch, sized for all of them, and its commit continuation; the batch persist_ writes.
 	std::optional<kronuz::journal::AppendReservation> staged_permit_, staged_continuation_, persist_permit_;

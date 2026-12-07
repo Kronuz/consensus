@@ -489,7 +489,7 @@ public:
 	}
 	// A group that closes into the host's table commits its record when the close completes
 	// (Close::now) or stages it for Host::commit_closes (Close::deferred); a released one has none.
-	// Closes joined on a group take Close::now if any of them asks for it.
+	// Closes joined on a group take Close::now if any of them asks for it before its Store closes.
 	task::task<void> close(GroupId id, Close mode = Close::now) { return closing(id, false, mode); }
 	// Closes the group as close() does, then deletes what the host keeps of it, closed or released
 	// (Host::delete_group), so a later create starts it empty (docs/DRIVER.md, Leave and rejoin).

@@ -1314,7 +1314,7 @@ struct LazyGroup {
 		std::exception_ptr error;
 		check(loop.close(g, error) && !error && loop.host->status(g) == j::GroupStatus::closed, how + ": closes into the table over its ballot: " + what(error));
 		auto entry = loop.host->entry(g);
-		check(entry && entry->manifest.find(encode_closed_hard(HardState{term, 1, base})) != std::string::npos, how + ": the table record holds the ballot's hard state");
+		check(entry && entry->manifest.find(encode_closed_hard(HardState{term, 1, base}, options({1}).configuration)) != std::string::npos, how + ": the table record holds the ballot's hard state");
 		check(!loop.host->driver(0).holds(g), how + ": the log forgets the ballot batch");
 	}
 };
@@ -1403,7 +1403,7 @@ struct CreatedGroup {
 	void closed(Loop& loop, Term at, const std::string& how) {
 		auto entry = loop.host->entry(g);
 		check(loop.host->status(g) == j::GroupStatus::closed && !loop.host->staged_close(g), how + ": the table holds it closed");
-		check(entry && entry->manifest.find(encode_closed_hard(HardState{at, 1, 0})) != std::string::npos, how + ": the record holds hard state " + std::to_string(at));
+		check(entry && entry->manifest.find(encode_closed_hard(HardState{at, 1, 0}, options({1}).configuration)) != std::string::npos, how + ": the record holds hard state " + std::to_string(at));
 		check(!loop.host->driver(0).holds(g) && loop.host->driver(0).live(g).empty(), how + ": the log forgets its records, the ballot's included");
 		check(loop.host->park(0) == 0 && loop.host->status(g) == j::GroupStatus::closed, how + ": parked: a park finds nothing of it");
 	}
@@ -1535,6 +1535,118 @@ void lazy_created_founding() {
 	check(!error && s && s->role == Role::Leader && s->term == 2 && s->membership == founding, "a new process recovers the founding membership from its record: " + what(error));
 }
 
+// R2's class: a new process whose options name another fixed configuration (identity, cluster,
+// voters, local voter) is refused with `why`, whatever record stands for the group's founding.
+void refused_configurations(fl::filesystem& disk, GroupId g, const std::string& why, const std::string& how) {
+	auto identity = options({1}), cluster = options({1});
+	identity.configuration.configuration[0] = 'X'; cluster.configuration.cluster[0] = 'X';
+	const std::pair<std::string, GroupOptions> others[] = {{"another configuration identity", identity}, {"another cluster", cluster}, {"voters {1, 2}", options({1, 2})}, {"another local voter", options({2}, 2)}};
+	for (const auto& [name, o] : others) {
+		Loop loop(disk);
+		std::exception_ptr error;
+		loop.recover(g, error, o);
+		check(what(error) == why, how + ", " + name + ": refused (" + why + "), not: " + what(error));
+	}
+}
+
+// A3, R1: whether a close supersedes the founding record is read from the record the log holds,
+// not from the options: Driver::recover never hands the Worker its founding. A group founded with
+// limits, released, recovered in a new process, read and closed is released again, its founding
+// record kept, twice; the next process recovers the founding membership (the mutant
+// founding-from-options decides on the options and closes it). Its log record refuses another
+// configuration.
+void lazy_created_founding_recovered() {
+	constexpr GroupId g = 144;
+	fl::filesystem disk;
+	Limits lowered = limits(); lowered.log_entries = 32;
+	const Membership founding{{{1, 1, MemberRole::Voter}}, 2, 0, lowered};
+	std::exception_ptr error;
+	{
+		Loop loop(disk);
+		auto o = options({1}); o.founding = founding;
+		loop.driver->open(g, o);
+		check(loop.settle(loop.driver->create(g, j::Identity{'F', '2'}), error) && !error, "create: " + what(error));
+		check(loop.close(g, error) && !error && loop.host->status(g) != j::GroupStatus::closed, "the creating process releases it: " + what(error));
+	}
+	refused_configurations(disk, g, "stored fixed configuration does not match", "founded with limits");
+	for (Term n = 2; n <= 4; ++n) {
+		Loop loop(disk);
+		const auto how = "process " + std::to_string(n);
+		auto o = options({1});
+		if (n == 2) { o.founding = founding; }  // passed again: the Driver does not hand it to recover
+		loop.recover(g, error, o);
+		auto s = loop.driver->state(g);
+		check(!error && s && s->role == Role::Leader && s->term == n && s->last == 0 && s->membership == founding, how + ": elects " + std::to_string(n) + " lazy with the founding membership: " + what(error));
+		if (n == 4) { break; }
+		auto read = loop.start(loop.driver->read(g)); loop.release();
+		check(read->done && !read->error, how + ": serves a read");
+		check(loop.close(g, error) && !error && loop.host->status(g) != j::GroupStatus::closed && loop.host->driver(0).holds(g), how + ": the close releases it, its records in the log: " + what(error));
+	}
+}
+
+// A2, R1: a created group killed before any close. A new process replays its founding record, the
+// options' own, and its close supersedes it into the table (the mutant founding-ignores-log
+// releases it); the next process elects after that ballot.
+void lazy_created_killed() {
+	CreatedGroup created;
+	std::optional<fl::filesystem> killed;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		killed.emplace(created.disk.snapshot());
+	}
+	std::exception_ptr error;
+	{
+		Loop loop(*killed);
+		created.recovered(loop, created.term + 1, "a new process");
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term + 1, "the recovered group");
+	}
+	Loop loop(*killed);
+	created.recovered(loop, created.term + 2, "the next process");
+}
+
+// R2: a closed created group's record names the fixed configuration it closed under (RFTHARD2),
+// so a new process with another is refused as the founding record refused it, in each state
+// where the record stands for that founding record: closed in the table, reopened and killed (the
+// log's restaged record), and closed again (the mutant closed-configuration-unchecked accepts
+// each). After each, the group recovers with its own options. A checkpointed group's record is
+// refused by its checkpoint first.
+void lazy_created_configuration() {
+	const std::string why = "stored fixed configuration does not match";
+	CreatedGroup created;
+	std::exception_ptr error;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term, "the created group");
+	}
+	refused_configurations(created.disk, CreatedGroup::g, why, "closed in the table");
+	std::optional<fl::filesystem> killed;
+	{
+		Loop loop(created.disk);
+		created.recovered(loop, created.term + 1, "its own options after the refusals");
+		killed.emplace(created.disk.snapshot());
+	}
+	refused_configurations(*killed, CreatedGroup::g, why, "reopened and killed");
+	{
+		Loop loop(*killed);
+		created.recovered(loop, created.term + 2, "its own options after a kill");
+		check(loop.close(CreatedGroup::g, error) && !error, "closes again: " + what(error));
+		created.closed(loop, created.term + 2, "closed again");
+	}
+	refused_configurations(*killed, CreatedGroup::g, why, "closed again");
+	{
+		Loop loop(*killed);
+		created.recovered(loop, created.term + 3, "its own options at the end");
+	}
+	LazyGroup lazy;
+	refused_configurations(lazy.disk, LazyGroup::g, "checkpoint fixed configuration mismatch", "checkpointed and closed");
+	Loop loop(lazy.disk);
+	lazy.lazy(loop, lazy.founded + 1, "the checkpointed group with its own options");
+}
+
 // A1: Driver::close's mode reaches the Store. A close made now (the default) commits the table
 // record; a deferred one stages it until Host::commit_closes, the group open in the table; joined
 // closes take now if any asks for it. Checked over a checkpointed group and a created one.
@@ -1624,6 +1736,9 @@ const std::map<std::string, void (*)()> cases{
 	{"lazy_created_reopen", &lazy_created_reopen},
 	{"lazy_created_reopens", &lazy_created_reopens},
 	{"lazy_created_founding", &lazy_created_founding},
+	{"lazy_created_founding_recovered", &lazy_created_founding_recovered},
+	{"lazy_created_killed", &lazy_created_killed},
+	{"lazy_created_configuration", &lazy_created_configuration},
 	{"close_modes", &close_modes},
 	{"idle_cpu", &idle_cpu},
 	{"created_bytes", &created_bytes},

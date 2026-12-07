@@ -370,16 +370,25 @@ void batch_one() {
 	check(m.core->reopen(*closed), "and matches at two");
 }
 
-// The closed hard state's bytes: round trip, and damage refused.
+// The closed hard state's bytes: round trip, damage refused, and refused under any fixed
+// configuration but the one it was closed under.
 void closed_hard() {
 	HardState h{9, 1, 40};
-	auto bytes = encode_closed_hard(h);
-	check(bytes.size() == 36 && decode_closed_hard(bytes) == h, "RFTHARD1 round-trips in 36 bytes");
+	const auto c = config(1, {1});
+	auto bytes = encode_closed_hard(h, c);
+	check(bytes.size() == 40 && decode_closed_hard(bytes, c) == h, "RFTHARD2 round-trips in 40 bytes");
 	for (std::size_t i = 0; i < bytes.size(); ++i) {
 		auto damaged = bytes; damaged[i] ^= 1;
 		bool refused = false;
-		try { decode_closed_hard(damaged); } catch (const kronuz::journal::Corruption&) { refused = true; }
+		try { decode_closed_hard(damaged, c); } catch (const kronuz::journal::Corruption&) { refused = true; }
 		check(refused, "a damaged byte is refused");
+	}
+	auto other_cluster = c, other_configuration = c, other_voters = config(1, {1, 2}), other_local = config(2, {2});
+	other_cluster.cluster[0] = 'M'; other_configuration.configuration[0] = 'Y';
+	for (const auto& other : {other_cluster, other_configuration, other_voters, other_local, config(1, {})}) {
+		std::string why;
+		try { decode_closed_hard(bytes, other); } catch (const kronuz::journal::Corruption& e) { why = e.what(); }
+		check(why == "stored fixed configuration does not match", "another fixed configuration is refused: " + why);
 	}
 }
 

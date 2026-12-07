@@ -131,7 +131,7 @@ struct Envelope {
 
 class Simulation {
 public:
-	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false) : random_(seed), voters_(voters), membership_changes_(membership), cycling_(membership && voters >= 5 && seed % 12 == 0) {
+	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false) : random_(seed), voters_(voters), membership_changes_(membership), cycling_(membership && voters >= 5 && seed % 6 == 0) {
 		timing_.quiesce = quiesce;
 		// D9: a 2 + witness group, founded with its roles.
 		if (witness && voters == 3) { founding_.members.back().role = MemberRole::Witness; witness_ = true; }
@@ -172,7 +172,7 @@ public:
 			} else if (pick < 707) {
 				if (random_() % 2) { toggle_partition(random_() % 2 ? leader_or(n).id : id); }
 			} else if (pick < 719) {
-				if (membership_changes_) { change_membership(); }
+				if (membership_changes_) { for (int attempts = cycling_ ? 8 : 1; attempts-- > 0;) { change_membership(); } }
 			} else if (pick < 723) {
 				transfer();
 			} else if (pick < 735) {

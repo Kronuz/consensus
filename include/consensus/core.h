@@ -827,8 +827,8 @@ private:
 	// index holds every committed entry, committed; and the NoOp fits beside a write in one batch.
 	bool defers_noop(Index commit, Index last) const { return lone_voter() && commit == last && retained_.batch_entries >= 2; }
 	void handle(Tick tick, Actions& output) {
-		if (tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
-		// A Tick earlier than a frame stepped since still drives, at the Core's clock.
+		if ((!held_ && tick.now < now_) || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
+		// With read leases a Tick earlier than a frame stepped since still drives, at the Core's clock.
 		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay;
 		if (started_ && !busy()) { drive(output, true); }
 		if (!busy() && !staged_.empty()) { persist(StorageBatch{}, {}, output); }  // after drive's sends

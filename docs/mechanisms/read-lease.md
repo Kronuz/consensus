@@ -62,8 +62,8 @@ request's `start`.
 Consensus reads no clock. The host gives the Core its time: `Tick::now`, and `Receive::at`, the
 host's clock read after the frame was decoded (the Driver stamps a frame without one at its
 receipt from its Scheduler's clock; `PeerOptions::clock` stamps at the reader). The Core steps
-every input at `max(now, its time)`, so a Tick earlier than a frame stepped since still drives
-heartbeats, CheckQuorum and elections.
+every input at `max(now, its time)`; with a lease a Tick earlier than a frame stepped since still
+drives heartbeats, CheckQuorum and elections (without one it is dropped).
 
 The clock must be monotonic and count system suspend, with a rate within `rho` of real time:
 

@@ -21,6 +21,8 @@ CASES = {
     "start-guard-dropped": ("guards", (C, "\t\tif (held_) { leader_contact_ = now_; }\n", "")),
     # A frame steps at the clock of the last Tick, not at its receipt.
     "frame-at-stale-tick": ("guards", (C, "\t\tnow_ = std::max(now_, receive.at);\n", "")),
+    # A Tick earlier than a frame stepped since is dropped: the leader stops heartbeating.
+    "earlier-tick-dropped": ("guards", (C, "if ((!held_ && tick.now < now_) ||", "if ((tick.now < now_) ||")),
     # A leader that leaves leadership keeps no guard.
     "leaving-unguarded": ("guards", (C, "\t\tif (held_ && role_ == Role::Leader) { leader_contact_ = now_; }", "")),
     # A TimeoutNow leaves before the leases granted end.

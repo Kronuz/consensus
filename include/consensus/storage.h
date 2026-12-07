@@ -133,6 +133,34 @@ inline std::string encode_storage_batch(const StorageBatch& batch) {
 	return result;
 }
 
+// The closed hard state a shared group's close writes into the journal's record when that
+// record supersedes the ballot batches after the checkpoint (docs/mechanisms/lazy-noop.md):
+// RFTHARD1, term, vote (0 for none), commit, CRC32C; 36 bytes, within Journal::maximum_closed.
+namespace storage_detail {
+constexpr std::uint64_t closed_hard_magic = 0x3144524148544652ull;
+constexpr std::size_t closed_hard_size = 36;
+} // namespace storage_detail
+inline std::string encode_closed_hard(const HardState& hard) {
+	using namespace storage_detail;
+	std::string result;
+	put64(result, closed_hard_magic); put64(result, hard.term); put64(result, hard.voted_for.value_or(0)); put64(result, hard.commit_index);
+	put32(result, kronuz::journal::crc32c(result));
+	return result;
+}
+// Throws kronuz::journal::Corruption for damaged bytes.
+inline HardState decode_closed_hard(std::string_view bytes) {
+	using namespace storage_detail;
+	if (bytes.size() != closed_hard_size) { throw Corruption("closed hard state length"); }
+	auto tail = bytes.substr(closed_hard_size - 4);
+	if (get32(tail) != kronuz::journal::crc32c(bytes.substr(0, closed_hard_size - 4))) { throw Corruption("closed hard state checksum"); }
+	if (get64(bytes) != closed_hard_magic) { throw Corruption("closed hard state magic"); }
+	HardState hard; hard.term = get64(bytes);
+	if (auto vote = get64(bytes)) { hard.voted_for = vote; }
+	hard.commit_index = get64(bytes);
+	if (hard.term == 0 && hard.voted_for) { throw Corruption("closed hard state ballot"); }
+	return hard;
+}
+
 // Replay into unpublished state. Call finish only after Journal::recover has
 // successfully returned the exact verified storage sequence.
 class Recovery {
@@ -181,11 +209,33 @@ public:
 		if (finished_ || failed_) { throw std::logic_error("recovery unavailable"); }
 		try {
 			if (sequence_ == std::numeric_limits<std::uint64_t>::max() || sequence != sequence_ + 1) { throw Corruption("storage sequence mismatch"); }
-			if (sequence == 1) { initialization(bytes); }
-			else { apply(decode(bytes)); }
+			if (sequence == 1) { initialization(bytes); log_sequence_ = sequence; }
+			else if (apply(decode(bytes))) { log_sequence_ = sequence; }
 			sequence_ = sequence;
 		} catch (...) { failed_ = true; throw; }
 	}
+	// After restore: the record's closed hard state, which supersedes the batches between the
+	// checkpoint and `sequence` (they held only hard state). Recovery takes the later of the
+	// bundle's and the record's: the higher term; at equal terms, the record's vote.
+	void supersede(std::uint64_t sequence, const HardState& closed) {
+		using namespace storage_detail;
+		if (finished_ || failed_ || sequence_ == 0) { throw std::logic_error("supersede before restore"); }
+		try {
+			if (sequence < sequence_) { throw Corruption("closed record before its checkpoint"); }
+			auto& hard = state_.hard;
+			HardState merged = closed.term > hard.term ? closed : hard;
+			if (closed.term == hard.term && closed.voted_for) {
+				if (hard.voted_for && hard.voted_for != closed.voted_for) { throw Corruption("closed hard state votes twice in a term"); }
+				merged.voted_for = closed.voted_for;
+			}
+			merged.commit_index = std::max(hard.commit_index, closed.commit_index);
+			if (merged.commit_index > state_.base_index + state_.entries.size() || (merged.voted_for && *merged.voted_for == 0)) { throw Corruption("invalid closed hard state"); }
+			hard = merged; sequence_ = sequence;
+		} catch (...) { failed_ = true; throw; }
+	}
+	// The sequence of the last replayed record that changed the log (the founding record or a
+	// batch with a log mutation); 0 for none. A close supersedes only hard-state batches above it.
+	std::uint64_t log_sequence() const noexcept { return log_sequence_; }
 	RecoveredState finish(std::uint64_t verified_sequence) {
 		if (failed_ || finished_ || sequence_ == 0 || verified_sequence != sequence_) { throw std::logic_error("recovery has no verified initialized frontier"); }
 		finished_ = true; return std::move(state_);
@@ -292,7 +342,8 @@ private:
 			throw Corruption("invalid durable hard-state transition");
 		}
 	}
-	void apply(StorageBatch batch) {
+	// Whether the batch changed the log.
+	bool apply(StorageBatch batch) {
 		using storage_detail::Corruption;
 		auto hard = batch.hard.value_or(state_.hard);
 		validate_hard(hard);
@@ -321,13 +372,14 @@ private:
 			for (auto& entry : batch.log->entries) { state_.entries.push_back(std::move(entry)); }
 		}
 		state_.hard = hard; bytes_ = new_bytes;
+		return batch.log.has_value();
 	}
 
 	FixedConfiguration expected_;
 	Limits limits_;
 	RetainedStatePolicy retained_;
 	RecoveredState state_;
-	std::uint64_t sequence_ = 0;
+	std::uint64_t sequence_ = 0, log_sequence_ = 0;
 	std::size_t bytes_ = 0;
 	bool failed_ = false, finished_ = false;
 };

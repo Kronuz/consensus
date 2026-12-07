@@ -233,6 +233,9 @@ public:
 		return snapshot_active(peer, key) && found->second.snapshot->phase == SnapshotPhase::Sending;
 	}
 	bool busy() const noexcept { return pending_.has_value() || install_; }
+	// A lazy leader's NoOp, not yet in the log: placed ahead of its first write
+	// (docs/mechanisms/lazy-noop.md).
+	bool noop_deferred() const noexcept { return noop_deferred_; }
 	// Pipelined proposals (docs/DRIVER.md): those accepted and not yet placed, staged or in the
 	// batch persisting, at most Flow::pipeline; the staged ones and their command bytes.
 	std::size_t proposals_in_flight() const noexcept { return staged_.size() + (pending_ ? pending_->proposals : 0); }
@@ -244,7 +247,7 @@ public:
 	// While a persistence is out, only a proposal the batch would place, and only above depth 1:
 	// depth 1 persists each proposal alone once Core is idle; any other waits.
 	bool takes(std::size_t bytes) const noexcept {
-		if (install_ || proposals_in_flight() >= flow_.pipeline || staged_.size() >= retained_.batch_entries) { return false; }
+		if (install_ || proposals_in_flight() >= flow_.pipeline || staged_.size() + noop_deferred_ >= retained_.batch_entries) { return false; }
 		if (busy() && (flow_.pipeline == 1 || proposal_refusal(bytes, staged_.size(), staged_bytes_))) { return false; }
 		if (staged_.empty()) { return true; }
 		const auto cap = std::min<std::uint64_t>({flow_.window_bytes, retained_.batch_bytes, flow_.frame_bytes ? flow_.frame_bytes : frame_floor});
@@ -339,6 +342,8 @@ public:
 		if (auto why = closed_detail::invalid(closed, configuration_.local)) { throw std::invalid_argument(why); }
 		if (closed.hard != durable_ || closed.last != LogBoundary{last_index(), log_term(last_index())} ||
 			closed.membership != membership() || closed.membership_index != membership_index()) { return false; }
+		// A leader with no entry of its term resumes lazy only under condition (1).
+		if (closed.leader == configuration_.local && closed.last.term != closed.hard.term && !defers_noop(closed.hard.commit_index, closed.last.index)) { return false; }
 		resume_ = closed.leader; term_record_ = true;
 		return true;
 	}
@@ -699,6 +704,7 @@ private:
 		release_snapshots(SnapshotReleaseReason::LeadershipLost, deferred);
 		drop_staged(RejectReason::NotLeader, deferred);
 		role_ = Role::Follower; leader_ = leader; peers_.clear(); grants_.clear(); prevote_ = 0; prevotes_.clear(); answered_.clear(); transfer_.reset(); resting_ = false;
+		noop_deferred_ = false;
 		for (const auto& read : reads_) { refuse(read, ReadIndexReply::NotLeader, deferred); }
 		reads_.clear(); reset_election();
 		// A forwarded read stands only while its term and leader do.
@@ -723,11 +729,16 @@ private:
 		output.emplace_back(Persist{id, std::move(batch)});
 	}
 	// Places the staged proposals at the log's end, in order, each checked as a lone proposal
-	// would be; returns how many the batch carries.
+	// would be; returns how many proposals the batch carries (a lazy leader's NoOp is not one).
 	std::size_t take_staged(StorageBatch& batch, Actions& deferred, Actions& output) {
 		std::vector<Entry> placed;
+		std::size_t noops = 0;
 		for (auto& proposal : staged_) {
 			if (auto refused = proposal_refusal(proposal.command.size(), 0, 0)) { output.emplace_back(Reject{proposal.request, *refused}); continue; }
+			// A lazy leader's NoOp goes ahead of its first accepted command, in the same batch.
+			if (std::exchange(noop_deferred_, false)) {
+				Entry noop{last_index() + 1, hard_.term, EntryKind::NoOp, {}}; entries_.push_back(noop); placed.push_back(std::move(noop)); noops = 1;
+			}
 			Entry entry{last_index() + 1, hard_.term, EntryKind::Command, std::move(proposal.command)};
 			log_bytes_ += entry.payload.size(); entries_.push_back(entry); note_append(entry);
 			deferred.emplace_back(ProposalPlaced{proposal.request, hard_.term, entry.index});
@@ -738,7 +749,7 @@ private:
 		if (hard_ != durable_) { batch.hard = hard_; }
 		const Index first = placed.front().index; const std::size_t count = placed.size();
 		batch.log = LogMutation{first, std::move(placed)};
-		return count;
+		return count - noops;
 	}
 	// Refuses the staged proposals, which no batch carries: the node no longer leads.
 	void drop_staged(RejectReason reason, Actions& output) {
@@ -749,7 +760,7 @@ private:
 		if (started_) { return; }
 		started_ = true; start_ = start.nonce; reset_election();
 		// A reopen resumes its closed term: as its leader, or following the leader it knew.
-		if (resume_ == configuration_.local) { lead(); output.emplace_back(RoleChanged{role_, hard_.term, leader_}); }
+		if (resume_ == configuration_.local) { lead(); noop_deferred_ = log_term(last_index()) != hard_.term; output.emplace_back(RoleChanged{role_, hard_.term, leader_}); }
 		else if (resume_) { follower(resume_, output); leader_contact_ = now_; }
 		// X5: the only voter, with no witness, needs nobody's vote: its election is due at once,
 		// so the next Tick campaigns at the same clock and its admission funds the ballot.
@@ -760,6 +771,9 @@ private:
 		auto self = find_member(membership(), configuration_.local);
 		return self && self->role == MemberRole::Voter && voter_count(membership()) == 1;
 	}
+	// Condition (1) (docs/mechanisms/lazy-noop.md): the lone voter whose durable commit is its last
+	// index holds every committed entry, committed; and the NoOp fits beside a write in one batch.
+	bool defers_noop(Index commit, Index last) const { return lone_voter() && commit == last && retained_.batch_entries >= 2; }
 	void handle(Tick tick, Actions& output) {
 		if (tick.now < now_ || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
 		now_ = tick.now; election_delay_ = tick.election_delay;
@@ -1000,8 +1014,12 @@ private:
 		const auto& current = membership();
 		// D3: (a) the leader committed an entry of its term; (b) no configuration above the
 		// commit index; (c) a promoted learner has matched the commit index.
+		// A lazy leader appends its deferred NoOp, and the change passes once it commits.
 		if (durable_.commit_index == 0 || log_term(durable_.commit_index) != hard_.term ||
-			(!configs_.empty() && configs_.rbegin()->first > durable_.commit_index)) { reject(RejectReason::NotReady); return; }
+			(!configs_.empty() && configs_.rbegin()->first > durable_.commit_index)) {
+			if (noop_deferred_ && !append_noop({}, output)) { reject(RejectReason::LogFull); return; }
+			reject(RejectReason::NotReady); return;
+		}
 		try {
 			validate_change(current, change.next, limits_in_force());
 		} catch (const std::invalid_argument&) {
@@ -1118,8 +1136,9 @@ private:
 		// A lowered retained-log limit blocks proposals until checkpoints bring usage under it.
 		auto entry_cap = std::min(limits.log_entries, retained_.log_entries);
 		auto byte_cap = std::min(limits.log_bytes, retained_.log_bytes);
-		const auto charged_entries = entries_.charged_entries() + entries, charged_bytes = entries_.charged_bytes() + bytes_before;
-		if (last_index() + entries >= maximum - 1 || limits.control_entries >= entry_cap || charged_entries >= entry_cap - limits.control_entries || charged_bytes > byte_cap || bytes > byte_cap - charged_bytes) {
+		// A deferred NoOp takes its place ahead of the first command, as an elected one would have.
+		const auto charged_entries = entries_.charged_entries() + entries + noop_deferred_, charged_bytes = entries_.charged_bytes() + bytes_before;
+		if (last_index() + entries + noop_deferred_ >= maximum - 1 || limits.control_entries >= entry_cap || charged_entries >= entry_cap - limits.control_entries || charged_bytes > byte_cap || bytes > byte_cap - charged_bytes) {
 			return RejectReason::LogFull;
 		}
 		return std::nullopt;
@@ -1133,10 +1152,11 @@ private:
 		}
 		admit_read(PendingRead{read.request, 0, hard_.term, durable_.commit_index, {configuration_.local}}, output);
 	}
-	// A leader's read, local or forwarded: refused before an entry of its term commits and at
-	// limits.reads; else confirmed by a probe sent after its admission.
+	// A leader's read, local or forwarded: refused before an entry of its term commits (a lazy
+	// leader's while an earlier-term entry sits above its commit) and at limits.reads; else
+	// confirmed by a probe sent after its admission.
 	void admit_read(PendingRead read, Actions& output) {
-		if (durable_.commit_index == 0 || log_term(durable_.commit_index) != hard_.term) { refuse(read, ReadIndexReply::NotReady, output); return; }
+		if (!reads_at_commit()) { refuse(read, ReadIndexReply::NotReady, output); return; }
 		if (reads_.size() >= limits_in_force().reads) { refuse(read, ReadIndexReply::Busy, output); return; }
 		read.probe = token();
 		reads_.push_back(std::move(read));  // counted while a voter
@@ -1147,6 +1167,23 @@ private:
 			if (peer.flights.empty() && needed) { replicate(id, peer, output, needed); }
 		}
 		ready_reads(output);
+	}
+	// The commit index answers a read: an entry of the leader's term is committed, or the leader
+	// is lazy (condition (1) held at its election) and its commit is its last index.
+	bool reads_at_commit() const {
+		const auto commit = durable_.commit_index;
+		if (commit != 0 && log_term(commit) == hard_.term) { return true; }
+		return noop_deferred_ && commit == last_index();
+	}
+	// The host's request for the deferred NoOp (lazy-noop.md): placed like a proposal; Current
+	// once the term has its entry.
+	void handle(AppendNoOp request, Actions& output) {
+		auto reject = [&](RejectReason reason) { output.emplace_back(Reject{request.request, reason}); };
+		if (busy()) { reject(RejectReason::Busy); return; }
+		if (!started_ || role_ != Role::Leader || witness_self()) { reject(RejectReason::NotLeader); return; }
+		if (!noop_deferred_) { reject(RejectReason::Current); return; }
+		Actions deferred; deferred.emplace_back(ProposalPlaced{request.request, hard_.term, last_index() + 1});
+		if (!append_noop(std::move(deferred), output)) { reject(RejectReason::LogFull); }
 	}
 	// A follower's read goes to its leader (docs/mechanisms/follower-read.md); a host that
 	// gave no start nonce keeps the follower's reads refused.
@@ -1599,9 +1636,20 @@ private:
 			follower(0, output); return; // Control reserve exhausted: fail closed.
 		}
 		lead();
-		Entry noop{last_index() + 1, hard_.term, EntryKind::NoOp, {}}; entries_.push_back(noop);
+		// Condition (1): it leads at once, NoOp deferred.
+		if (defers_noop(durable_.commit_index, last_index())) {
+			noop_deferred_ = true; output.emplace_back(RoleChanged{role_, hard_.term, leader_}); return;
+		}
 		Actions deferred; deferred.emplace_back(RoleChanged{role_, hard_.term, leader_});
+		append_noop(std::move(deferred), output);
+	}
+	// The term's NoOp, in a batch of its own; false, appending nothing, with no room for it.
+	bool append_noop(Actions deferred, Actions& output) {
+		if (last_index() >= maximum - 1 || entries_.charged_entries() >= std::min(limits_in_force().log_entries, retained_.log_entries)) { return false; }
+		noop_deferred_ = false;
+		Entry noop{last_index() + 1, hard_.term, EntryKind::NoOp, {}}; entries_.push_back(noop);
 		persist(StorageBatch{std::nullopt, LogMutation{noop.index, {noop}}}, std::move(deferred), output);
+		return true;
 	}
 	// Leads this term from now: every replica from the next index, CheckQuorum's window afresh,
 	// a heartbeat due at once.
@@ -1743,6 +1791,7 @@ private:
 	bool timed_out_ = false;  // acted on a TimeoutNow; campaigns once durable
 	bool handed_off_ = false;  // a self-removing leader tried its transfer
 	bool term_record_ = false;  // a reopen's first batch carries the hard state
+	bool noop_deferred_ = false;  // a lazy leader: no entry of its term yet (lazy-noop.md)
 	bool resting_ = false;  // quiescence: at rest, its timers stopped
 	std::unique_ptr<FrozenCheckpoint> captured_;  // rare state off the idle object: a checkpoint's capture
 	std::shared_ptr<CaptureOwner> capture_owner_ = std::make_shared<CaptureOwner>(CaptureOwner{this});

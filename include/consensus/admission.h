@@ -110,6 +110,9 @@ inline EventAdmissionPlan plan_event(const Event& event, bool busy, Limits limit
 				add(AdmissionClass::Control, storage_batch_size(true, true, 1, encode_membership(value.next).size()));
 				add(AdmissionClass::Control, hard);
 			}
+		} else if constexpr (std::is_same_v<T, AppendNoOp>) {
+			// A lazy leader's deferred NoOp, then its commit continuation.
+			if (!busy) { add(AdmissionClass::Control, noop); add(AdmissionClass::Control, hard); }
 		} else if constexpr (std::is_same_v<T, Start> || std::is_same_v<T, Read> || std::is_same_v<T, Repair> || std::is_same_v<T, TransferLeadership> || std::is_same_v<T, PeerLimits> ||
 			std::is_same_v<T, Wake> || std::is_same_v<T, LeaderGone> || std::is_same_v<T, RequestInstall>) {
 			// These events emit no persistence action.

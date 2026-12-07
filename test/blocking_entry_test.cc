@@ -141,6 +141,7 @@ void stalled_with_heartbeat() {
 	h.create();
 	h.run([](Entry& e) -> task::task<void> {
 		Membership next; next.members = {{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Learner}}; next.next_incarnation = 3;
+		co_await e.driver->committed(g, co_await e.driver->append_noop(g));  // a lazy leader's change needs its term's entry
 		co_await e.driver->committed(g, co_await e.driver->change_membership(g, next));
 	}(h));
 	auto leading = h.driver->state(g);

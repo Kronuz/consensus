@@ -42,6 +42,11 @@ template <class F> bool throws(F&& function) { try { function(); return false; }
 // The tests run on a compact timing profile; the library default is Track C's R4 profile.
 constexpr Timing compact{20, 40, 100, 200, 60000};
 FixedConfiguration configuration() { FixedConfiguration result; result.local = 1; result.voters = {1}; result.cluster[0] = 'C'; result.configuration[0] = 'V'; return result; }
+// A lone voter elects itself lazily (docs/mechanisms/lazy-noop.md); a fixture that needs an entry
+// of the term asks its leader for the NoOp once.
+void request_noop(Worker& worker, bool& asked) {
+	if (!asked && worker.role() == Role::Leader) { asked = worker.try_submit(AppendNoOp{0x6e6f6f70}) == SubmitResult::Accepted; }
+}
 Limits limits() { Limits result; result.command_bytes = 1024; result.rpc_bytes = 2048; result.log_bytes = 4096; result.log_entries = 32; result.control_entries = 4; result.rpc_entries = 4; return result; }
 kronuz::journal::AdmissionLimits admission() { return {{4000, 100}, {2000, 3}, {1000, 4}, 5, 3}; }
 class FaultIO final : public kronuz::journal::IO {
@@ -145,7 +150,8 @@ void terminal_checkpoint_originals() {
    };
    for (unsigned turn = 0; turn < 500 && !worker.ready(); ++turn) { pump(); }
    worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
-   for (unsigned turn = 0; turn < 500 && worker.applied_index() < 1; ++turn) { pump(); }
+   bool asked = false;
+   for (unsigned turn = 0; turn < 500 && worker.applied_index() < 1; ++turn) { request_noop(worker, asked); pump(); }
    auto checkpoint = worker.reserve_checkpoint(16); check(bool(checkpoint), "terminal checkpoint owns replacement capacity");
    if (!checkpoint) { continue; }
    worker.attach_capture(*checkpoint, {70, 1, worker.term()}); worker.offer_application_chunk(*checkpoint, "image", true);
@@ -285,11 +291,12 @@ void completion_appends() {
 					worker.applied({batch->entries.back().index});
 				}
 			}
-			if (!proposed && worker.role() == Role::Leader && worker.committed() >= 1) {
+			if (!proposed && worker.role() == Role::Leader) {
 				proposed = worker.try_submit(Propose{11, "completion-command"}) == SubmitResult::Accepted;
 			}
 		}
-		check(proposed && durable_jobs >= 5 && commands == std::vector<std::string>{"completion-command"} && !worker.fenced(), "election and command application require their complete durable append chain");
+		// The ballot, the lazy NoOp with the command, and the commit (docs/mechanisms/lazy-noop.md).
+		check(proposed && durable_jobs >= 3 && commands == std::vector<std::string>{"completion-command"} && !worker.fenced(), "election and command application require their complete durable append chain");
 	}
 }
 void completion_storage() {
@@ -308,7 +315,8 @@ void completion_storage() {
 		for (unsigned turn = 0; turn < 500 && !worker.ready(); ++turn) { pump(); }
 		check(worker.ready(), "full completion profile initializes through owned IO");
 		worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
-		for (unsigned turn = 0; turn < 500 && worker.applied_index() < 1; ++turn) { pump(); }
+		bool asked = false;
+		for (unsigned turn = 0; turn < 500 && worker.applied_index() < 1; ++turn) { request_noop(worker, asked); pump(); }
 		check(worker.role() == Role::Leader && worker.applied_index() == 1, "full completion profile elects and applies its durable barrier");
 		auto id = worker.reserve_checkpoint(16); check(bool(id), "full completion checkpoint reserves capacity"); if (!id) { continue; }
 		worker.attach_capture(*id, {70, 1, worker.term()}); worker.offer_application_chunk(*id, "image", true);
@@ -402,16 +410,21 @@ void real_worker() {
 				}
 			}
 		};
+		bool asked = false;
 		for (unsigned turn = 0; turn < 100 && worker.committed() < 1; ++turn) {
+			request_noop(worker, asked);
 			if (worker.run_one({100, 100}) == TurnResult::Maintenance) { ++maintenance; } drain();
 		}
-		check(worker.role() == Role::Leader && worker.committed() == 1 && worker.applied_index() == 0 && !worker.fenced(), "three-write election completes through real durable storage");
+		check(worker.role() == Role::Leader && worker.committed() == 1 && worker.applied_index() == 0 && !worker.fenced(), "the election and the requested NoOp complete through real durable storage");
 		// Drain due maintenance before exercising denied pre-event admission.
 		while (worker.try_submit(Read{1}) == SubmitResult::Busy) { worker.run_one({100, 100}); drain(); }
 		drain();
 		auto before = worker.accounting()->used;
 		auto proposal = worker.try_submit(Propose{2, std::string(1024, 'x')});
-		if (proposal == SubmitResult::Busy) { worker.run_one({100, 100}); proposal = worker.try_submit(Propose{2, std::string(1024, 'x')}); }
+		for (unsigned turn = 0; turn < 10 && proposal == SubmitResult::Busy; ++turn) {  // a maintenance turn falls due
+			worker.run_one({100, 100}); drain(); before = worker.accounting()->used;
+			proposal = worker.try_submit(Propose{2, std::string(1024, 'x')});
+		}
 		check(proposal == SubmitResult::Pressure && worker.term() == 1 && worker.committed() == 1 && worker.accounting()->used == before, "denied pre-event reservation leaves durable and Core state unchanged");
 		Event retained_pressure = Propose{2, std::string(1024, 'p')};
 		auto pressure_data = std::get<Propose>(retained_pressure).command.data();
@@ -483,10 +496,15 @@ void failures_and_multi_action_output() {
 		}
 		check(worker.run_one({100, 100}) == TurnResult::Stored && worker.run_one({100, 100}) == TurnResult::Completed, "worker establishes candidate output through matching durable completion");
 		if (inject) {
+			// A lone voter elects itself lazily (docs/mechanisms/lazy-noop.md): a change on it answers
+			// NotReady at once, occupying output, and appends the NoOp, whose sync fails.
+			worker.take_actions();
+			Membership next = *worker.membership(); next.members.push_back({2, next.next_incarnation, MemberRole::Learner}); ++next.next_incarnation;
+			check(worker.try_submit(ChangeMembership{7, next}) == SubmitResult::Accepted, "a change on the lazy leader is admitted");
 			io.fail_sync = true;
 			check(worker.run_one({100, 100}) == TurnResult::Fenced && worker.role() == Role::Fenced && !worker.ready(), "storage failure fences Core and Store while output is occupied");
 			auto retained = worker.take_actions(); auto terminal = worker.take_actions();
-			check(retained.size() == 1 && std::holds_alternative<RoleChanged>(retained[0]) && terminal.size() == 1 && std::holds_alternative<Fenced>(terminal[0]), "terminal notice survives behind retained output without overwrite");
+			check(retained.size() == 1 && std::holds_alternative<Reject>(retained[0]) && terminal.size() == 1 && std::holds_alternative<Fenced>(terminal[0]), "terminal notice survives behind retained output without overwrite");
 			check(worker.take_actions().empty() && worker.accounting()->tainted, "terminal notice drains exactly once and uncertain accounting stays fenced");
 		} else {
 			check(worker.try_submit(Read{1}) == SubmitResult::Busy && worker.run_one({100, 100}) == TurnResult::Blocked, "multi-action output blocks protocol steps under pressure");
@@ -511,8 +529,9 @@ void interrupted_initialization() {
 		for (unsigned turn = 0; turn < 10 && !worker.ready(); ++turn) { worker.run_one({100, 100}); }
 		check(worker.ready() && worker.try_submit(Start{}) == SubmitResult::Accepted, "verified empty bootstrap resumes typed initialization after restart");
 		worker.try_submit(Tick{100, 100});
-		Index delivered = 0;
+		Index delivered = 0; bool asked = false;
 		for (unsigned turn = 0; turn < 30 && !delivered; ++turn) {
+			request_noop(worker, asked);
 			worker.run_one({100, 100});
 			for (const auto& action : worker.take_actions()) { if (auto batch = std::get_if<Committed>(&action)) { delivered = batch->entries.back().index; } }
 		}
@@ -668,7 +687,9 @@ void start_single(Worker& worker, char storage) {
 	kronuz::journal::Identity identity{}; identity[0] = storage; worker.create(identity);
 	for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({100, 100}); }
 	worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
+	bool asked = false;
 	for (unsigned turn = 0; turn < 100 && worker.applied_index() < 1; ++turn) {
+		request_noop(worker, asked);
 		worker.run_one({100, 100});
 		for (const auto& action : worker.take_actions()) { if (auto batch = std::get_if<Committed>(&action)) { worker.applied({batch->entries.back().index}); } }
 	}
@@ -1872,7 +1893,8 @@ void checkpoint_format_recovery() {
 			kronuz::journal::Identity identity{}; identity[0] = 'f'; worker.create(identity);
 			for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); } worker.try_submit(Start{}); worker.take_actions();
 			auto pump = [&] { worker.run_one({100, 100}); for (const auto& action : worker.take_actions()) { if (auto committed = std::get_if<Committed>(&action)) { worker.applied({committed->entries.back().index}); } } };
-			for (unsigned turn = 0; turn < 100 && worker.applied_index() != 1; ++turn) { pump(); }
+			bool asked = false;
+			for (unsigned turn = 0; turn < 100 && worker.applied_index() != 1; ++turn) { request_noop(worker, asked); pump(); }
 			auto id = worker.reserve_checkpoint(5); if (!id) { check(false, "format fixture reserves local capture"); continue; }
 			worker.attach_capture(*id, {1, 1, worker.term()}); worker.offer_application_chunk(*id, "image", true);
 			for (unsigned turn = 0; turn < 100 && worker.base_index() != 1; ++turn) { pump(); }
@@ -2387,8 +2409,25 @@ void batch_turn_room() {
 	check(attempt(4096, merging) == refusal, "follower batching past the turn room is refused");
 }
 
+// A4: the continuation pack the control pool must fund is a campaigning Tick's three appends
+// (ballot 34, NoOp 43 and commit 34 bytes) at journal's append footprint, 24 + n + 336 bytes since
+// journal:015acdb (an owned manifest's bound, 4 bytes over the 332 before journal-clean-close).
+// With these limits an rpc_entries append (130 bytes, a 490-byte peak) stays below the sum.
+void continuation_pack_size() {
+	const auto pack = Worker::continuation_pack(limits(), {});
+	check(pack == kronuz::journal::StorageResources{3 * 24 + 34 + 43 + 34 + 3 * 336, 3} && pack.logical_bytes == 1191,
+		"the continuation pack is 1191 bytes in 3 entries, not " + std::to_string(pack.logical_bytes) + " in " + std::to_string(pack.entries));
+	SnapshotFixture::Directory directory("continuation-pack"); auto io = std::make_shared<FaultIO>(directory.path);
+	auto fits = [&](kronuz::journal::StorageResources pool) {
+		auto quota = admission(); quota.control_pool = pool;
+		return !throws([&] { Worker w(io, SnapshotFixture::fixed(), quota, limits(), compact, {4, 1}); });
+	};
+	check(fits({1191, 3}) && !fits({1190, 3}) && !fits({1191, 2}), "validate_configuration funds exactly that pack: 1191 bytes and 3 entries, not one less");
+}
+
 int main(int argc, char** argv) {
 	try {
+		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--turn-room") { batch_turn_room(); std::cout << checks << " turn room checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--retained-regressions") { founding_and_join_records(); retained_checkpoint_funding(); std::cout << checks << " retained Worker checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--terminal-regressions") { terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); std::cout << checks << " terminal checks, " << failures << " failures\n"; return failures ? 1 : 0; }
@@ -2399,7 +2438,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--transfer-benchmark") { std::ofstream(std::filesystem::current_path() / ".scratch" / "snapshot-transfer-benchmark.csv") << "image_bytes,wall_s,cpu_s,wire_bytes,retained_frame_bytes,payload_buffer_capacity,process_maxrss_native,sender_payload_reads,receiver_payload_reads\n"; binary_transfer_integration(1048576, 0, true); binary_transfer_integration(67108864, 0, true); std::cout << checks << " benchmark checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		batch_turn_room(); follower_batching();
-		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
+		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); continuation_pack_size(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
 		for (unsigned mode : {1u, 2u, 3u, 5u}) { binary_transfer_integration(65553, mode); }
 		windowed_snapshot_transfer();
 		owned_snapshot_sources(); snapshot_reception_and_validation(); snapshot_policy_and_rejection(); snapshot_cancellation_phases(); snapshot_read_faults(); snapshot_restart_cleanup(); snapshot_protocol_progress(); snapshot_installation(); snapshot_rejection_branches(); snapshot_old_application(); snapshot_install_reopening(); snapshot_install_admission(); snapshot_publication_faults(); maintenance_preserves_protocol_timers(); real_worker(); partial_control_pack(); failures_and_multi_action_output(); interrupted_initialization(); checkpoint_crash_and_progress(); preparation_preserves_protocol_timers(); checkpoint_cancellation_and_completion(); checkpoint_faults(); worker_repair(); } catch (const std::exception& error) { check(false, error.what()); }

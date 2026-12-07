@@ -59,7 +59,10 @@ A frame is a 4-byte little-endian length and its bytes. The reader hands each fr
 connection's handler synchronously, viewing the connection's own buffer, and never waits on a
 shared budget. A zero-length frame is the keepalive: a connection that sent nothing for
 `keepalive` (1 s) sends one, once per connection, whatever groups use it. A connection that
-received nothing for `dead_after` (5 s) ends `dead`; one stuck writing ends `failed`. Each
+received nothing for `dead_after` (5 s) ends `dead`; one stuck writing ends `failed`. A peer
+whose loop the kernel holds in a send (macOS's `sosend`, host-transport.md, Bulk loops) sends
+nothing either, and the late rule extends only that peer's own deadlines, so a hold as long as
+`dead_after` ends the link `dead` here, as a dead peer would. Each
 wait of the writer, the frames' and `close_notify`'s alike, has its own `dead_after`, and at
 its expiry a socket whose send queue (bytes written and not yet acknowledged: `SIOCOUTQ`,
 `SO_NWRITE` or `FIONWRITE`) drained during the wait is retried rather than ended. The queue is
@@ -197,6 +200,7 @@ belongs to the network (an allowlist of the cluster's addresses).
 | The fd kept until `run()` returns, no SSL call after the end | `connection_test` `fd_reuse_reader`, `fd_reuse_writer`; mutants `fail-closes-fd`, `ssl-after-end` |
 | Each write wait has its own stuck deadline | `connection_test` `slow_reader` (a failed run the host stalled 100 ms or more runs again, at most twice); mutant `stuck-spans-flush`; `slow_reader_stops.py` forces the stalls with `SIGSTOP` |
 | A send queue draining during the wait keeps it, sampled after this end's writes | `connection_test` `coarse_writer` (the writer wakes only at an empty 1.5 MiB queue, 3 s or more against a 2 s `dead_after`; where the low-water mark takes, a drained expiry must occur; a failed run whose queue the host held half of `dead_after` runs again, at most twice); mutants `stuck-ignores-drain`, `stuck-samples-before-flush` |
+| A peer's send held as long as `dead_after` ends the link `dead`; a longer `dead_after` keeps it | `rpc_host_test stalled-peer` (host 1's send held 6 s once host 2 resumes, against a 15 s `dead_after`: the calls end ok); control `stalled-peer-default-dead` (5 s: host 2 ends the link dead, the calls `connection_aborted`) |
 | A peer that never reads ends the writer `failed` | `connection_test` `nonreader` (a relay stops forwarding to the peer, which keeps sending keepalives); mutants `stuck-never-fails`, `stuck-equal-drains` |
 | Dial, tie-break, draining, lookup, two loops | `links_test`; mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
 | A held link of another boot, each row of its table, and the order of `check_boot` calls (the last names the linked boot) | `links_test` `boot_lapsed`, `boot_kept`, `boot_crossed`, `boot_both_refused`; `rpc_host_test boot-replaced` (in `bulk-loops`: the call on the replaced Bulk link); mutant `skip-boot-recheck` |

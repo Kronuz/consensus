@@ -115,6 +115,7 @@ const char* admission_row(const Event& event) {
 	if (std::holds_alternative<Start>(event)) { return "Start"; }
 	if (std::holds_alternative<Propose>(event)) { return "Propose"; }
 	if (std::holds_alternative<ChangeMembership>(event)) { return "ChangeMembership"; }
+	if (std::holds_alternative<AppendNoOp>(event)) { return "AppendNoOp"; }
 	return "other";
 }
 // Per row, the most Persists one admission of it funded (its step and their completions).
@@ -818,6 +819,10 @@ void lone_voter_handoff_cores() {
 	c.run(1000);
 	const Membership alone{{{2, 2, MemberRole::Voter}}, 3, 0};
 	check(c.leader() == 2u && c.core(2).term() == term + 1 && c.core(2).membership() == alone, "2, the only voter, wins by the handoff's TimeoutNow");
+	// D4 (docs/mechanisms/lazy-noop.md): 2's commit lagged the removal it held, so its election
+	// appends the NoOp, which commits the removal; deferred, a read would answer below it.
+	check(c.core(2).term_at(c.core(2).last_index()) == term + 1 && !c.core(2).noop_deferred() && c.core(2).committed() == c.core(2).last_index(),
+		"2, elected with commit below last, appends its NoOp in the new term and commits it");
 	check(c.commit_one("after"), "the new leader commits");
 	const auto received = plan_event(Receive{1, TimeoutNow{term, 1, 1}}, false), timer = plan_event(Tick{}, false);
 	bool same = received.count == 3 && timer.count == 3;
@@ -948,6 +953,26 @@ public:
 	}
 };
 
+// docs/mechanisms/lazy-noop.md under the admission audit: a lone voter recovered with commit
+// below last (a crash before its commit was durable) appends the NoOp at election, so its Tick
+// funds ballot, NoOp and commit; a lazy one's AppendNoOp funds the NoOp and its commit.
+void lazy_noop_admission() {
+	ProbeCluster c;
+	RecoveredState below; below.configuration = founding_config(1, 1);
+	below.hard = HardState{1, 1, 0};
+	below.entries = {{1, 1, EntryKind::NoOp, {}}, {2, 1, EntryKind::Command, "a"}};
+	c.add(1, founding_config(1, 1), std::move(below));
+	c.run(400);
+	check(c.leader() == 1u && c.core(1).term() == 2 && !c.core(1).noop_deferred() && c.core(1).committed() == 3 && c.core(1).term_at(3) == 2,
+		"commit below last: the election appends the NoOp at 3, which commits a");
+	ProbeCluster lazy;
+	lazy.add_founding(1, 1);
+	lazy.run(400);
+	check(lazy.leader() == 1u && lazy.core(1).noop_deferred() && lazy.core(1).last_index() == 0, "a created lone voter leads lazy");
+	lazy.admit(1, AppendNoOp{7});
+	check(!lazy.core(1).noop_deferred() && lazy.core(1).committed() == 1, "its AppendNoOp places and commits the NoOp");
+}
+
 // B28 on Workers (Xapiand's cluster_server_root_leave_early): the lone-voter handoff above. The
 // target's win appends its no-op and commit at once; unfunded, the first fences it ('persistence
 // lacks preowned reservation') and its group never commits again.
@@ -955,7 +980,7 @@ void lone_voter_handoff_workers() {
 	WorkerGroup g("membership-lone-handoff");
 	g.add(1, {1}); g.add(2, {});
 	auto& one = g.worker(1); auto& two = g.worker(2);
-	check(g.run(2000, [&] { return one.role() == Role::Leader && one.committed() >= 1; }), "the lone voter's Worker elects itself");
+	check(g.run(2000, [&] { return one.role() == Role::Leader; }), "the lone voter's Worker elects itself");
 	check(g.commit(1, "before"), "the lone voter commits");
 	Membership learner = *one.membership();
 	learner.members.push_back({2, 2, MemberRole::Learner}); learner.next_incarnation = 3;
@@ -1035,9 +1060,11 @@ int main() {
 		read_across_self_removal();
 		lone_voter_handoff_cores();
 		lone_voter_handoff_workers();
+		lazy_noop_admission();
 		// The audit reached each row's longest chain: a quorum-1 win's three Persists.
 		for (const auto& [row, most] : admission_continuations) { std::printf("admission %s: at most %zu Persists\n", row.c_str(), most); }
 		check(admission_continuations["Tick"] == 3 && admission_continuations["TimeoutNow"] == 3, "the audit funds a quorum-1 win by Tick and by TimeoutNow: ballot, no-op, commit");
+		check(admission_continuations["AppendNoOp"] == 2, "the audit funds a lazy leader's AppendNoOp: the NoOp and its commit");
 		check(admission_continuations["ChangeMembership"] == 2 && admission_continuations["VoteResponse"] >= 1 && admission_continuations["AppendRequest"] == 1 && admission_continuations["AppendResponse"] == 1,
 			"the audit funds a lone voter's change and its commit, a won vote's no-op, an append, and an acknowledged commit");
 	} catch (const std::exception& error) {

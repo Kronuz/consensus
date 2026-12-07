@@ -426,6 +426,15 @@ public:
 		co_await call;
 		co_return call.waiter.placement;
 	}
+	// A lazy leader's deferred NoOp, on the host's request (docs/mechanisms/lazy-noop.md): the
+	// NoOp's placement. Fails with rejected{Current} once the term has its entry.
+	task::task<Placement> append_noop(GroupId id, task::cancel_token token = {}) {
+		Call call(*this, Kind::propose, std::move(token));
+		co_await call.enter();
+		if (call.begin(id, true)) { call.waiter.event = AppendNoOp{call.waiter.request}; }
+		co_await call;
+		co_return call.waiter.placement;
+	}
 	task::task<void> transfer_leadership(GroupId id, NodeId target, task::cancel_token token = {}) {
 		Call call(*this, Kind::transfer, std::move(token));
 		co_await call.enter();

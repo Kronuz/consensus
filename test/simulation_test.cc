@@ -149,7 +149,6 @@ public:
 	void run(std::size_t steps) {
 		for (std::size_t step = 0; step < steps && !failures; ++step) {
 			advance(1 + random_() % 5);
-			if (cycling_ && step % 8 == 0) { change_membership(); }
 			const auto pick = random_() % 1000;
 			auto pick_node = std::next(nodes_.begin(), std::ptrdiff_t(random_() % nodes_.size()));
 			NodeId id = pick_node->first;
@@ -173,7 +172,7 @@ public:
 			} else if (pick < 707) {
 				if (random_() % 2) { toggle_partition(random_() % 2 ? leader_or(n).id : id); }
 			} else if (pick < 719) {
-				if (membership_changes_) { change_membership(); }
+				if (membership_changes_ && !cycling_) { change_membership(); }
 			} else if (pick < 723) {
 				transfer();
 			} else if (pick < 735) {
@@ -188,7 +187,7 @@ public:
 				for (auto& [i, m] : nodes_) { tick(m); }
 				if (!n.up && random_() % 8 == 0) { restart(n); }  // a crashed node comes back
 			}
-			if (membership_changes_ && step == forced_at_) { force_replaced_configuration(); }
+			if (membership_changes_ && !cycling_ && step == forced_at_) { force_replaced_configuration(); }
 			if (forced_leader_ && step == forced_at_ + 1500) { isolated_.erase(*forced_leader_); forced_leader_.reset(); }
 
 			detect();
@@ -220,6 +219,7 @@ public:
 		for (auto& [id, n] : nodes_) {
 			if (!n.up) { restart(n); }
 		}
+		if (cycling_) { force_founding_install(); }
 		// T2's forced self-removal, once everything is up.
 		for (int round = 0; round < 1000 && !failures && !force_self_removal(); ++round) { quiet_round(); }
 		for (int round = 0; round < 300 && !failures; ++round) {
@@ -275,7 +275,7 @@ public:
 		check_logs();
 	}
 
-	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, led_steps = 0, repairs = 0, transfers = 0, changes_proposed = 0, memberships_committed = 0, founding_returns = 0, unnamed_installs = 0;
+	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, led_steps = 0, repairs = 0, transfers = 0, changes_proposed = 0, memberships_committed = 0, founding_returns = 0, unnamed_installs = 0, forced_founding_installs = 0;
 	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced_configurations = 0, forced_removals = 0;
 	std::uint64_t forced_replacements = 0, removals_with_snapshot = 0, removals_with_read = 0, delayed_timeout_nows = 0;
 	std::uint64_t held_back = 0;  // empty appends to peers below their next entry (M8)
@@ -511,7 +511,7 @@ private:
 		Membership next = leader->core->membership();
 		std::vector<NodeId> learners, voters;
 		for (const auto& x : next.members) { (voting(x.role) ? voters : learners).push_back(x.incarnation); }
-		const auto choice = cycling_ ? (learners.empty() ? 4 : 1) : random_() % 5;
+		const auto choice = random_() % 4;
 		if (choice == 3) {
 			// R16: lower or raise the group's limits beneath the node's.
 			Limits l = leader->limits;
@@ -540,13 +540,6 @@ private:
 		} else if (choice == 2 && voters.size() > 3 && !next.leaving) {
 			const NodeId removed = voters[random_() % voters.size()];
 			std::erase_if(next.members, [&](const Member& x) { return x.incarnation == removed; });
-		} else if (choice == 4 && voters.size() > 3 && !next.leaving) {
-			// A demoted voter promoted back can return the membership to the founding one.
-			std::vector<NodeId> plain;
-			for (const auto& x : next.members) { if (x.role == MemberRole::Voter) { plain.push_back(x.incarnation); } }
-			if (plain.empty()) { return; }
-			const NodeId demoted = plain[random_() % plain.size()];
-			for (auto& x : next.members) { if (x.incarnation == demoted) { x.role = MemberRole::Learner; } }
 		} else {
 			return;
 		}
@@ -736,6 +729,52 @@ private:
 		++forced_removals;
 		act(*leader, std::move(actions));
 		return true;
+	}
+	// A voter is demoted and promoted back (the founding membership again) while a lagging voter
+	// checkpoints under the demoted one; the leader then checkpoints past the lagging voter, whose
+	// install names no membership (the fixed voters) over its demoted base.
+	void force_founding_install() {
+		auto rounds = [&](int bound, auto&& done) {
+			for (int i = 0; i < bound && !failures; ++i) { if (done()) { return true; } quiet_round(); }
+			return done();
+		};
+		auto same = [](const Membership& a, const Membership& b) { return a.members == b.members && a.leaving == b.leaving && a.next_incarnation == b.next_incarnation; };
+		auto give_up = [&] { cut_.clear(); };
+		Node* found = nullptr;
+		if (!rounds(1000, [&] { for (auto& [id, m] : nodes_) { if (m.up && m.core->can_change_membership()) { found = &m; return true; } } return false; })) { return; }
+		const NodeId lid = found->id;
+		if (!same(found->core->membership(), founding_)) { return; }
+		std::vector<NodeId> others;
+		for (const auto& x : founding_.members) { if (x.incarnation != lid) { others.push_back(x.incarnation); } }
+		const NodeId behind = others[random_() % others.size()];
+		NodeId demoted = behind;
+		while (demoted == behind) { demoted = others[random_() % others.size()]; }
+		Membership lowered = founding_;
+		for (auto& x : lowered.members) { if (x.incarnation == demoted) { x.role = MemberRole::Learner; } }
+		auto change = [&](const Membership& next) {
+			auto& l = nodes_.at(lid);
+			if (!l.up) { return false; }
+			auto actions = l.core->step(ChangeMembership{++request_, next});
+			const bool refused = std::any_of(actions.begin(), actions.end(), [](const Action& x) { return std::holds_alternative<Reject>(x); });
+			act(l, std::move(actions));
+			return !refused;
+		};
+		if (!change(lowered)) { return; }
+		auto& b = nodes_.at(behind);
+		if (!rounds(1000, [&] { return b.up && same(b.core->committed_membership(), lowered) && b.core->applied() >= b.core->committed() && !b.applying; })) { return; }
+		checkpoint(b);
+		if (!rounds(1000, [&] { return b.up && !b.checkpointing && !b.pending; }) || !b.durable.base || !b.durable.membership || !same(*b.durable.membership, lowered)) { return; }
+		for (const auto& [id, m] : nodes_) { if (id != behind) { cut_.insert({id, behind}); cut_.insert({behind, id}); } }
+		if (!rounds(1000, [&] { auto& l = nodes_.at(lid); return l.up && l.core->can_change_membership() && l.core->progress(demoted) && *l.core->progress(demoted) >= l.core->committed(); })) { give_up(); return; }
+		if (!change(founding_)) { give_up(); return; }
+		for (int i = 0; i < 4; ++i) { propose(nodes_.at(lid)); quiet_round(); }
+		auto& l = nodes_.at(lid);
+		if (!rounds(1000, [&] { return l.up && same(l.core->committed_membership(), founding_) && l.core->applied() >= l.core->committed() && !l.applying; })) { give_up(); return; }
+		checkpoint(l);
+		if (!rounds(1000, [&] { return l.up && !l.checkpointing && !l.pending; }) || l.durable.base <= b.durable.last()) { give_up(); return; }
+		const auto before = installs;
+		cut_.clear();
+		if (rounds(2000, [&] { return installs > before; })) { ++forced_founding_installs; }
 	}
 	// T2's forced schedule: a crash between a promotion and the removal it implies. The leader
 	// promotes a caught-up learner in place of another voter, and fails once the promotion
@@ -993,7 +1032,7 @@ private:
 	std::mt19937_64 random_;
 	std::size_t voters_;
 	bool membership_changes_;
-	bool cycling_;  // a five-voter group whose changes only demote a voter and promote it back
+	bool cycling_;  // a five-voter group that keeps its founding membership until heal() demotes a voter and promotes it back
 	Membership founding_ = fixed_membership(config(1, voters_));
 	bool witness_ = false;
 	std::map<Index, Membership> memberships_;
@@ -1436,7 +1475,7 @@ int main(int argc, char** argv) {
 	const std::uint64_t steps = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 10000;
 	const std::uint64_t first = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1;
 	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, repairs = 0, transfers = 0, changes = 0, committed_changes = 0;
-	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced = 0, removals = 0, replacements = 0, founding_returns = 0, unnamed_installs = 0, with_snapshot = 0, with_read = 0, duplicated = 0, held = 0;
+	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced = 0, removals = 0, replacements = 0, founding_returns = 0, unnamed_installs = 0, forced_installs = 0, with_snapshot = 0, with_read = 0, duplicated = 0, held = 0;
 	std::uint64_t closes = 0, resumed = 0, stale = 0, quiescent = 0, leader_gones = 0, rested = 0;
 	if (!closing::run() || !quiescence::run()) { return EXIT_FAILURE; }
 	for (std::uint64_t seed = first; seed < first + seeds && !failures; ++seed) {
@@ -1457,6 +1496,7 @@ int main(int argc, char** argv) {
 		committed_changes += sim.memberships_committed;
 		founding_returns += sim.founding_returns;
 		unnamed_installs += sim.unnamed_installs;
+		forced_installs += sim.forced_founding_installs;
 		reads += sim.reads;
 		checkpoints += sim.checkpoints;
 		installs += sim.installs;
@@ -1473,7 +1513,7 @@ int main(int argc, char** argv) {
 	std::printf("simulation: %llu seeds x %llu steps, %llu elections, %llu restarts (%llu kept a pending batch, %llu lost one), %llu repairs, %llu transfers, %llu membership changes proposed, %llu committed memberships applied: %s\n",
 		(unsigned long long)seeds, (unsigned long long)steps, (unsigned long long)elections, (unsigned long long)restarts, (unsigned long long)kept,
 		(unsigned long long)lost, (unsigned long long)repairs, (unsigned long long)transfers, (unsigned long long)changes, (unsigned long long)committed_changes, failures ? "FAILED" : "ok");
-	std::printf("  membership: %llu committed memberships equal the founding one, %llu installs named no membership over a non-founding base\n", (unsigned long long)founding_returns, (unsigned long long)unnamed_installs);
+	std::printf("  membership: %llu committed memberships equal the founding one, %llu installs named no membership over a non-founding base (%llu forced)\n", (unsigned long long)founding_returns, (unsigned long long)unnamed_installs, (unsigned long long)forced_installs);
 	std::printf("  %llu linearizable reads, %llu checkpoints, %llu installs, %llu limit changes, %llu replaced configuration entries, %llu forced self-removals\n", (unsigned long long)reads,
 		(unsigned long long)checkpoints, (unsigned long long)installs, (unsigned long long)limit_changes, (unsigned long long)replaced, (unsigned long long)removals);
 	std::printf("  forced: %llu crashes between promotion and removal; removals committed with a snapshot in flight %llu, with a read in flight %llu; %llu delayed duplicate TimeoutNows; %llu appends held back from peers below their next entry\n",

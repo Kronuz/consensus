@@ -1033,6 +1033,39 @@ void decoder_bounds() {
 	check(corrupt([&] { replay(full); }, "storage payload exceeds bound"), "storage payloads above the RPC ceiling are refused");
 }
 
+// Founding voter 4 of five checkpointed while voter 5 was demoted; 5 is promoted back, so the
+// group's membership is the founding one again and the leader's image for voter 4 names none.
+// A non-retaining install leaves both memberships the fixed voters, in memory and on reopen.
+void install_back_to_founding() {
+	const auto c = founding_config(4, 5);
+	const Membership founding = fixed_membership(c);
+	Membership demoted = founding;
+	for (auto& member : demoted.members) { if (member.incarnation == 5) { member.role = MemberRole::Learner; } }
+	{
+		RecoveredState leader_state; leader_state.configuration = founding_config(1, 5); leader_state.hard = {2, std::nullopt, 20};
+		leader_state.base_index = 20; leader_state.base_term = 2; leader_state.applied_index = 20;
+		Core leader(founding_config(1, 5), std::move(leader_state), {}, compact);
+		check(!leader.snapshot_membership(4).has_value(), "install back: a founding-based leader's image for voter 4 names no membership");
+	}
+	RecoveredState state; state.configuration = c; state.hard = {1, std::nullopt, 10};
+	state.base_index = 10; state.base_term = 1; state.applied_index = 10; state.membership = demoted;
+	Core core(c, state, {}, compact); core.step(Start{});
+	check(core.committed() == 10 && core.committed_membership() == demoted && core.membership() == demoted, "install back: voter 4 opens at 10 with 5 demoted");
+	auto prepared = core.step(InstallPrepared{50, 77, 1, 2, c.cluster, c.configuration, {20, 2}, std::nullopt});
+	auto install = first<PersistInstall>(prepared);
+	check(install != nullptr, "install back: the install is admitted");
+	if (!install) { return; }
+	check(!install->state.membership.has_value(), "install back: the install persists no membership");
+	auto published = core.step(Persisted{install->token});
+	if (auto activate = first<ActivateInstall>(published)) { core.step(InstallActivated{activate->token}); }
+	check(core.committed() == 20, "install back: committed 20 after the install");
+	check(core.committed_membership() == founding, "install back: the committed membership is the founding one, not the checkpointed one");
+	check(core.membership() == founding, "install back: the latest membership is the founding one");
+	Core reopened(c, install->state, {}, compact);
+	check(reopened.committed() == 20 && reopened.committed_membership() == core.committed_membership() && reopened.membership() == core.membership(),
+		"install back: a reopen from the install agrees with the installed node at commit 20");
+}
+
 }  // namespace
 
 int main() {
@@ -1061,6 +1094,7 @@ int main() {
 		lone_voter_handoff_cores();
 		lone_voter_handoff_workers();
 		lazy_noop_admission();
+		install_back_to_founding();
 		// The audit reached each row's longest chain: a quorum-1 win's three Persists.
 		for (const auto& [row, most] : admission_continuations) { std::printf("admission %s: at most %zu Persists\n", row.c_str(), most); }
 		check(admission_continuations["Tick"] == 3 && admission_continuations["TimeoutNow"] == 3, "the audit funds a quorum-1 win by Tick and by TimeoutNow: ballot, no-op, commit");

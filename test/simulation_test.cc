@@ -274,7 +274,7 @@ public:
 		check_logs();
 	}
 
-	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, led_steps = 0, repairs = 0, transfers = 0, changes_proposed = 0, memberships_committed = 0;
+	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, led_steps = 0, repairs = 0, transfers = 0, changes_proposed = 0, memberships_committed = 0, founding_returns = 0, unnamed_installs = 0;
 	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced_configurations = 0, forced_removals = 0;
 	std::uint64_t forced_replacements = 0, removals_with_snapshot = 0, removals_with_read = 0, delayed_timeout_nows = 0;
 	std::uint64_t held_back = 0;  // empty appends to peers below their next entry (M8)
@@ -510,7 +510,7 @@ private:
 		Membership next = leader->core->membership();
 		std::vector<NodeId> learners, voters;
 		for (const auto& x : next.members) { (voting(x.role) ? voters : learners).push_back(x.incarnation); }
-		const auto choice = random_() % 4;
+		const auto choice = random_() % 5;
 		if (choice == 3) {
 			// R16: lower or raise the group's limits beneath the node's.
 			Limits l = leader->limits;
@@ -539,6 +539,13 @@ private:
 		} else if (choice == 2 && voters.size() > 3 && !next.leaving) {
 			const NodeId removed = voters[random_() % voters.size()];
 			std::erase_if(next.members, [&](const Member& x) { return x.incarnation == removed; });
+		} else if (choice == 4 && voters.size() > 3 && !next.leaving) {
+			// A demoted voter promoted back can return the membership to the founding one.
+			std::vector<NodeId> plain;
+			for (const auto& x : next.members) { if (x.role == MemberRole::Voter) { plain.push_back(x.incarnation); } }
+			if (plain.empty()) { return; }
+			const NodeId demoted = plain[random_() % plain.size()];
+			for (auto& x : next.members) { if (x.incarnation == demoted) { x.role = MemberRole::Learner; } }
 		} else {
 			return;
 		}
@@ -649,7 +656,9 @@ private:
 		const auto c = config(1, voters_);
 		auto prepared = t.core->step(InstallPrepared{++request_, ++prepared_, from, key.leader_term, c.cluster, c.configuration, key.boundary, l.core->snapshot_membership(peer)});
 		for (const auto& a : prepared) {
-			if (auto install = std::get_if<PersistInstall>(&a)) { t.installing = Node::Install{*install, image(l, key.boundary.index), from, key}; }
+			if (auto install = std::get_if<PersistInstall>(&a)) {
+				unnamed_installs += !install->state.membership && t.core->committed_membership() != founding_;  // the image says "the fixed voters" over another base
+				t.installing = Node::Install{*install, image(l, key.boundary.index), from, key}; }
 			if (auto rejected = std::get_if<InstallRejected>(&a)) {
 				const auto reply = rejected->reason == InstallRejectReason::CaughtUp ? SnapshotReply::CaughtUp : SnapshotReply::Rejected;
 				network_.push_back({peer, from, SnapshotResponse{t.core->term(), key, reply}, now_ + random_() % 60});
@@ -934,6 +943,7 @@ private:
 			}
 		}
 		++memberships_committed;
+		founding_returns += it->second.members == founding_.members && it->second.next_incarnation == founding_.next_incarnation && it->second.leaving == 0;
 	}
 	std::size_t healed_quorum() const {
 		const Membership* latest = &founding_;
@@ -1424,7 +1434,7 @@ int main(int argc, char** argv) {
 	const std::uint64_t steps = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 10000;
 	const std::uint64_t first = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1;
 	std::uint64_t restarts = 0, kept = 0, lost = 0, elections = 0, repairs = 0, transfers = 0, changes = 0, committed_changes = 0;
-	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced = 0, removals = 0, replacements = 0, with_snapshot = 0, with_read = 0, duplicated = 0, held = 0;
+	std::uint64_t reads = 0, checkpoints = 0, installs = 0, limit_changes = 0, replaced = 0, removals = 0, replacements = 0, founding_returns = 0, unnamed_installs = 0, with_snapshot = 0, with_read = 0, duplicated = 0, held = 0;
 	std::uint64_t closes = 0, resumed = 0, stale = 0, quiescent = 0, leader_gones = 0, rested = 0;
 	if (!closing::run() || !quiescence::run()) { return EXIT_FAILURE; }
 	for (std::uint64_t seed = first; seed < first + seeds && !failures; ++seed) {
@@ -1443,6 +1453,8 @@ int main(int argc, char** argv) {
 		transfers += sim.transfers;
 		changes += sim.changes_proposed;
 		committed_changes += sim.memberships_committed;
+		founding_returns += sim.founding_returns;
+		unnamed_installs += sim.unnamed_installs;
 		reads += sim.reads;
 		checkpoints += sim.checkpoints;
 		installs += sim.installs;
@@ -1459,6 +1471,7 @@ int main(int argc, char** argv) {
 	std::printf("simulation: %llu seeds x %llu steps, %llu elections, %llu restarts (%llu kept a pending batch, %llu lost one), %llu repairs, %llu transfers, %llu membership changes proposed, %llu committed memberships applied: %s\n",
 		(unsigned long long)seeds, (unsigned long long)steps, (unsigned long long)elections, (unsigned long long)restarts, (unsigned long long)kept,
 		(unsigned long long)lost, (unsigned long long)repairs, (unsigned long long)transfers, (unsigned long long)changes, (unsigned long long)committed_changes, failures ? "FAILED" : "ok");
+	std::printf("  membership: %llu committed memberships equal the founding one, %llu installs named no membership over a non-founding base\n", (unsigned long long)founding_returns, (unsigned long long)unnamed_installs);
 	std::printf("  %llu linearizable reads, %llu checkpoints, %llu installs, %llu limit changes, %llu replaced configuration entries, %llu forced self-removals\n", (unsigned long long)reads,
 		(unsigned long long)checkpoints, (unsigned long long)installs, (unsigned long long)limit_changes, (unsigned long long)replaced, (unsigned long long)removals);
 	std::printf("  forced: %llu crashes between promotion and removal; removals committed with a snapshot in flight %llu, with a read in flight %llu; %llu delayed duplicate TimeoutNows; %llu appends held back from peers below their next entry\n",

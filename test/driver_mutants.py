@@ -20,6 +20,12 @@ MUTANTS = {
         "const Membership& committed_membership() const noexcept { return membership_at(durable_.commit_index); }",
         "const Membership& committed_membership() const noexcept { return membership(); }",
     ),
+    # A snapshot install that retains no suffix and names no membership (the fixed voters) keeps
+    # the node's old base membership (membership_test install_back_to_founding).
+    "install-keeps-base": ("core.h",
+        "base_membership_ = operation.membership ? *operation.membership : fixed_membership(configuration_);",
+        "if (operation.membership) { base_membership_ = *operation.membership; }",
+    ),
     # The lazy NoOp (docs/mechanisms/lazy-noop.md) without condition (1)'s commit == last: the D4
     # handoff's target defers its NoOp (membership_test).
     "lazy-any-commit": ("core.h",

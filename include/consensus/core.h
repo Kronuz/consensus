@@ -792,7 +792,7 @@ private:
 				entries_.erase_prefix(count);
 			} else {
 				entries_.clear(); log_bytes_ = 0; configs_.clear(); ++membership_version_;
-				if (operation.membership) { base_membership_ = *operation.membership; }
+				base_membership_ = operation.membership ? *operation.membership : fixed_membership(configuration_);
 			}
 			base_index_ = operation.boundary.index; base_term_ = operation.boundary.term;
 			hard_ = durable_ = operation.hard; operation.published = true;

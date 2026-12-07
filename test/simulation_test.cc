@@ -149,6 +149,7 @@ public:
 	void run(std::size_t steps) {
 		for (std::size_t step = 0; step < steps && !failures; ++step) {
 			advance(1 + random_() % 5);
+			if (cycling_ && step % 8 == 0) { change_membership(); }
 			const auto pick = random_() % 1000;
 			auto pick_node = std::next(nodes_.begin(), std::ptrdiff_t(random_() % nodes_.size()));
 			NodeId id = pick_node->first;
@@ -172,7 +173,7 @@ public:
 			} else if (pick < 707) {
 				if (random_() % 2) { toggle_partition(random_() % 2 ? leader_or(n).id : id); }
 			} else if (pick < 719) {
-				if (membership_changes_) { for (int attempts = cycling_ ? 8 : 1; attempts-- > 0;) { change_membership(); } }
+				if (membership_changes_) { change_membership(); }
 			} else if (pick < 723) {
 				transfer();
 			} else if (pick < 735) {

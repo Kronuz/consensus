@@ -334,17 +334,48 @@ void rows() {
 		loop.lone(g);
 		Membership next; next.members = {{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Learner}}; next.next_incarnation = 3;
 		std::exception_ptr error; std::optional<Placement> placed;
-		// A lazy leader (docs/mechanisms/lazy-noop.md): the first change appends the term's no-op
-		// and rejects NotReady; the retry is placed.
-		loop.settle(loop.driver->change_membership(g, next), placed, error);
-		bool not_ready = false;
-		try { if (error) { std::rethrow_exception(error); } } catch (const rejected& r) { not_ready = r.reason == RejectReason::NotReady; } catch (...) {}
-		check(not_ready && !placed, "on a lazy leader the first change rejects NotReady: " + what(error));
-		error = nullptr;
-		check(loop.settle(loop.driver->change_membership(g, next), placed, error) && !error && placed, "a membership change is placed");
+		// A lazy leader (docs/mechanisms/lazy-noop.md): the first change is placed after the
+		// term's NoOp, which the Driver appends and commits first.
+		auto before = loop.driver->state(g);
+		check(before && before->role == Role::Leader && before->last == 0 && before->committed == 0, "a created lone voter leads lazily, no NoOp");
+		check(loop.settle(loop.driver->change_membership(g, next), placed, error) && !error && placed, "the first membership change is placed: " + what(error));
+		check(placed && placed->term == 1 && placed->index == 2, "after the term's NoOp at 1");
 		auto state = loop.driver->state(g);
-		check(state && state->membership == next, "the membership in force is the proposed one");
+		check(state && state->membership == next && state->committed == 2 && state->last == 2, "the membership in force is the proposed one, committed");
 	}
+}
+
+// A2: a change waiting for a lazy leader's NoOp, whose leadership a higher term ends before the
+// change reaches the Core, ends as it does on a leader whose NoOp committed at election and
+// whose change waited behind a write: the Core rejects it NotLeader.
+void lazy_change_lost() {
+	constexpr GroupId g = 24;
+	Membership next; next.members = {{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Learner}}; next.next_incarnation = 3;
+	auto lost = [&](bool lazy) {
+		const std::string how = lazy ? "lazy: " : "after a write: ";
+		fl::filesystem disk; Loop loop(disk, true);
+		loop.lone(g);
+		std::shared_ptr<Loop::Started<Placement>> write;
+		if (!lazy) {
+			std::exception_ptr error; std::optional<Placement> placed;
+			check(loop.settle(loop.driver->propose(g, "w"), placed, error) && !error && placed, how + "the first write places the NoOp: " + what(error));
+			loop.apply(g);
+			write = loop.start(loop.driver->propose(g, "x"));
+		}
+		auto change = loop.start(loop.driver->change_membership(g, next));
+		check(!change->done && loop.held.held() == 1, how + "the change waits behind a held batch: " + what(change->error));
+		loop.driver->receive(g, Receive{2, AppendRequest{9, 1, 0, 0, 0, 0, {}}});
+		loop.release();
+		bool not_leader = false;
+		try { if (change->error) { std::rethrow_exception(change->error); } } catch (const rejected& r) { not_leader = r.reason == RejectReason::NotLeader; } catch (...) {}
+		check(change->done && not_leader && !change->value, how + "the change is rejected NotLeader: " + what(change->error));
+		auto s = loop.driver->state(g);
+		check(s && s->role == Role::Follower && s->term == 9 && s->membership != next, how + "a follower in term 9, the membership unchanged");
+		check(s && s->committed == (lazy ? 1 : 3), how + "the held batch committed before the term changed");
+		if (write) { check(write->done && !write->error, how + "the write behind which the change waited is placed: " + what(write->error)); }
+	};
+	lost(true);
+	lost(false);
 }
 
 struct Capture {
@@ -1200,6 +1231,7 @@ const std::map<std::string, void (*)()> cases{
 	{"leader_gone", &leader_gone},
 	{"lone_voter", &lone_voter},
 	{"rows", &rows},
+	{"lazy_change_lost", &lazy_change_lost},
 	{"checkpoints", &checkpoints},
 	{"group_last", &group_last},
 	{"checkpoint_keeps_acknowledged", &checkpoint_keeps_acknowledged},

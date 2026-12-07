@@ -6,6 +6,12 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-07
+
+### Changed
+
+- `Driver::change_membership` on a lazy leader succeeds on its first call, as it did when every election appended its NoOp ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md)). The Driver's admission asks the Core for the term's NoOp ahead of the change, and the change waits while the Core persists the NoOp and its commit, then the Core places it; before, the call appended the NoOp and failed with `rejected{NotReady}`, passing on a retry. A higher term that ends the leadership before the NoOp gets the Core's answer, `rejected{NotLeader}`, as a leader whose NoOp committed at election gets. `Core`'s `ChangeMembership` and `can_change_membership()` are unchanged (`driver_test rows`, `lazy_change_lost`; mutant `change-skips-lazy-noop`).
+
 ## 2026-12-06
 
 ### Changed

@@ -152,6 +152,7 @@ struct Waiter {
 	std::optional<Event> event;  // what admission submits
 	Placement placement;        // propose's result; committed's target
 	NodeId target = 0;          // transfer
+	Term noop = 0;              // change: the term whose deferred NoOp admission asked for
 	std::optional<Index> read_index;  // read: confirmed, waiting for the apply
 	std::optional<RepairCompleted> repaired;
 	std::optional<CheckpointPublished> published;
@@ -420,6 +421,8 @@ public:
 		call.begin(id, true);
 		co_await call;
 	}
+	// On a lazy leader the change follows the term's NoOp, which the Driver appends and waits to
+	// commit, as an elected NoOp would have (docs/mechanisms/lazy-noop.md).
 	task::task<Placement> change_membership(GroupId id, Membership next, task::cancel_token token = {}) {
 		Call call(*this, Kind::propose, std::move(token));
 		co_await call.enter();
@@ -1025,6 +1028,13 @@ private:
 			}
 			if (holder_ == Holder::entry && x->kind != Kind::repair && has_peer(g)) { complete(g, *x, std::make_exception_ptr(needs_peer{})); x = next; continue; }
 			SubmitResult result;
+			// A change on a lazy leader asks once per term for the term's NoOp; the Core is busy
+			// until it commits, so the change waits (docs/mechanisms/lazy-noop.md).
+			if (std::holds_alternative<ChangeMembership>(*x->event) && w.noop_deferred() && x->noop != w.term()) {
+				Event noop = AppendNoOp{0};
+				if (w.try_submit_retained(noop) != SubmitResult::Accepted) { break; }
+				x->noop = w.term(); progress = true;
+			}
 			try { result = w.try_submit_retained(*x->event); }
 			catch (...) { complete(g, *x, std::current_exception()); x = next; continue; }
 			if (result == SubmitResult::Busy || result == SubmitResult::Pressure) { break; }

@@ -102,6 +102,12 @@ MUTANTS = {
     ),
     # ChangeMembership on a lazy leader answers NotReady without appending the NoOp: it never
     # passes (lazy_noop_test change_membership).
+    # The Driver submits a lazy leader's change without its NoOp: the Core rejects it NotReady
+    # (driver_test rows, lazy_change_lost).
+    "change-skips-lazy-noop": ("driver.h",
+        "if (std::holds_alternative<ChangeMembership>(*x->event) && w.noop_deferred() && x->noop != w.term()) {",
+        "if (false) {",
+    ),
     "change-skips-noop": ("core.h",
         "\t\t\tif (noop_deferred_ && !append_noop({}, output)) { reject(RejectReason::LogFull); return; }\n",
         "",

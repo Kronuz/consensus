@@ -35,16 +35,24 @@ is durable, with no NoOp batch after it.
 | deferred | Read, local or forwarded | admitted at the commit index, which is the last index (`reads_at_commit`); stays deferred | `lazy_noop_test election`, `learner_read` |
 | deferred | Propose (the staged batch's flush) | the NoOp goes ahead of the first accepted command in the same batch; not deferred | `lazy_noop_test first_write` |
 | deferred | ChangeMembership | the NoOp in its own batch; the change answers NotReady (D3(a)) and passes once the NoOp commits | `lazy_noop_test change_membership` |
+| deferred | `Driver::change_membership` admitted | AppendNoOp first, once per waiter and term; the change waits while the Core is busy with the NoOp and its commit, then the Core places it | `driver_test rows` (membership) |
+| deferred, a change waiting | a higher term before the change reaches the Core | follower; the change reaches the Core, which rejects it NotLeader, as a leader whose NoOp committed at election would | `driver_test lazy_change_lost` |
+| deferred | AppendNoOp refused (no room for the NoOp) | still deferred; the change goes to the Core, which answers LogFull | none: a lazy leader is elected with room for its NoOp, and only a write or the NoOp grows its log |
 | deferred | AppendNoOp (`Driver::append_noop`) | the NoOp in its own batch, placed like a proposal | `lazy_noop_test host_request`, `driver_close_test lazy_append_noop` |
 | not deferred, leader | AppendNoOp | Reject Current | same |
 | deferred | a higher term (follower()) | not deferred | `lazy_noop_test several_voters` |
 | closed record of a deferred leader | reopen, then Start | leader in the closed term, deferred | `lazy_noop_test reopen`, `driver_close_test lazy_close` |
 | closed record naming a leader with no entry of its term, (1) false | reopen | refused as stale: an election follows | `lazy_noop_test reopen`, `batch_one` |
 
-A change is a host's call: `Driver::change_membership` on a lazy leader rejects `NotReady` once,
-with the NoOp appended, and passes on the retry; a host that changes membership right after an
-election asks for the NoOp first (`append_noop`, then `committed`). `Core::can_change_membership()`
-stays false on a lazy leader until its NoOp commits, as D3(a) reads.
+`Driver::change_membership` keeps the contract of an elected NoOp: on a lazy leader the Driver's
+admission submits AppendNoOp ahead of the change, and the change waits, unsubmitted, while the
+Core persists the NoOp and then its commit index, as any call waits on a busy Core. A lone voter
+commits the NoOp with that second batch, so the Core then meets D3(a) and places the change; a
+call made right after an election succeeds on its first try. The Core takes no message while
+busy, so a higher term reaches it only before the NoOp or after its commit, and the change then
+gets the Core's own answer, NotLeader. Each waiter asks once per term: if the Core refused the
+NoOp, the change goes on and the Core answers it. `Core::can_change_membership()` still reads
+D3(a) as it stands: false on a lazy leader until its NoOp commits.
 
 The NoOp shares the first write's batch, so a lazy leader's first write costs an open group's
 two barriers: the batch, and the commit index after it. The NoOp takes a slot in that batch, so the
@@ -165,7 +173,9 @@ a group founded with limits closes and loses them), `founding-ignores-log` (the 
 record not read; a created group recovered before its close is released),
 `closed-configuration-unchecked` (the closed record's digest not compared; another configuration
 recovers), `close-drops-mode` (a deferred close commits at once), `close-last-mode`
-(joined closes take the last one's mode), `change-skips-noop`,
+(joined closes take the last one's mode), `change-skips-noop`, `change-skips-lazy-noop`
+(driver_test `rows`, `lazy_change_lost`: the Driver submits the change without the NoOp, which
+the Core rejects NotReady),
 `lazy-refuses-reads`, `lazy-index-ignores-noop` (consensus_test: a proposal near index exhaustion
 must leave room for the NoOp ahead of it), `staged-counts-noop` (driver_pipeline_test: the NoOp
 is no proposal in the pipeline's depth), and `pack-pre-clean-close-bound` (worker_test

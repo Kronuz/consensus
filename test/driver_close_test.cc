@@ -1556,7 +1556,7 @@ void close_modes() {
 	for (auto [shape, make] : {std::pair<std::string, void (*)(Loop&, GroupId)>{"created", created}, {"checkpointed", checkpointed}}) {
 		fl::filesystem disk; Loop loop(disk);
 		std::exception_ptr error;
-		auto staged = [&](GroupId g) { return loop.host->status(g) == j::GroupStatus::open && loop.host->staged_close(g); };
+		auto staged = [&](GroupId g) { return loop.host->status(g) == j::GroupStatus::stored && loop.host->staged_close(g); };
 		auto committed = [&](GroupId g) { return loop.host->status(g) == j::GroupStatus::closed && !loop.host->staged_close(g); };
 		make(loop, 161);
 		check(loop.close(161, error) && !error && committed(161), shape + ": the default commits the record: " + what(error));
@@ -1579,7 +1579,7 @@ void close_modes() {
 		loop.recover(166, error, options({1}));
 		auto s = loop.driver->state(166);
 		check(!error && s && s->role == Role::Leader && !loop.host->staged_close(166), shape + ": a reopen withdraws the staged record: " + what(error));
-		check(loop.host->commit_closes() == 0 && loop.host->status(166) == j::GroupStatus::open, shape + ": and commit_closes leaves it open");
+		check(loop.host->commit_closes() == 0 && loop.host->status(166) == j::GroupStatus::stored, shape + ": and commit_closes leaves it open");
 		check(loop.close(166, error) && !error && committed(166), shape + ": its next close commits: " + what(error));
 	}
 }

@@ -131,7 +131,7 @@ struct Envelope {
 
 class Simulation {
 public:
-	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false) : random_(seed), voters_(voters), membership_changes_(membership) {
+	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false) : random_(seed), voters_(voters), membership_changes_(membership), cycling_(membership && voters >= 5 && seed % 12 == 0) {
 		timing_.quiesce = quiesce;
 		// D9: a 2 + witness group, founded with its roles.
 		if (witness && voters == 3) { founding_.members.back().role = MemberRole::Witness; witness_ = true; }
@@ -510,7 +510,7 @@ private:
 		Membership next = leader->core->membership();
 		std::vector<NodeId> learners, voters;
 		for (const auto& x : next.members) { (voting(x.role) ? voters : learners).push_back(x.incarnation); }
-		const auto choice = random_() % 5;
+		const auto choice = cycling_ ? (learners.empty() ? 4 : 1) : random_() % 5;
 		if (choice == 3) {
 			// R16: lower or raise the group's limits beneath the node's.
 			Limits l = leader->limits;
@@ -992,6 +992,7 @@ private:
 	std::mt19937_64 random_;
 	std::size_t voters_;
 	bool membership_changes_;
+	bool cycling_;  // a five-voter group whose changes only demote a voter and promote it back
 	Membership founding_ = fixed_membership(config(1, voters_));
 	bool witness_ = false;
 	std::map<Index, Membership> memberships_;

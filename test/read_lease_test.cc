@@ -1,0 +1,642 @@
+/*
+ * Copyright (c) 2026 Germán Méndez Bravo (Kronuz)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+// Read leases (docs/mechanisms/read-lease.md): one case per lifecycle transition, each checking
+// the lease's values. The cluster cases run Cores whose clocks keep their own rates, and after
+// every event an oracle fails any lease held once a later-term leader exists, and any lease whose
+// state misses a write acknowledged before its anchor (at a leader, before the lookup).
+// test/read_lease_mutants.py seeds a fault per case; the plain test fails at each.
+//   usage: read_lease_test [case]
+#include "consensus/core.h"
+
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace kronuz::consensus;
+
+namespace {
+
+// Detent's fixed-voter profile with leases: E 1,000 ms, heartbeat 100 ms, a 1% drift bound.
+constexpr Timing lease_timing{100, 500, 1000, 2000, 60000, false, 10000};
+constexpr std::uint64_t E = 1000, d = 2;
+constexpr std::uint64_t l_L = 978;  // (E - d)(1 - rho) / (1 + rho), rounded down
+constexpr double rho = 0.01;
+
+int failures = 0;
+void check(bool value, std::string_view what) {
+	if (!value) { ++failures; std::printf("FAIL %.*s\n", int(what.size()), what.data()); }
+}
+
+FixedConfiguration config(NodeId local, std::size_t voters) {
+	FixedConfiguration c; c.cluster[0] = 'L'; c.configuration[0] = 'R'; c.local = local;
+	for (NodeId id = 1; id <= voters; ++id) { c.voters.push_back(id); }
+	return c;
+}
+template <class M> const M* find(const Actions& actions) {
+	for (const auto& a : actions) {
+		if (auto s = std::get_if<Send>(&a)) { if (auto m = std::get_if<M>(&s->message)) { return m; } }
+	}
+	return nullptr;
+}
+template <class M> std::size_t sends(const Actions& actions) {
+	std::size_t n = 0;
+	for (const auto& a : actions) { if (auto s = std::get_if<Send>(&a)) { n += std::holds_alternative<M>(s->message); } }
+	return n;
+}
+
+// One Core driven by hand, its storage completed at once: the follower cases.
+struct Solo {
+	std::unique_ptr<Core> core;
+	Actions last;
+	explicit Solo(NodeId local = 1, std::size_t voters = 3, RecoveredState state = {}, Timing timing = lease_timing) {
+		state.configuration = config(local, voters);
+		core = std::make_unique<Core>(config(local, voters), std::move(state), Limits{}, timing);
+	}
+	Actions& step(Event event) {
+		last = core->step(std::move(event));
+		for (std::size_t i = 0; i < last.size(); ++i) {
+			if (auto p = std::get_if<Persist>(&last[i])) {
+				auto more = core->step(Persisted{p->token});
+				for (auto& a : more) { last.push_back(std::move(a)); }
+			}
+		}
+		return last;
+	}
+	Actions& receive(NodeId from, Message message, std::uint64_t at) { return step(Receive{from, std::move(message), {}, at}); }
+	// An append from `leader` in `term` with `rpc` and a grant, as its start `start` sends it.
+	Actions& append(NodeId leader, Term term, Token rpc, std::uint64_t at, LeaseGrant grant = {}, Token start = 22) {
+		return receive(leader, AppendRequest{term, rpc, 0, 0, 0, 0, {}, 0, start, grant}, at);
+	}
+};
+
+// A follower that answered rpc 1 of leader 2's start 22 at 100, in term 1.
+Solo answered() {
+	Solo s;
+	s.step(Tick{0, 1500}); s.step(Start{11});
+	auto& out = s.append(2, 1, 1, 100);
+	auto* r = find<AppendResponse>(out);
+	check(r && r->rpc == 1 && r->start == 22 && r->success, "the follower answers the append with its rpc and start");
+	return s;
+}
+
+// Follower: a grant counts only from its current leader in its term, echoing an answer of that
+// leader's start in its ring, with something left; it ends at its answer plus what is left, less d.
+void grants() {
+	{
+		auto s = answered();
+		s.append(2, 1, 2, 150, LeaseGrant{7, 900, 0});
+		check(s.core->lease_until(0) == 0, "a grant echoing no answer of the follower's adds nothing");
+		s.append(2, 1, 3, 160, LeaseGrant{1, 0, 0});
+		check(s.core->lease_until(0) == 0, "a grant with nothing left adds nothing");
+		s.append(2, 1, 4, 170, LeaseGrant{1, 900, 0});
+		check(s.core->lease_until(0) == 100 + 900 - d, "the lease ends at the echoed answer's time plus what is left, less d");
+		s.append(2, 1, 5, 180, LeaseGrant{4, 950, 0}, 23);
+		check(s.core->lease_until(0) == 100 + 900 - d, "a grant naming another start's rpc adds nothing");
+		s.append(2, 1, 6, 190, LeaseGrant{5, 950, 0}, 22);
+		check(s.core->lease_until(0) == 100 + 900 - d, "an rpc answered under another start does not match this start's");
+	}
+	{
+		auto s = answered();
+		s.append(3, 1, 2, 150, LeaseGrant{1, 900, 0});
+		check(s.core->leader() == 3 && s.core->lease_until(0) == 0, "a grant from another leader of the term adds nothing");
+	}
+	{
+		auto s = answered();
+		s.append(2, 2, 2, 150, LeaseGrant{1, 900, 0});
+		check(s.core->term() == 2 && s.core->lease_until(0) == 0, "a grant from a later term adds nothing");
+	}
+	{
+		auto s = answered();
+		s.append(2, 1, 2, 120, LeaseGrant{1, 900, 0});
+		s.append(3, 2, 5, 150);
+		s.append(2, 1, 3, 160, LeaseGrant{1, 900, 0});
+		check(s.core->term() == 2 && s.core->leader() == 3 && s.core->lease_until(0) == 0, "a grant from an earlier term adds nothing");
+	}
+}
+
+// Follower: its entries drop with its term, leader or role, on Gone and LeaderGone; those two keep
+// the vote guard, which still refuses a pre-vote.
+void drops() {
+	auto leased = [] {
+		auto s = answered();
+		s.append(2, 1, 2, 120, LeaseGrant{1, 900, 0});
+		check(s.core->lease_until(0) == 998, "the follower holds its lease");
+		return s;
+	};
+	{
+		auto s = leased();
+		s.append(2, 2, 3, 130);
+		check(s.core->lease_until(0) == 0, "a later term drops it");
+	}
+	{
+		auto s = leased();
+		s.append(3, 1, 3, 130);
+		check(s.core->lease_until(0) == 0, "another leader drops it");
+	}
+	{
+		auto s = leased();
+		s.receive(2, TimeoutNow{1, 0, 9}, 130);
+		check(s.core->role() == Role::Candidate && s.core->lease_until(0) == 0, "campaigning drops it");
+	}
+	{
+		auto s = leased();
+		s.receive(2, Gone{1}, 130);
+		check(s.core->leader() == 0 && s.core->lease_until(0) == 0, "its leader's Gone drops it");
+		auto* r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{2, 0, 0}, 1110));
+		check(r && !r->granted, "Gone keeps the vote guard: a pre-vote within E of the leader's frame is refused");
+		r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{2, 0, 0}, 1121));
+		check(r && r->granted, "the guard opens E after the leader's last frame");
+	}
+	{
+		auto s = leased();
+		s.step(LeaderGone{2});
+		check(s.core->leader() == 0 && s.core->lease_until(0) == 0, "LeaderGone drops it");
+		auto* r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{2, 0, 0}, 1110));
+		check(r && !r->granted, "LeaderGone keeps the vote guard");
+	}
+}
+
+// Follower: an entry another dominates (index at or below, end at or after) drops; every other
+// stays and answers lookups at its index, so a follower whose apply trails answers from it.
+void staircase() {
+	Solo s;
+	s.step(Tick{0, 1500}); s.step(Start{11});
+	s.append(2, 1, 1, 100); s.append(2, 1, 2, 200); s.append(2, 1, 3, 300);
+	s.append(2, 1, 4, 310, LeaseGrant{1, 900, 5});
+	s.append(2, 1, 5, 320, LeaseGrant{2, 900, 8});
+	check(s.core->lease_until(4) == 0, "no entry covers below its index");
+	check(s.core->lease_until(5) == 998 && s.core->lease_until(7) == 998, "the older entry still answers below the newer's index");
+	check(s.core->lease_until(8) == 1098 && s.core->lease_until(100) == 1098, "the newer entry answers at and above its index");
+	s.append(2, 1, 6, 330, LeaseGrant{1, 950, 9});
+	check(s.core->lease_until(9) == 1098, "a dominated grant adds nothing");
+	s.step(Tick{998, 1500});
+	check(s.core->lease_until(6) == 0 && s.core->lease_until(8) == 1098, "an entry ends at its own end");
+	s.append(2, 1, 7, 999, LeaseGrant{3, 900, 4});
+	check(s.core->lease_until(4) == 1198 && s.core->lease_until(9) == 1198, "an entry at a lower index ending later dominates the others");
+}
+
+// The clocks the oracle and the cases use: each host's clock is offset + rate x real time.
+struct Host {
+	NodeId id;
+	double rate = 1, offset = 0;
+	Token nonce;
+	std::uint64_t delay;  // its election delay
+	std::unique_ptr<Core> core;
+	HardState hard; std::vector<Entry> log;  // its durable state
+	bool hold_disk = false;
+	std::optional<Persist> pending;
+};
+struct Frame { double at; std::uint64_t seq; NodeId from, to; Message message; std::uint64_t sent; };
+
+// Cores over a network with a latency per frame and a clock rate per host. Frames step at their
+// receiver's clock (Receive::at); a host ticks at its next deadline, as a Driver's wheel does.
+struct Cluster {
+	double now = 0, latency = 5;
+	std::map<NodeId, Host> hosts;
+	std::vector<Frame> wire, sent;
+	std::uint64_t seq = 0;
+	std::set<NodeId> isolated;
+	std::set<std::pair<NodeId, NodeId>> cut;
+	std::function<bool(const Frame&)> lose;
+	std::function<void(const Frame&)> delivered;  // after each delivery
+	std::map<Term, double> elected;  // when a leader of each term first led
+	std::vector<std::pair<double, Index>> acked;  // writes a leader acknowledged, in time order
+	std::set<Index> acked_indices;
+	RequestId request = 100;
+	std::size_t count;
+
+	explicit Cluster(std::size_t n, Timing timing = lease_timing) : count(n) {
+		for (NodeId id = 1; id <= n; ++id) {
+			auto& h = hosts[id];
+			h.id = id; h.nonce = 1000 + id; h.delay = E + 300 * (id - 1);
+			h.core = std::make_unique<Core>(config(id, n), RecoveredState{config(id, n)}, Limits{}, timing);
+		}
+	}
+	Host& host(NodeId id) { return hosts.at(id); }
+	Core& core(NodeId id) { return *host(id).core; }
+	double local(const Host& h) const { return h.offset + h.rate * now; }
+	std::uint64_t clock(const Host& h) const { return std::uint64_t(local(h)); }
+	std::uint64_t clock(NodeId id) { return clock(host(id)); }
+	double real(const Host& h, std::uint64_t at) const { return (double(at) - h.offset) / h.rate; }
+
+	void start() {
+		for (auto& [id, h] : hosts) { step(id, Tick{clock(h), h.delay}); step(id, Start{h.nonce}); }
+	}
+	void step(NodeId id, Event event) {
+		auto& h = host(id);
+		consume(id, h.core->step(std::move(event)));
+		observe();
+	}
+	void complete_disk(NodeId id) {
+		auto& h = host(id);
+		auto p = std::move(*h.pending); h.pending.reset();
+		if (p.batch.hard) { h.hard = *p.batch.hard; }
+		if (p.batch.log) {
+			h.log.resize(std::size_t(p.batch.log->replace_from - 1));
+			for (const auto& e : p.batch.log->entries) { h.log.push_back(e); }
+		}
+		step(id, Persisted{p.token});
+	}
+	void consume(NodeId id, Actions actions) {
+		auto& h = host(id);
+		for (auto& a : actions) {
+			if (auto p = std::get_if<Persist>(&a)) {
+				check(!h.pending, "one disk batch outstanding");
+				h.pending = std::move(*p);
+				if (!h.hold_disk) { complete_disk(id); }
+			} else if (auto s = std::get_if<Send>(&a)) {
+				Frame f{now + latency, seq++, id, s->peer, s->message, clock(h)};
+				sent.push_back(f); wire.push_back(std::move(f));
+			} else if (auto c = std::get_if<Committed>(&a)) {
+				// A leader acknowledges its term's writes once applied.
+				for (const auto& e : c->entries) {
+					if (e.kind == EntryKind::Command && h.core->role() == Role::Leader && acked_indices.insert(e.index).second) { acked.emplace_back(now, e.index); }
+				}
+				step(id, Applied{c->entries.back().index});
+			} else if (auto f = std::get_if<Fenced>(&a)) {
+				check(false, "a replica fenced: " + f->reason);
+			}
+		}
+	}
+	// The oracle, after every step: no lease is held once a later-term leader exists, and a held
+	// lease's state holds every write acknowledged (E - d) / (1 + rho) before its end, and at a
+	// leader, every write acknowledged before the lookup.
+	void observe() {
+		for (auto& [id, h] : hosts) {
+			if (h.core->role() == Role::Leader) { elected.emplace(h.core->term(), now); }
+		}
+		for (auto& [id, h] : hosts) {
+			const auto applied = h.core->applied();
+			const auto until = h.core->lease_until(applied);
+			if (!until || double(until) <= local(h)) { continue; }
+			for (const auto& [term, at] : elected) {
+				if (term > h.core->term() && at <= now) {
+					check(false, "node " + std::to_string(id) + " holds a lease of term " + std::to_string(h.core->term()) + " after term " + std::to_string(term) + "'s election");
+				}
+			}
+			const double end = now + (double(until) - local(h)) / h.rate, anchor = end - double(E - d) / (1 + rho);
+			const bool leading = h.core->role() == Role::Leader;
+			for (const auto& [at, index] : acked) {
+				if ((at <= anchor || (leading && at <= now)) && index > applied) {
+					check(false, "node " + std::to_string(id) + " answers at " + std::to_string(applied) + " without write " + std::to_string(index));
+				}
+			}
+		}
+	}
+	bool blocked(const Frame& f) const {
+		return isolated.contains(f.from) || isolated.contains(f.to) || cut.contains({f.from, f.to}) || (lose && lose(f));
+	}
+	// Runs every frame and deadline due through `until`, in time order.
+	void run_until(double until) {
+		std::map<NodeId, std::uint64_t> ticked;  // the clock of each host's last Tick
+		for (std::size_t guard = 0; guard < 2000000; ++guard) {
+			std::size_t frame = wire.size(); NodeId tick = 0;
+			for (std::size_t i = 0; i < wire.size(); ++i) {
+				if (frame == wire.size() || std::pair{wire[i].at, wire[i].seq} < std::pair{wire[frame].at, wire[frame].seq}) { frame = i; }
+			}
+			double next = frame < wire.size() ? wire[frame].at : until + 1;
+			for (auto& [id, h] : hosts) {
+				auto due = h.core->next_deadline();
+				if (due == std::numeric_limits<std::uint64_t>::max()) { continue; }
+				if (auto it = ticked.find(id); it != ticked.end() && due <= it->second) { due = it->second + 1; }  // due again once its clock moves
+				const double at = std::max(now, real(h, due));
+				if (at < next) { next = at; tick = id; }
+			}
+			if (next > until) { now = until; return; }
+			now = std::max(now, next);
+			if (tick) {
+				auto& h = host(tick); ticked[tick] = clock(h);
+				step(tick, Tick{clock(h), h.delay});
+				continue;
+			}
+			auto f = std::move(wire[frame]); wire.erase(wire.begin() + std::ptrdiff_t(frame));
+			if (blocked(f)) { continue; }
+			step(f.to, Receive{f.from, f.message, {}, clock(host(f.to))});
+			if (delivered) { delivered(f); }
+		}
+		check(false, "the run ends within its bound");
+	}
+	void propose(NodeId leader, std::string command = "w") { step(leader, Propose{++request, std::move(command)}); }
+	NodeId leader() const {
+		NodeId found = 0; Term term = 0;
+		for (const auto& [id, h] : hosts) { if (h.core->role() == Role::Leader && h.core->term() >= term) { found = id; term = h.core->term(); } }
+		return found;
+	}
+	std::uint64_t lease(NodeId id) { return core(id).lease_until(core(id).applied()); }
+	bool leased(NodeId id) { return double(lease(id)) > local(host(id)); }
+};
+
+// Three voters, 1 elected and writing: the common start.
+Cluster three(Timing timing = lease_timing) {
+	Cluster c(3, timing);
+	c.start();
+	c.run_until(1500);
+	check(c.leader() == 1, "node 1 is elected");
+	c.propose(1); c.run_until(c.now + 300);
+	check(c.leased(1) && c.leased(2) && c.leased(3), "every member holds a lease in steady state");
+	return c;
+}
+
+// Leader: one whose commit trails an entry its predecessor acknowledged grants nothing below
+// its term's first entry, and holds no lease until an append sent after that entry committed is
+// answered (L1).
+void trailing() {
+	auto c = three();
+	c.propose(1, "acked");
+	const Index acked = c.core(1).last_index();
+	// 2 holds the write but never learns it committed: 1's frames telling it so are lost.
+	c.lose = [&](const Frame& f) { auto a = std::get_if<AppendRequest>(&f.message); return f.from == 1 && f.to == 2 && a && a->commit >= acked; };
+	c.run_until(c.now + 50);
+	check(c.acked_indices.contains(acked) && c.core(2).last_index() >= acked && c.core(2).committed() < acked, "1 acknowledged a write 2 holds uncommitted");
+	c.isolated.insert(1);
+	c.hosts.at(3).delay = 1900;  // 2 campaigns first, once 3's guard opens
+	Term term = 0; Index first = 0;
+	c.delivered = [&](const Frame&) {
+		if (!term && c.core(2).role() == Role::Leader) { term = c.core(2).term(); first = c.core(2).last_index(); }
+	};
+	c.run_until(c.now + 4000);
+	check(term && c.leader() == 2, "2 is elected with its commit below the acknowledged write");
+	bool granted = false;
+	for (const auto& f : c.sent) {
+		auto a = std::get_if<AppendRequest>(&f.message);
+		if (f.from != 2 || !a || a->term != term || !a->lease.remaining) { continue; }
+		granted = true;
+		check(a->lease.index >= first, "2 grants nothing below its term's first entry");
+	}
+	check(granted && c.leased(2) && c.leased(3), "2 leads with a lease and grants one");
+}
+
+// Leader: a lone voter is leased once its commit answers reads: at once with its NoOp deferred,
+// else once its NoOp commits (R1).
+void lone() {
+	{
+		Solo s(1, 1);
+		s.step(Tick{50, 1500}); s.step(Start{11});
+		s.step(Tick{60, 1500});
+		check(s.core->role() == Role::Leader && s.core->noop_deferred(), "a fresh lone voter leads with its NoOp deferred");
+		check(s.core->lease_until(0) == 60 + l_L, "it is leased at once, from its own clock");
+	}
+	{
+		RecoveredState state;
+		state.hard = HardState{1, 1, 0};
+		state.entries = {{1, 1, EntryKind::Command, "a"}, {2, 1, EntryKind::Command, "b"}};
+		Solo s(1, 1, state);
+		s.step(Tick{50, 1500}); s.step(Start{11});
+		auto out = s.core->step(Tick{60, 1500});  // its ballot persists by hand
+		std::optional<Token> pending;
+		for (std::size_t round = 0; round < 8; ++round) {
+			for (auto& a : out) { if (auto p = std::get_if<Persist>(&a)) { pending = p->token; } }
+			if (s.core->role() == Role::Leader && !s.core->noop_deferred()) {
+				check(s.core->lease_until(2) == 0 && s.core->lease_until(3) == 0, "a lone voter elected with its commit below its last holds no lease before its NoOp commits");
+			}
+			if (!pending) { break; }
+			auto token = *pending; pending.reset();
+			out = s.core->step(Persisted{token});
+		}
+		check(s.core->role() == Role::Leader && s.core->committed() == 3, "its NoOp commits");
+		check(s.core->lease_until(2) == 0 && s.core->lease_until(3) == 60 + l_L, "then it is leased over state from its NoOp");
+	}
+}
+
+// The newest anchor the leader granted with, from its grants on the wire: s = sent + remaining - l_L.
+std::uint64_t granted_anchor(const Cluster& c, NodeId leader, Term term) {
+	std::uint64_t s = 0;
+	for (const auto& f : c.sent) {
+		auto a = std::get_if<AppendRequest>(&f.message);
+		if (f.from == leader && a && a->term == term && a->lease.remaining) { s = std::max(s, f.sent + a->lease.remaining - l_L); }
+	}
+	return s;
+}
+
+// Leader: a transfer is Void from its start; one that aborts before any TimeoutNow left leads
+// on, leased again within l_L and a heartbeat; one whose TimeoutNow left steps it down (L3),
+// and the TimeoutNow left only once its clock passed E - d after the newest anchor granted (R3).
+void abort_transfer() {
+	{
+		auto c = three();
+		c.isolated.insert(3);
+		c.propose(1); c.run_until(c.now + 50);  // 3 falls behind: no TimeoutNow goes
+		c.step(1, TransferLeadership{++c.request, 3});
+		check(c.core(1).transferring() && c.lease(1) == 0, "a transfer voids the leader's lease");
+		const double began = c.now;
+		c.run_until(began + 1990);
+		check(c.core(1).transferring() && c.lease(1) == 0, "the lease stays void through the transfer");
+		c.run_until(began + 2001);
+		check(!c.core(1).transferring() && c.core(1).role() == Role::Leader, "the transfer aborts and 1 leads on");
+		c.run_until(began + 2000 + 100 + 2 * c.latency + 1);
+		check(c.leased(1) && c.leased(2), "reads resume within a heartbeat and a round trip of the abort");
+	}
+	{
+		auto c = three();
+		c.lose = [](const Frame& f) { return std::holds_alternative<TimeoutNow>(f.message); };
+		const auto term = c.core(1).term();
+		c.step(1, TransferLeadership{++c.request, 3});
+		const double began = c.now;
+		c.run_until(began + 1990);
+		const Frame* first = nullptr;
+		for (const auto& f : c.sent) { if (f.from == 1 && std::holds_alternative<TimeoutNow>(f.message)) { first = &f; break; } }
+		check(first && first->sent >= granted_anchor(c, 1, term) + E - d, "the TimeoutNow leaves only once 1's clock passed E - d after its newest granted anchor");
+		check(c.core(1).role() == Role::Leader && c.lease(1) == 0, "1 leads, void, while its TimeoutNow is out");
+		c.run_until(began + 2001);
+		check(c.core(1).role() == Role::Follower && c.lease(1) == 0, "an abort after a TimeoutNow left steps the leader down");
+	}
+}
+
+// Leader: a transfer asked before the term's NoOp commits, its target cut off, aborted: no lease
+// until an append sent after the NoOp committed is answered (R2).
+void unconfirmed_transfer() {
+	Cluster c(3);
+	c.start();
+	// 1 is elected with 2's vote; its NoOp reaches 2 only late in the transfer, through a resend
+	// (one each rpc_timeout), then 2's answers are lost until the transfer aborts. 3 is cut off.
+	c.isolated.insert(3);
+	bool late = true;
+	std::uint64_t committed_at = 0;
+	c.lose = [&](const Frame& f) {
+		if (f.from == 1 && f.to == 2 && std::holds_alternative<AppendRequest>(f.message)) { return late; }
+		return f.from == 2 && f.to == 1 && committed_at != 0;
+	};
+	c.delivered = [&](const Frame&) {
+		if (!committed_at && c.core(1).role() == Role::Leader && c.core(1).committed() == c.core(1).last_index()) { committed_at = c.clock(1); }
+	};
+	c.run_until(1100);
+	check(c.leader() == 1 && c.core(1).committed() < c.core(1).last_index(), "1 leads with its NoOp uncommitted");
+	c.step(1, TransferLeadership{++c.request, 3});
+	const double began = c.now;
+	c.run_until(began + 1405);
+	late = false;
+	c.run_until(began + 1500);
+	check(committed_at && c.core(1).transferring(), "the NoOp commits during the transfer, before 1's CheckQuorum");
+	c.run_until(began + 2001);
+	check(!c.core(1).transferring() && c.core(1).role() == Role::Leader, "the transfer aborts with no TimeoutNow out");
+	check(c.lease(1) == 0, "no lease from the appends sent before the NoOp committed");
+	c.lose = nullptr;
+	c.run_until(c.now + 100 + 2 * c.latency + 1);
+	check(c.leased(1), "a lease once an append sent after the commit is answered");
+	std::uint64_t anchor = 0;
+	for (const auto& f : c.sent) {
+		auto a = std::get_if<AppendRequest>(&f.message);
+		if (f.from == 1 && a && a->lease.remaining) { anchor = f.sent + a->lease.remaining - l_L; break; }
+	}
+	check(anchor >= committed_at, "the first lease anchors at an append sent after the commit");
+}
+
+// Guard: a restarted voter refuses pre-votes and untransferred votes for E after its Start; a
+// frame steps at its receipt, not at a stale Tick; a Tick earlier than a frame stepped since still
+// heartbeats; a leader that leaves leadership refuses votes for E after.
+void guards() {
+	{
+		Solo s;
+		s.step(Tick{5000, 1500}); s.step(Start{11});
+		auto* r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{1, 0, 0}, 5999));
+		check(r && !r->granted, "the start guard refuses a pre-vote within E of the Start");
+		check(sends<VoteResponse>(s.receive(3, VoteRequest{1, 0, 0}, 5999)) == 0, "and ignores an untransferred vote");
+		r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{1, 0, 0}, 6000));
+		check(r && r->granted, "the start guard opens E after the Start");
+	}
+	{
+		Solo s;
+		s.step(Tick{100, 1500}); s.step(Start{11});
+		s.append(2, 1, 1, 400);
+		s.append(2, 1, 2, 410, LeaseGrant{1, 900, 0});
+		check(s.core->lease_until(0) == 400 + 900 - d, "the answer is stamped at the frame's receipt, past the stale Tick");
+		s.step(Tick{1390, 1500});
+		auto* r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{2, 0, 0}, 0));
+		check(r && !r->granted, "the guard runs from the frame's receipt, not the stale Tick");
+	}
+	{
+		Cluster c(3);
+		c.start(); c.run_until(1500);
+		check(c.leader() == 1, "node 1 is elected");
+		// A pass reads its Tick, then admits a frame stamped later, then ticks at the earlier time.
+		// Its heartbeat is due by 1600; the frame is stamped past it, the Tick before it.
+		c.wire.clear();
+		c.step(1, Receive{3, PreVoteRequest{c.core(1).term() + 1, 0, 0}, {}, 1650});
+		auto out = c.core(1).step(Tick{1500, c.host(1).delay});
+		check(sends<AppendRequest>(out) == 2, "a Tick earlier than a frame stepped since still heartbeats");
+	}
+	{
+		Cluster c(3);
+		c.start(); c.run_until(1500);
+		const auto term = c.core(1).term();
+		c.isolated.insert(2); c.isolated.insert(3);
+		c.run_until(c.now + 2200);
+		check(c.core(1).role() == Role::Follower && c.core(1).term() == term, "CheckQuorum steps the cut-off leader down");
+		auto* r = find<PreVoteResponse>(c.core(1).step(Receive{3, PreVoteRequest{term + 1, 100, term}, {}, c.clock(1) + 10}));
+		check(r && !r->granted, "a leader that left leadership refuses pre-votes for E after");
+	}
+}
+
+// Leader: s_q counts only voters of the membership in force; a leader removing itself counts
+// itself no more (L2).
+void membership() {
+	auto c = three();
+	c.isolated.insert(3);
+	c.run_until(c.now + 1500);  // 3's anchor at 1 runs out; 1 and 2 keep a quorum of three
+	check(c.core(1).role() == Role::Leader && c.leased(1), "1 keeps its lease with 2");
+	Membership next = c.core(1).membership();
+	std::erase_if(next.members, [](const Member& m) { return m.incarnation == 1; });
+	c.step(1, ChangeMembership{++c.request, next});
+	check(!votes_in(c.core(1).membership(), 1), "1 removes itself: the membership in force omits it");
+	check(c.lease(1) == 0, "the lease needs a quorum of the new membership, without 1");
+	c.run_until(c.now + 300);
+	check(c.lease(1) == 0, "2 alone is no quorum of {2, 3}");
+}
+
+// Leader: an answer counts only with its append's full identity, (start, rpc): a token alone,
+// from another start, credits nothing (L4).
+void identity() {
+	auto c = three();
+	c.isolated.insert(2); c.isolated.insert(3);
+	c.run_until(c.now + l_L + 50);
+	check(c.core(1).role() == Role::Leader && c.lease(1) == 0, "a leader cut off from both followers loses its lease");
+	// Answers 1's next append to 2, as it leaves, naming `start`.
+	auto answer = [&](Token start) {
+		const std::size_t from = c.sent.size();
+		for (int i = 0; i < 700; ++i) {
+			c.run_until(c.now + 1);
+			for (std::size_t k = from; k < c.sent.size(); ++k) {
+				auto a = std::get_if<AppendRequest>(&c.sent[k].message);
+				if (c.sent[k].from != 1 || c.sent[k].to != 2 || !a) { continue; }
+				const auto through = a->previous + a->entries.size();
+				c.step(1, Receive{2, AppendResponse{a->term, a->rpc, true, through, through + 1, a->read_probe, std::nullopt, start}, {}, c.clock(1)});
+				return true;
+			}
+		}
+		return false;
+	};
+	check(answer(c.host(1).nonce + 1) && c.lease(1) == 0, "an answer naming another start credits nothing");
+	check(answer(c.host(1).nonce) && c.leased(1), "an answer naming this start credits its append");
+}
+
+// R3 under drift: the leader's clock 1% fast, a follower's 1% slow, the TimeoutNow and the
+// transferred votes at once: the transferred election follows the follower's lease's end.
+void transfer_wait() {
+	Cluster c(3);
+	c.latency = 0.25;
+	c.hosts.at(1).rate = 1.01; c.hosts.at(2).rate = 0.99;
+	c.start(); c.run_until(2500);  // the start guards refuse 1's first pre-vote: its clock runs fast
+	check(c.leader() == 1, "node 1 is elected");
+	c.propose(1); c.run_until(c.now + 300);
+	// A write right after 2's answer arrives grants 2 a lease anchored a round trip back.
+	bool armed = true;
+	c.delivered = [&](const Frame& f) {
+		if (armed && f.from == 2 && f.to == 1 && std::holds_alternative<AppendResponse>(f.message)) {
+			armed = false;
+			c.propose(1);
+			c.step(1, TransferLeadership{++c.request, 3});
+		}
+	};
+	// 2 hears no vote request: 1's own vote elects 3 while 2's lease runs.
+	c.lose = [](const Frame& f) { return f.to == 2 && std::holds_alternative<VoteRequest>(f.message); };
+	c.run_until(c.now + 2500);
+	check(!armed && c.leader() == 3, "the transfer elects 3");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	const std::string only = argc > 1 ? argv[1] : "";
+	const std::pair<const char*, std::function<void()>> cases[] = {
+		{"grants", grants}, {"drops", drops}, {"staircase", staircase}, {"trailing", trailing}, {"lone", lone},
+		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
+		{"identity", identity}, {"transfer-wait", transfer_wait},
+	};
+	bool ran = false;
+	for (const auto& [name, run] : cases) {
+		if (!only.empty() && only != "all" && only != name) { continue; }
+		ran = true;
+		const int before = failures;
+		run();
+		std::printf("%s: %s\n", name, failures == before ? "ok" : "FAILED");
+	}
+	if (!ran) { std::printf("no case %s\n", only.c_str()); return 2; }
+	std::printf("read_lease: %s\n", failures ? "FAILED" : "ok");
+	return failures ? 1 : 0;
+}

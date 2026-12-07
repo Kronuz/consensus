@@ -40,8 +40,15 @@
 //     across leader changes, partitions, truncations, installs and restarts.
 // After the run the group heals, elects a leader, and commits a new entry. Then the same
 // group runs through the Driver on journal hosts (driver_simulation.cc), a tenth of the seeds.
+// Then half as many seeds run with read leases (docs/mechanisms/read-lease.md): clocks within
+// the 1% drift bound (a leader's at +1% and a follower's at -1% among them), frames stepped at
+// their receipt, no quiescence, nodes that stall, Gone and LeaderGone reaching part of the group,
+// and TimeoutNows and votes delivered at once; after every step the lease oracles check:
+//   - no member holds a lease once a leader of a later term was elected;
+//   - a leased member's state holds every write a leader acknowledged (E - d) / (1 + rho)
+//     before its lease's end, and a leased leader's every write acknowledged before the lookup.
 //   simulation_test [seeds] [steps] [first seed]   (defaults 200, 10000, 1; SIM_DRIVER_SEEDS
-//   sets the Driver's seed count)
+//   sets the Driver's seed count, SIM_LEASE_SEEDS the lease seeds')
 #include "consensus/core.h"
 #include "consensus/membership.h"
 
@@ -131,8 +138,9 @@ struct Envelope {
 
 class Simulation {
 public:
-	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false) : random_(seed), voters_(voters), membership_changes_(membership), cycling_(membership && voters >= 5 && seed % 6 == 0) {
+	Simulation(std::uint64_t seed, std::size_t voters, bool membership, bool witness = false, bool quiesce = false, bool lease = false) : random_(seed), voters_(voters), membership_changes_(membership), cycling_(membership && voters >= 5 && seed % 6 == 0), lease_(lease) {
 		timing_.quiesce = quiesce;
+		if (lease) { timing_.lease_drift = 10000; }
 		// D9: a 2 + witness group, founded with its roles.
 		if (witness && voters == 3) { founding_.members.back().role = MemberRole::Witness; witness_ = true; }
 		// Small RPC batches leave replication partial across leader changes.
@@ -140,7 +148,7 @@ public:
 		for (NodeId id = 1; id <= voters; ++id) {
 			auto& n = nodes_[id];
 			n.id = id;
-			n.rate = 0.5 + double(random_() % 1501) / 1000.0;
+			n.rate = lease ? drifting() : 0.5 + double(random_() % 1501) / 1000.0;
 			n.limits = node_limits();
 			restart(n);
 		}
@@ -156,15 +164,16 @@ public:
 			// Every seed crashes, partitions, reads, checkpoints, and transfers; membership seeds
 			// also change members and limits.
 			if (pick < 80) {
+				if (lease_ && random_() % 40 == 0) { stalled_[id] = now_ + random_() % 1500; }  // a stall: its clock runs, it steps nothing
 				tick(n);
 			} else if (pick < 180) {
 				for (auto k = 1 + random_() % 3; k-- > 0;) { propose(leader_or(n)); }
 			} else if (pick < 450) {
 				deliver_one();
 			} else if (pick < 600) {
-				if (n.up && (n.pending || n.checkpointing || n.installing)) { complete_storage(n); }
+				if (n.up && !stalled(id) && (n.pending || n.checkpointing || n.installing)) { complete_storage(n); }
 			} else if (pick < 700) {
-				if (n.up && n.applying) { complete_apply(n); }
+				if (n.up && !stalled(id) && n.applying) { complete_apply(n); }
 			} else if (pick < 701) {
 				repair(n);
 			} else if (pick < 702) {
@@ -190,6 +199,7 @@ public:
 			if (membership_changes_ && !cycling_ && step == forced_at_) { force_replaced_configuration(); }
 			if (forced_leader_ && step == forced_at_ + 1500) { isolated_.erase(*forced_leader_); forced_leader_.reset(); }
 
+			hurry();
 			detect();
 			if (step % 16 == 0) { check_logs(); check_memberships(); }
 			if (membership_changes_ || step % 16 == 0) { check_committed_memberships(); }
@@ -204,6 +214,7 @@ public:
 	// node with a stale log and a fast clock from disrupting elections: before it, seed 217
 	// at 2,000 steps stayed leaderless while its vote requests reset slower voters' timers.
 	void quiet_round() {
+		stalled_.clear();
 		advance(5);
 		detect();
 		for (auto& [id, n] : nodes_) {
@@ -351,7 +362,7 @@ private:
 		n.up = true;
 		act(n, n.core->step(Tick{local_time(n), election_delay()}));
 		const Term term = n.core->term();
-		act(n, n.core->step(Start{}));
+		act(n, n.core->step(Start{lease_ ? ++nonce_ : 0}));
 		if (resuming && n.core->term() != term) { fail("node " + std::to_string(n.id) + " reopened into another term"); }
 		// The hello tells each side the other's node limits; the host keeps the last ones it
 		// heard, so a restarted core learns a down peer's too.
@@ -399,25 +410,53 @@ private:
 		n.up = false;
 		std::erase_if(lost_, [&](const auto& pair) { return pair.first == n.id; });  // its detector restarts with it
 		held_back += n.core->held_back();
+		gone(n);
 		n.core.reset();
 		if (random_() % 2) { restart(n); }
+	}
+	// With leases, a stopping replica's Gone reaches some of its group (Driver::report_fence).
+	void gone(const Node& n) {
+		if (!lease_) { return; }
+		for (const auto& [id, m] : nodes_) {
+			if (id != n.id && random_() % 2) { network_.push_back({n.id, id, Gone{n.core->term()}, now_ + random_() % 60}); }
+		}
+	}
+	// A clock within the 1% drift bound: at either bound a third of the time each.
+	double drifting() {
+		switch (random_() % 3) {
+		case 0: return 1.01;
+		case 1: return 0.99;
+		default: return 0.99 + double(random_() % 2001) / 100000.0;
+		}
+	}
+	bool stalled(NodeId id) const { auto it = stalled_.find(id); return it != stalled_.end() && it->second > now_; }
+	// TimeoutNows and votes sent at once: delivered and persisted before anything else happens.
+	void hurry() {
+		while (!urgent_.empty() && !failures) {
+			auto e = std::move(urgent_.front()); urgent_.pop_front();
+			if (stalled(e.to)) { network_.push_back(std::move(e)); continue; }
+			deliver(e);
+			auto& n = nodes_.at(e.to);
+			if (n.up && n.pending) { complete_storage(n); }
+		}
 	}
 
 	// Quiescence's node-pair detector: an up node hears LeaderGone{b} once for each node b it
 	// lost its connection to (down, isolated or cut), within a step of the loss.
 	void detect() {
-		if (!timing_.quiesce) { return; }
+		if (!timing_.quiesce && !lease_) { return; }
 		for (auto& [a, n] : nodes_) {
 			if (!n.up) { continue; }
 			for (auto& [b, m] : nodes_) {
 				if (a == b) { continue; }
 				if (m.up && !isolated_.count(a) && !isolated_.count(b) && !cut_.count({a, b})) { lost_.erase({a, b}); continue; }
-				if (lost_.insert({a, b}).second) { ++leader_gones; act(n, n.core->step(LeaderGone{b})); }
+				// With leases, the detector reaches only some of the nodes that lost b.
+				if (lost_.insert({a, b}).second && (!lease_ || random_() % 2)) { ++leader_gones; act(n, n.core->step(LeaderGone{b})); }
 			}
 		}
 	}
 	void tick(Node& n) {
-		if (!n.up) { return; }
+		if (!n.up || stalled(n.id)) { return; }
 		act(n, n.core->step(Tick{local_time(n), election_delay()}));
 	}
 	void propose(Node& n) {
@@ -485,6 +524,7 @@ private:
 		n.applying.reset();
 		for (const auto& e : c.entries) {
 			record_applied(e);
+			acknowledge(n, e);
 			if (e.kind == EntryKind::Configuration) { record_membership(e); }
 			if (e.kind == EntryKind::Command) { n.applied.push_back(e.payload); }
 			n.applied_entries.push_back(e);
@@ -527,7 +567,7 @@ private:
 			if (!joiner.id) {  // a new node, not a crashed one
 				joiner.id = incarnation;
 				joiner.joiner = true;
-				joiner.rate = 0.5 + double(random_() % 1501) / 1000.0;
+				joiner.rate = lease_ ? drifting() : 0.5 + double(random_() % 1501) / 1000.0;
 				joiner.limits = node_limits();
 				joiner.local = leader->local;
 				restart(joiner);
@@ -612,6 +652,7 @@ private:
 		if (*n.closed != *closed) { fail("a closed record does not round-trip"); }
 		++closes;
 		held_back += n.core->held_back();
+		gone(n);
 		n.core.reset(); n.up = false;
 		if (random_() % 2) { restart(n); }
 	}
@@ -861,7 +902,7 @@ private:
 		if (network_.empty()) { return; }
 		const std::size_t at = random_() % network_.size();
 		auto e = network_[at];
-		if (e.at > now_) { return; }
+		if (e.at > now_ || stalled(e.to)) { return; }
 		network_.erase(network_.begin() + std::ptrdiff_t(at));
 		if (random_() % 10 == 0) { network_.push_back(e); }  // a duplicate later
 		deliver(e);
@@ -874,7 +915,7 @@ private:
 	void deliver(const Envelope& e) {
 		auto& n = nodes_.at(e.to);
 		if (!n.up || isolated_.count(e.from) || isolated_.count(e.to) || cut_.count({e.from, e.to})) { return; }
-		auto out = n.core->step(Receive{e.from, e.message});
+		auto out = n.core->step(Receive{e.from, e.message, {}, lease_ ? local_time(n) : 0});
 		if (std::getenv("SIM_TRACE") && n.id == NodeId(std::atoi(std::getenv("SIM_TRACE"))) && now_ > trace_after_) {
 			for (const auto& x : out) {
 				if (auto snd = std::get_if<Send>(&x)) { if (auto r = std::get_if<AppendResponse>(&snd->message)) { std::fprintf(stderr, "trace %llu -> %llu: success %d matched %llu hint %llu compacted %d term %llu\n", (unsigned long long)n.id, (unsigned long long)snd->peer, r->success, (unsigned long long)r->matched, (unsigned long long)r->next_hint, r->compacted.has_value(), (unsigned long long)r->term); } }
@@ -895,6 +936,11 @@ private:
 					network_.push_back({n.id, s->peer, s->message, now_ + 600 + random_() % 600});
 					++delayed_timeout_nows;
 				}
+				const auto* vote = std::get_if<VoteRequest>(&s->message);
+				if (lease_ && (std::holds_alternative<TimeoutNow>(s->message) || (vote && vote->transfer) || std::holds_alternative<VoteResponse>(s->message)) && random_() % 2) {
+					urgent_.push_back({n.id, s->peer, s->message, now_});
+					continue;
+				}
 				if (random_() % 20 == 0) { continue; }  // lost
 				network_.push_back({n.id, s->peer, s->message, now_ + random_() % 60});
 				while (network_.size() > 4096) { network_.pop_front(); }
@@ -913,6 +959,35 @@ private:
 				fail("node " + std::to_string(n.id) + " fenced: " + std::get<Fenced>(a).reason);
 			}
 		}
+		if (lease_) { check_leases(); }
+	}
+	// Read leases: no lease held once a later-term leader exists; a leased member's state holds
+	// every write acknowledged (E - d) / (1 + rho) before its lease ends, a leader's every one.
+	void check_leases() {
+		for (const auto& [id, m] : nodes_) {
+			if (m.up && m.core->role() == Role::Leader) { elected_.emplace(m.core->term(), now_); }
+		}
+		for (const auto& [id, m] : nodes_) {
+			if (!m.up) { continue; }
+			const auto applied = m.core->applied(), until = m.core->lease_until(applied);
+			if (!until || double(until) <= m.local) { continue; }
+			++leased_checks;
+			if (auto later = elected_.upper_bound(m.core->term()); later != elected_.end()) {
+				fail("node " + std::to_string(id) + " holds a lease of term " + std::to_string(m.core->term()) + " after term " + std::to_string(later->first) + "'s election, " +
+					std::to_string(now_ - later->second) + " ago, " + std::to_string(double(until) - m.local) + " left on its clock");
+			}
+			const double end = double(now_) + (double(until) - m.local) / m.rate;
+			const double anchor = end - double(timing_.election_min - 2) / 1.01;
+			const auto ack = m.core->role() == Role::Leader ? acked_.end() : std::upper_bound(acked_.begin(), acked_.end(), anchor, [](double t, const Ack& a) { return t < double(a.at); });
+			if (ack != acked_.begin() && std::prev(ack)->most > applied) {
+				fail("node " + std::to_string(id) + " leased at " + std::to_string(applied) + " misses write " + std::to_string(std::prev(ack)->most) + " acknowledged before its anchor");
+			}
+		}
+	}
+	// A leader acknowledges the writes it applies (any it applies, conservatively).
+	void acknowledge(const Node& n, const Entry& e) {
+		if (!lease_ || n.core->role() != Role::Leader || e.kind != EntryKind::Command || !acked_set_.insert(e.index).second) { return; }
+		acked_.push_back({now_, std::max(e.index, acked_.empty() ? Index{0} : acked_.back().most)});
 	}
 
 	// Oracles ---------------------------------------------------------------------------
@@ -1060,6 +1135,17 @@ private:
 	std::optional<NodeId> removal_leader_;
 	RequestId removal_read_ = 0;
 	std::uint64_t trace_after_ = std::getenv("SIM_TRACE_AFTER") ? std::strtoull(std::getenv("SIM_TRACE_AFTER"), nullptr, 10) : 0;
+	// Read leases (lease seeds only).
+	bool lease_ = false;
+	Token nonce_ = 0;  // each start's Start::nonce
+	std::map<NodeId, std::uint64_t> stalled_;  // a stalled node steps nothing until then
+	std::deque<Envelope> urgent_;  // TimeoutNows and votes delivered at once
+	std::map<Term, std::uint64_t> elected_;  // when a leader of each term first led
+	struct Ack { std::uint64_t at; Index most; };  // by then, the highest index acknowledged
+	std::vector<Ack> acked_;
+	std::set<Index> acked_set_;
+public:
+	std::uint64_t leased_checks = 0;  // node-steps a lease was held at
 };
 
 // Quiescence's closed state (docs/mechanisms/quiescence.md): a group closed at rest reopens in
@@ -1520,6 +1606,23 @@ int main(int argc, char** argv) {
 		(unsigned long long)replacements, (unsigned long long)with_snapshot, (unsigned long long)with_read, (unsigned long long)duplicated, (unsigned long long)held);
 	std::printf("  %llu closes at rest; %llu reopens resumed their closed term, %llu records refused as stale\n", (unsigned long long)closes, (unsigned long long)resumed, (unsigned long long)stale);
 	std::printf("  %llu quiescent seeds: %llu LeaderGone raised, %llu node-steps at rest\n", (unsigned long long)quiescent, (unsigned long long)leader_gones, (unsigned long long)rested);
+	if (failures) { return EXIT_FAILURE; }
+	// Read leases (docs/mechanisms/read-lease.md): half as many seeds, none quiescent.
+	const auto* lease_env = std::getenv("SIM_LEASE_SEEDS");
+	const std::uint64_t lease_seeds = lease_env ? std::strtoull(lease_env, nullptr, 10) : (seeds + 1) / 2;
+	std::uint64_t leased = 0, lease_elections = 0, lease_transfers = 0, lease_restarts = 0, lease_changes = 0, lease_gones = 0, lease_resumed = 0;
+	for (std::uint64_t seed = first; seed < first + lease_seeds && !failures; ++seed) {
+		current_seed = seed;
+		Simulation sim(seed, 3 + 2 * (seed % 3 == 0), seed % 2 == 0, seed % 5 == 1, false, true);
+		sim.run(steps);
+		if (!failures) { sim.heal(); }
+		leased += sim.leased_checks; lease_elections += sim.elections; lease_transfers += sim.transfers; lease_restarts += sim.restarts;
+		lease_changes += sim.memberships_committed; lease_gones += sim.leader_gones; lease_resumed += sim.resumed;
+	}
+	if (lease_seeds && !leased) { fail("no lease seed held a lease"); }
+	std::printf("leases: %llu seeds x %llu steps, %llu leased node-steps checked, %llu elections, %llu transfers, %llu restarts, %llu reopens, %llu committed memberships, %llu LeaderGone: %s\n",
+		(unsigned long long)lease_seeds, (unsigned long long)steps, (unsigned long long)leased, (unsigned long long)lease_elections, (unsigned long long)lease_transfers,
+		(unsigned long long)lease_restarts, (unsigned long long)lease_resumed, (unsigned long long)lease_changes, (unsigned long long)lease_gones, failures ? "FAILED" : "ok");
 	if (failures) { return EXIT_FAILURE; }
 	const auto* driver_seeds = std::getenv("SIM_DRIVER_SEEDS");  // the Driver's seeds alone, when set
 	const bool driver = driver_simulation::run(driver_seeds ? std::strtoull(driver_seeds, nullptr, 10) : (seeds + 9) / 10, std::min<std::uint64_t>(steps, 3000), first);

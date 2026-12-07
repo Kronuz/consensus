@@ -165,6 +165,7 @@ struct Waiter {
 	std::vector<char> chunk, ahead;
 	bool chunk_final = false, offered_final = false, chunk_loaded = false;
 	bool leaving = false;       // a close that leave() made: the group's state is deleted after it
+	bool deferred = false;      // a close whose table record waits for Host::commit_closes (Close::deferred)
 };
 
 }  // namespace driver_detail
@@ -486,17 +487,20 @@ public:
 		co_await call;
 		co_return ReadReady{call.waiter.request, *call.waiter.read_index};
 	}
-	task::task<void> close(GroupId id) { return closing(id, false); }
+	// A group that closes into the host's table commits its record when the close completes
+	// (Close::now) or stages it for Host::commit_closes (Close::deferred); a released one has none.
+	// Closes joined on a group take Close::now if any of them asks for it.
+	task::task<void> close(GroupId id, Close mode = Close::now) { return closing(id, false, mode); }
 	// Closes the group as close() does, then deletes what the host keeps of it, closed or released
 	// (Host::delete_group), so a later create starts it empty (docs/DRIVER.md, Leave and rejoin).
-	task::task<void> leave(GroupId id) { return closing(id, true); }
+	task::task<void> leave(GroupId id) { return closing(id, true, Close::now); }
 
 private:
 	template <class S, class T> friend T consensus::run(Driver<S>&, task::blocking_scheduler&, task::task<T>);
 	enum class Holder : std::uint8_t { none, reactor, entry };
 
 	// close and leave. A leave of an id not open gets a row with no Worker, which only deletes.
-	task::task<void> closing(GroupId id, bool leaving) {
+	task::task<void> closing(GroupId id, bool leaving, Close mode) {
 		Call call(*this, Kind::close, {});
 		co_await call.enter();
 		// After shutdown nothing steps the loop: close completes as every other call does.
@@ -508,8 +512,13 @@ private:
 			found = groups_.emplace(id, row(id)).first;
 		}
 		auto& g = *found->second;
-		call.waiter.admitted = true; call.waiter.leaving = leaving;
+		call.waiter.admitted = true; call.waiter.leaving = leaving; call.waiter.deferred = mode == Close::deferred;
 		call.link(g);
+		if (g.worker) {
+			bool now = false;
+			for (auto* x = g.head; x; x = x->next) { now |= x->kind == Kind::close && !x->deferred; }
+			g.worker->close_mode(now ? Close::now : Close::deferred);
+		}
 		if (!g.closing) { begin_close(g); }
 		mark_ready(g);
 		co_await call;

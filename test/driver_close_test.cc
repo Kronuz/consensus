@@ -1382,21 +1382,206 @@ void lazy_kill_after_reopen() {
 	lazy.lazy(loop, t1 + 1, "recovery from the restaged record");
 }
 
-// A created group only read is lazy too, but its founding record follows no checkpoint: the
-// close releases it and recovery replays the founding record and the ballot.
+// A created lone voter only read: its founding record, the options' own, and its ballot follow
+// its bare checkpoint record.
+struct CreatedGroup {
+	static constexpr GroupId g = 142;
+	fl::filesystem disk;
+	Term term = 0;  // the ballot's
+	Membership membership;  // the options' founding membership, as the created group holds it
+	// Creates the group in `loop`, checks it lazy, and serves a read at 0.
+	void create(Loop& loop) {
+		loop.lone(g);
+		auto s = loop.driver->state(g);
+		check(s && s->role == Role::Leader && s->last == 0 && s->committed == 0, "a created lone voter leads lazy, its log empty");
+		term = s ? s->term : 0; membership = s ? s->membership : Membership{};
+		auto read = loop.start(loop.driver->read(g)); loop.release();
+		check(read->done && !read->error && read->value && read->value->index == 0, "a read is served at 0: " + what(read->error));
+	}
+	// The group closes into the table over its founding record and ballot: the record holds
+	// `term`'s hard state, the log holds none of its records, and a park finds nothing of it.
+	void closed(Loop& loop, Term at, const std::string& how) {
+		auto entry = loop.host->entry(g);
+		check(loop.host->status(g) == j::GroupStatus::closed && !loop.host->staged_close(g), how + ": the table holds it closed");
+		check(entry && entry->manifest.find(encode_closed_hard(HardState{at, 1, 0})) != std::string::npos, how + ": the record holds hard state " + std::to_string(at));
+		check(!loop.host->driver(0).holds(g) && loop.host->driver(0).live(g).empty(), how + ": the log forgets its records, the ballot's included");
+		check(loop.host->park(0) == 0 && loop.host->status(g) == j::GroupStatus::closed, how + ": parked: a park finds nothing of it");
+	}
+	// Recovers in a new process: the configuration from the options, the hard state from the
+	// record, a lazy election to `at`.
+	void recovered(Loop& loop, Term at, const std::string& how, std::optional<std::string> reopen = std::nullopt) {
+		std::exception_ptr error;
+		loop.recover(g, error, options({1}), std::move(reopen));
+		auto s = loop.driver->state(g);
+		check(!error && s && s->role == Role::Leader && s->term == at, how + ": leads in term " + std::to_string(at) + ", not " + std::to_string(s ? s->term : 0) + ": " + what(error));
+		check(s && s->last == 0 && s->committed == 0 && s->membership == membership, how + ": lazy, the options' membership");
+	}
+};
+
+// A2: a created group only read closes into the table over its founding record (the options'
+// own) and its ballot. A new process rebuilds the configuration from the options, takes the
+// ballot's term T from the record, and elects T + 1 (the mutant closed-founding-ignored keeps
+// hard state 0 and re-elects T); a write then recovers from the log after the record.
 void lazy_created_close() {
-	constexpr GroupId g = 142;
-	fl::filesystem disk; Loop loop(disk);
+	CreatedGroup created;
 	std::exception_ptr error;
-	loop.lone(g);
-	auto s = loop.driver->state(g);
-	check(s && s->role == Role::Leader && s->last == 0, "a created lone voter leads lazy, its log empty");
-	auto read = loop.start(loop.driver->read(g)); loop.release();
-	check(read->done && !read->error && read->value && read->value->index == 0, "a read is served at 0: " + what(read->error));
-	check(loop.close(g, error) && !error && loop.host->status(g) != j::GroupStatus::closed, "the close releases it: " + what(error));
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term, "the created group");
+	}
+	{
+		Loop loop(created.disk);
+		created.recovered(loop, created.term + 1, "a new process");
+		auto placed = loop.propose(CreatedGroup::g, "a");
+		check(placed && placed->index == 2 && placed->term == created.term + 1, "its first write places the NoOp at 1, a at 2");
+		loop.apply(CreatedGroup::g);
+		check(loop.close(CreatedGroup::g, error) && !error && loop.host->status(CreatedGroup::g) != j::GroupStatus::closed, "a close after the write releases: " + what(error));
+	}
+	Loop loop(created.disk);
+	loop.recover(CreatedGroup::g, error, options({1}));
+	loop.apply(CreatedGroup::g);
+	auto s = loop.driver->state(CreatedGroup::g);
+	check(!error && loop.sink.commands[CreatedGroup::g] == std::vector<std::string>{"a"}, "the batches after the closed record replay: a recovers: " + what(error));
+	check(s && s->role == Role::Leader && s->term == created.term + 2 && s->membership == created.membership, "and elects T + 2 with the options' membership");
+}
+
+// A2: the closed created group reopened in the same process with its closed state resumes T,
+// lazy; its first write and a kill after it recover. A reopen from the table, killed once its
+// next ballot is durable, recovers from the log's restaged record and that ballot.
+void lazy_created_reopen() {
+	CreatedGroup created;
+	std::exception_ptr error;
+	std::optional<fl::filesystem> killed;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		auto closed = loop.driver->closed_state(CreatedGroup::g);
+		check(closed.has_value(), "the created lazy leader has a closed state");
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term, "the created group");
+		created.recovered(loop, created.term, "the same process, with the closed state", closed);
+		auto placed = loop.propose(CreatedGroup::g, "a");
+		check(placed && placed->index == 2 && placed->term == created.term, "its first write places at 2 in T");
+		killed.emplace(created.disk.snapshot());
+	}
+	{
+		Loop loop(*killed);
+		loop.recover(CreatedGroup::g, error, options({1}));
+		loop.apply(CreatedGroup::g);
+		auto s = loop.driver->state(CreatedGroup::g);
+		check(!error && loop.sink.commands[CreatedGroup::g] == std::vector<std::string>{"a"}, "after a kill, a recovers from the batches after the record: " + what(error));
+		check(s && s->role == Role::Leader && s->term == created.term + 1, "and elects T + 1");
+	}
+	CreatedGroup again;
+	{
+		Loop loop(again.disk);
+		again.create(loop);
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+	}
+	{
+		Loop loop(again.disk);
+		again.recovered(loop, again.term + 1, "a reopen from the table");
+		check(loop.host->status(CreatedGroup::g) != j::GroupStatus::closed, "the table holds it open: its record is the log's");
+		killed.emplace(again.disk.snapshot());
+	}
+	Loop loop(*killed);
+	again.recovered(loop, again.term + 2, "after a kill, the restaged record and the ballot after it");
+}
+
+// A4: each new-process open of a closed created group writes its ballot, and its close
+// supersedes it: the log holds none of the group's records after each of three reopens.
+void lazy_created_reopens() {
+	CreatedGroup created;
+	std::exception_ptr error;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		check(loop.close(CreatedGroup::g, error) && !error, "closes: " + what(error));
+	}
+	for (Term n = 1; n <= 3; ++n) {
+		Loop loop(created.disk);
+		const auto how = "reopen " + std::to_string(n);
+		created.recovered(loop, created.term + n, how);
+		check(loop.host->driver(0).live(CreatedGroup::g).size() == 2, how + ": the restaged record and one ballot batch: " + std::to_string(loop.host->driver(0).live(CreatedGroup::g).size()));
+		check(loop.close(CreatedGroup::g, error) && !error, how + ": closes: " + what(error));
+		created.closed(loop, created.term + n, how);
+	}
+}
+
+// A3: a created group with founding roles or limits is released: recovery reads its founding
+// record, which the options do not give (the mutant ballot-close-ignores-founding closes it, and
+// a new process recovers the options' membership instead).
+void lazy_created_founding() {
+	constexpr GroupId g = 143;
+	fl::filesystem disk;
+	Limits lowered = limits(); lowered.log_entries = 32;
+	const Membership founding{{{1, 1, MemberRole::Voter}}, 2, 0, lowered};
+	std::exception_ptr error;
+	{
+		Loop loop(disk);
+		auto o = options({1}); o.founding = founding;
+		loop.driver->open(g, o);
+		check(loop.settle(loop.driver->create(g, j::Identity{'F', '1'}), error) && !error, "create: " + what(error));
+		auto s = loop.driver->state(g);
+		check(s && s->role == Role::Leader && s->last == 0 && s->membership == founding, "a founded lone voter leads lazy with its founding membership");
+		check(loop.close(g, error) && !error && loop.host->status(g) != j::GroupStatus::closed, "the close releases it: " + what(error));
+		check(loop.host->driver(0).live(g).size() == 3, "its log keeps the checkpoint record, the founding record and the ballot");
+	}
+	Loop loop(disk);
 	loop.recover(g, error, options({1}));
-	s = loop.driver->state(g);
-	check(!error && s && s->role == Role::Leader && s->term == 2, "it recovers its founding record and ballot, and elects term 2: " + what(error));
+	auto s = loop.driver->state(g);
+	check(!error && s && s->role == Role::Leader && s->term == 2 && s->membership == founding, "a new process recovers the founding membership from its record: " + what(error));
+}
+
+// A1: Driver::close's mode reaches the Store. A close made now (the default) commits the table
+// record; a deferred one stages it until Host::commit_closes, the group open in the table; joined
+// closes take now if any asks for it. Checked over a checkpointed group and a created one.
+void close_modes() {
+	auto both = [](Loop& loop, GroupId g, Close first, Close second) {
+		bool a = false, b = false;
+		std::exception_ptr ea, eb;
+		task::spawn(task::scheduler_ref::of(loop.scheduler), loop.driver->close(g, first), [&](std::exception_ptr e) { a = true; ea = e; });
+		task::spawn(task::scheduler_ref::of(loop.scheduler), loop.driver->close(g, second), [&](std::exception_ptr e) { b = true; eb = e; });
+		loop.release();
+		check(a && b && !ea && !eb, "both closes complete: " + what(ea) + ", " + what(eb));
+	};
+	auto created = [](Loop& loop, GroupId g) { loop.lone(g); };
+	auto checkpointed = [](Loop& loop, GroupId g) {
+		loop.lone(g); loop.propose(g, "a"); loop.apply(g);
+		auto published = loop.start(checkpoint_of(loop, g, {"a"})); loop.release();
+		check(published->done && !published->error, "the checkpoint publishes: " + what(published->error));
+	};
+	for (auto [shape, make] : {std::pair<std::string, void (*)(Loop&, GroupId)>{"created", created}, {"checkpointed", checkpointed}}) {
+		fl::filesystem disk; Loop loop(disk);
+		std::exception_ptr error;
+		auto staged = [&](GroupId g) { return loop.host->status(g) == j::GroupStatus::open && loop.host->staged_close(g); };
+		auto committed = [&](GroupId g) { return loop.host->status(g) == j::GroupStatus::closed && !loop.host->staged_close(g); };
+		make(loop, 161);
+		check(loop.close(161, error) && !error && committed(161), shape + ": the default commits the record: " + what(error));
+		make(loop, 162);
+		check(loop.settle(loop.driver->close(162, Close::now), error) && !error && committed(162), shape + ": Close::now commits it: " + what(error));
+		make(loop, 163);
+		check(loop.settle(loop.driver->close(163, Close::deferred), error) && !error && staged(163), shape + ": Close::deferred stages it, the group open: " + what(error));
+		make(loop, 164);
+		both(loop, 164, Close::deferred, Close::now);
+		check(committed(164), shape + ": a deferred close joined by one made now commits");
+		make(loop, 167);
+		both(loop, 167, Close::now, Close::deferred);
+		check(committed(167), shape + ": a close made now joined by a deferred one commits");
+		make(loop, 165);
+		both(loop, 165, Close::deferred, Close::deferred);
+		check(staged(165), shape + ": two deferred closes stage");
+		check(loop.host->commit_closes() == 2 && committed(163) && committed(165), shape + ": commit_closes commits both staged records");
+		make(loop, 166);
+		check(loop.settle(loop.driver->close(166, Close::deferred), error) && !error && staged(166), shape + ": staged: " + what(error));
+		loop.recover(166, error, options({1}));
+		auto s = loop.driver->state(166);
+		check(!error && s && s->role == Role::Leader && !loop.host->staged_close(166), shape + ": a reopen withdraws the staged record: " + what(error));
+		check(loop.host->commit_closes() == 0 && loop.host->status(166) == j::GroupStatus::open, shape + ": and commit_closes leaves it open");
+		check(loop.close(166, error) && !error && committed(166), shape + ": its next close commits: " + what(error));
+	}
 }
 
 // The host's request on the Driver: a lazy leader places its NoOp; Current after.
@@ -1436,6 +1621,10 @@ const std::map<std::string, void (*)()> cases{
 	{"lazy_kill_after_reopen", &lazy_kill_after_reopen},
 	{"lazy_append_noop", &lazy_append_noop},
 	{"lazy_created_close", &lazy_created_close},
+	{"lazy_created_reopen", &lazy_created_reopen},
+	{"lazy_created_reopens", &lazy_created_reopens},
+	{"lazy_created_founding", &lazy_created_founding},
+	{"close_modes", &close_modes},
 	{"idle_cpu", &idle_cpu},
 	{"created_bytes", &created_bytes},
 	{"idle_bytes", &idle_bytes},

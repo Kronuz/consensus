@@ -6,6 +6,13 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-06
+
+### Changed
+
+- `Driver::close(id, mode)` takes journal's close mode (`consensus::Close`, an alias of `kronuz::journal::Close`) and passes it to the Store's close ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md), Close modes; Xapiand's clean close (b) item 1). `Close::now`, the default, commits the table record before the close completes, as before; `Close::deferred` stages it on the host until `Host::commit_closes()`. Closes joined on one group take `Close::now` if any asks for it (`driver_close_test close_modes`, over a created and a checkpointed group; mutants `close-drops-mode`, `close-last-mode`).
+- A group created and never written closes into the host's table when its founding record is the options' own (no founding roles or limits): the record carries the durable hard state and the log forgets the founding record and the ballots; before, the group was released and each new-process open added a ballot batch to its log. Recovery from that record rebuilds the founding record from the options and takes the record's hard state, so a new process elects the term after the ballot's; the batches after a reopen replay over it. A group with founding roles or limits is still released ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md), A created group closes over its founding record; Xapiand's clean close (b) item 2; `driver_close_test` `lazy_created_close`, `lazy_created_reopen`, `lazy_created_reopens`, `lazy_created_founding`; mutants `closed-founding-ignored`, `ballot-close-ignores-founding`, `ballot-close-ignores-log`).
+
 ## 2026-12-02
 
 ### Changed

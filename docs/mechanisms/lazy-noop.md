@@ -3,8 +3,10 @@
 A lone voter opened without a closed record elects itself with one journal batch, its ballot,
 and appends its term's NoOp only when the group first needs an entry of the term. A group that
 is then only read closes into the host's table over that ballot: the table record carries the
-closed hard state, and the log forgets the ballot batch. Xapiand's design, section (b)
-(Xapiand `docs/mechanisms/clean-close.md` at `fb31d5454`), and Detent D176.
+closed hard state, and the log forgets the ballot batch. A group created and never written closes
+the same way over its founding record when that record is the options' own. Xapiand's design,
+section (b) (Xapiand `docs/mechanisms/clean-close.md` at `fb31d5454`; its two gaps at `16cec668f`),
+and Detent D176.
 
 ## Condition (1): when the NoOp waits
 
@@ -61,11 +63,45 @@ hard state. That second case needs, when retirement begins, the Core able to clo
 (`closed_state()`: nothing persisting, applied == commit == base), its log at its base
 (`last_index() == base_index()`), and no record that changed the log after the checkpoint: the
 Worker tracks the sequence of the last founding record or log batch it appended or recovered
-(`Recovery::log_sequence`). The close then passes journal's `Store::close(closed)` the durable hard
-state as RFTHARD1 (magic, term, vote, commit, CRC32C: 36 bytes), and the journal writes it in the
-table record's manifest and forgets the ballot batches. Any log change after the checkpoint keeps
-the old rule: the group is released and recovery replays its log. A created group never
-checkpointed has its founding record after its (empty) checkpoint record, so it is released.
+(`Recovery::log_sequence`). The close then passes journal's `Store::close(closed, mode)` the durable
+hard state as RFTHARD1 (magic, term, vote, commit, CRC32C: 36 bytes), and the journal writes it in
+the table record's manifest and forgets the ballot batches. Any log change after the checkpoint
+keeps the old rule: the group is released and recovery replays its log.
+
+## A created group closes over its founding record
+
+A group created and never checkpointed has a bare checkpoint record (base sequence 0, no
+checkpoint, version 1), its founding record at sequence 1, then its ballots. When the founding
+record is the options' own (`Worker::options_founding`: a voter's configuration with no founding
+roles or limits, so `encode_initialization(configuration, founding) ==
+encode_initialization(configuration)`), the options rebuild everything it founds, and
+`closes_over_ballot` accepts that record (`log_sequence_ == 1` over a bare frontier) as it accepts
+the ballots: the close writes the durable hard state into the table record, and the log forgets
+the founding record and the ballots. A group with founding roles or limits (RFTINIT2) keeps the
+release: a new process recovers with its options, which do not carry the founding, so only the
+record knows it. A joiner's join record keeps the release too.
+
+Recovery meets the record as a bare frontier at sequence S > 0 with a closed hard state; the
+journal calls no restore for it, and replays the batches after S. The Worker holds those batches
+until the frontier names the record, then replays the options' founding record at 1, supersedes
+through S with the record's hard state (`Recovery::supersede`, which also checks that its commit
+index is 0, the log being empty), and replays the held batches after it, so they are checked
+against the record's hard state as batches after a bundle are. The held batches are a copy of the
+records the journal holds for the replay, at most the group's live log. A bare frontier with a
+closed hard state the options cannot rebuild (a joiner), at S = 0, or after a replayed founding
+record is corruption.
+
+## Close modes
+
+`Driver::close(id, mode)` passes `mode` to `Store::close` when the Worker closes its Store
+(`Worker::close_mode`, read by `close_store`). `Close::now`, the default, commits the table record
+before the close completes; `Close::deferred` stages it on the host, the group open in the table,
+until `Host::commit_closes()` commits every staged record at once (journal's
+`docs/mechanisms/clean-close.md`, Staged closes, for the staged window's rules: a reopen
+withdraws the record, a park skips the group). The mode applies only to a close into the table: a
+released group has no record. Closes joined on one group take `Close::now` if any of them asks for
+it; the Driver sets the mode each time a close joins, so it is in force before the Worker's
+retirement reaches `close_store`. `leave` closes now.
 
 ## Recovery takes the later hard state
 
@@ -82,17 +118,28 @@ harmlessly: its bundle's hard state is at least as late.
 | After the table record | closed, hard state T in the record: the same process resumes T (its closed state), a new one elects T + 1 |
 | After a reopen from the table, before the next ballot | the restaged record holds T: elects T + 1 |
 | After a lazy leader's first batch, before its commit | commit < last: the NoOp at election, which commits the entry |
+| A created group only read, before its close | the bare checkpoint record, the founding record, the ballot T: replays them, elects T + 1 |
+| A created group, after the table record | closed, bare, hard state T: the options' founding record, then T; the same process resumes T, a new one elects T + 1 |
+| A created group, after a reopen from the table and its next ballot T + 1 | the restaged bare record (T), then the ballot: T + 1, elects T + 2 |
+| A created group reopened, after its first write | the restaged bare record, then the write's batch: the entries recover over T |
+| A deferred close, before `commit_closes` | the table holds the group open and its log is not forgotten: as before the close |
 
 ## Tests and mutants
 
 `test/lazy_noop_test.cc` covers the Core rows and `Recovery::supersede`; `test/driver_close_test.cc`
-(`lazy_close`, `lazy_kill_after_reopen`, `lazy_created_close`, `lazy_append_noop`, `lazy_batch_one`) covers the
-close and recovery through the Driver over faultfs; `test/membership_test.cc` the D4 handoff. The
+(`lazy_close`, `lazy_kill_after_reopen`, `lazy_created_close`, `lazy_created_reopen`,
+`lazy_created_reopens`, `lazy_created_founding`, `close_modes`, `lazy_append_noop`, `lazy_batch_one`)
+covers the close and recovery through the Driver over faultfs; `test/membership_test.cc` the D4
+handoff. The
 seeded faults in `test/driver_mutants.py`: `lazy-any-commit` (drops commit == last; the D4 target
 defers), `lazy-ignores-batch` (defers at one entry per batch; the first write never places), `closed-bundle-only` (keeps the bundle's term; a new process re-elects T),
 `closed-table-only` (merges only from the table; recovery after a reopen and a kill re-elects T),
 `supersede-drops-vote` (an equal-term record's vote is lost where the bundle has none),
-`ballot-close-ignores-log` (a created group forgets its founding record), `change-skips-noop`,
+`ballot-close-ignores-log` (a created group with founding limits forgets its founding record),
+`ballot-close-ignores-founding` (the same, through the options' founding test alone),
+`closed-founding-ignored` (recovery over a created group's closed record keeps hard state 0; a new
+process re-elects T), `close-drops-mode` (a deferred close commits at once), `close-last-mode`
+(joined closes take the last one's mode), `change-skips-noop`,
 `lazy-refuses-reads`, `lazy-index-ignores-noop` (consensus_test: a proposal near index exhaustion
 must leave room for the NoOp ahead of it), `staged-counts-noop` (driver_pipeline_test: the NoOp
 is no proposal in the pipeline's depth), and `pack-pre-clean-close-bound` (worker_test

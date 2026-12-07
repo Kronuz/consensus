@@ -290,7 +290,7 @@ public:
 	const HardState& durable_hard_state() const noexcept { return durable_; }
 	const FixedConfiguration& configuration() const noexcept { return configuration_; }
 	// The membership in force (the newest Configuration entry in the log, committed or not)
-	// and the newest committed one (Track C, D1).
+	// and the committed one: the newest at or below the durable commit index (Track C, D1).
 	const Membership& membership() const noexcept { return configs_.empty() ? base_membership_ : configs_.rbegin()->second; }
 	const Membership& committed_membership() const noexcept { return membership_at(durable_.commit_index); }
 	// The membership in force at `index`: the newest Configuration entry at or below it.

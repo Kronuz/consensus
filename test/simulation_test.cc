@@ -34,7 +34,10 @@
 //     also after a repair (Track C, D10) rewinds a node's application and replays it;
 //   - one grant per voter per term, across restarts;
 //   - durability when sent: a vote grant, or an append acknowledgement, is backed by the
-//     sender's durable state at the moment it is sent.
+//     sender's durable state at the moment it is sent;
+//   - the committed membership is the newest configuration at or below the commit index in
+//     the node's durable log (its base's, below the first), and its index never decreases,
+//     across leader changes, partitions, truncations, installs and restarts.
 // After the run the group heals, elects a leader, and commits a new entry. Then the same
 // group runs through the Driver on journal hosts (driver_simulation.cc), a tenth of the seeds.
 //   simulation_test [seeds] [steps] [first seed]   (defaults 200, 10000, 1; SIM_DRIVER_SEEDS
@@ -189,6 +192,7 @@ public:
 
 			detect();
 			if (step % 16 == 0) { check_logs(); check_memberships(); }
+			if (membership_changes_ || step % 16 == 0) { check_committed_memberships(); }
 			bool any = false;
 			for (auto& [i, m] : nodes_) { any |= m.up && m.core->role() == Role::Leader; rested_steps += m.up && m.core->resting(); }
 			led_steps += any;
@@ -777,6 +781,30 @@ private:
 			}
 		}
 	}
+	// The committed membership: the newest configuration at or below the node's durable commit
+	// index, its base's below the first (counted at the base index). Its index never decreases
+	// for a node, across restarts, and a configuration's value is the one every node committed.
+	void check_committed_memberships() {
+		auto same = [](const Membership& a, const Membership& b) { return a.members == b.members && a.leaving == b.leaving && a.next_incarnation == b.next_incarnation; };
+		for (const auto& [id, n] : nodes_) {
+			if (!n.up || n.pending || n.checkpointing || n.installing) { continue; }
+			const auto& d = n.durable;
+			const Index commit = n.core->committed();
+			Index at = d.base;
+			Membership m = d.base && d.membership ? *d.membership : (n.joiner && !d.base ? Membership{} : founding_);
+			for (Index i = std::min(commit, d.last()); i > d.base; --i) {
+				if (const auto& e = d.log[i - d.base - 1]; e.kind == EntryKind::Configuration) { m = decode_membership(e.payload); at = i; break; }
+			}
+			const auto where = "node " + std::to_string(id) + " at commit " + std::to_string(commit) + ": ";
+			if (!same(n.core->committed_membership(), m)) { fail(where + "its committed membership is not its durable log's at " + std::to_string(at)); }
+			if (auto agreed = memberships_.find(at); at > d.base && agreed != memberships_.end() && !same(agreed->second, m)) { fail(where + "the configuration at " + std::to_string(at) + " differs from the one applied"); }
+			auto [seen, fresh] = committed_seen_.try_emplace(id, at, m);
+			if (!fresh && (at < seen->second.first || (at == seen->second.first && !same(m, seen->second.second)))) {
+				fail(where + "its committed membership moved back from " + std::to_string(seen->second.first) + " to " + std::to_string(at));
+			}
+			seen->second = {at, m};
+		}
+	}
 	void toggle_partition(NodeId id) {
 		if (!isolated_.erase(id) && isolated_.size() + 1 < nodes_.size()) { isolated_.insert(id); }
 	}
@@ -957,6 +985,7 @@ private:
 	Membership founding_ = fixed_membership(config(1, voters_));
 	bool witness_ = false;
 	std::map<Index, Membership> memberships_;
+	std::map<NodeId, std::pair<Index, Membership>> committed_seen_;  // each node's committed membership and its index
 	Limits limits_;
 	Timing timing_{60, 300, 600, 1200, 3000};  // a lost snapshot reply times out well inside the heal
 	std::map<NodeId, Node> nodes_;

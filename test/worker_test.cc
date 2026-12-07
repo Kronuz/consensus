@@ -1611,6 +1611,60 @@ void snapshot_install_reopening() {
 	} }
 }
 
+// A1: a follower Worker's latest and committed membership across a snapshot install and a
+// reopen. Leader 2's change at 2 is only the latest until it commits; its image at 4 carries
+// m2, committed at the boundary; m3 appended past it is only the latest, before and after a
+// reopen, until leader 2 commits it.
+void committed_membership_install() {
+	SnapshotFixture::Directory directory("committed-membership");
+	const auto fixed = SnapshotFixture::fixed();
+	const Membership founding = fixed_membership(fixed);
+	auto learners = [&](std::vector<NodeId> extra) { auto m = founding; for (auto id : extra) { m.members.push_back({id, id, MemberRole::Learner}); m.next_incarnation = id + 1; } return m; };
+	const Membership m1 = learners({4}), m2 = learners({4, 5}), m3 = learners({4, 5, 6});
+	auto configuration = [](Index index, const Membership& m) { return Entry{index, 1, EntryKind::Configuration, encode_membership(m)}; };
+	auto expect = [&](const Worker& worker, const Membership& latest, const Membership& committed, Index commit, const std::string& when) {
+		check(worker.committed() == commit, when + ": committed through " + std::to_string(commit) + ", got " + std::to_string(worker.committed()));
+		check(worker.membership() == latest, when + ": the latest membership");
+		check(worker.committed_membership() == committed, when + ": the committed membership");
+	};
+	auto deliver = [](Worker& worker, auto& pump, Receive message, Index commit) {
+		for (unsigned turn = 0; turn < 100 && worker.try_submit(message) != SubmitResult::Accepted; ++turn) { pump(); }
+		for (unsigned turn = 0; turn < 100 && (worker.busy() || worker.committed() < commit); ++turn) { pump(); }
+	};
+	{
+		FaultIO io(directory.path); Worker worker(io, fixed, SnapshotFixture::quota(), limits(), compact, {4, 1}, SnapshotLimits{7, 100000});
+		kronuz::journal::Identity identity{}; identity[0] = 'M'; worker.create(identity); while (!worker.ready()) { worker.run_one({0, 100}); }
+		auto drain = [&] { for (const auto& action : worker.take_actions()) { if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); } } };
+		auto pump = [&] { worker.run_one({0, 100}); drain(); }; worker.try_submit(Start{}); drain();
+		expect(worker, founding, founding, 0, "started");
+		deliver(worker, pump, Receive{2, AppendRequest{1, 41, 0, 0, 1, 0, {{1, 1, EntryKind::NoOp, ""}, configuration(2, m1)}}}, 1);
+		expect(worker, m1, founding, 1, "m1 appended at 2, commit 1");
+		SnapshotContext context{2, 1, 13, 17, {fixed.cluster, fixed.configuration, 7, 4, 1, 5, kronuz::journal::crc32c("image"), m2}};
+		auto id = worker.reserve_snapshot(context); if (!id) { check(false, "the follower reserves leader 2's image"); return; }
+		worker.offer_snapshot_chunk(*id, 0, "image", true); Token eof = 0;
+		for (unsigned turn = 0; turn < 200 && !eof; ++turn) { pump(); if (auto view = worker.validation_chunk()) { if (view->verified_eof) { eof = view->chunk; } worker.consume_validation(*id, view->chunk); } }
+		check(eof && worker.validation_succeeded(*id, eof) == ValidationAck::Accepted && worker.request_install(*id) == SubmitResult::Accepted, "the image validates and its install is admitted");
+		std::optional<SnapshotActivation> activation;
+		for (unsigned turn = 0; turn < 200 && !activation && !worker.fenced(); ++turn) { pump(); activation = worker.snapshot_activation(); }
+		check(activation && worker.snapshot_activated(*id, activation->token) == ValidationAck::Accepted, "the install publishes and activates");
+		for (unsigned turn = 0; turn < 200 && worker.busy(); ++turn) { pump(); }
+		check(worker.base_index() == 4 && !worker.fenced(), "the image is the base at 4");
+		expect(worker, m2, m2, 4, "installed at 4");
+		deliver(worker, pump, Receive{2, AppendRequest{1, 42, 4, 1, 4, 0, {configuration(5, m3)}}}, 4);
+		for (unsigned turn = 0; turn < 20; ++turn) { pump(); }
+		expect(worker, m3, m2, 4, "m3 appended at 5 past the image");
+	}
+	FaultIO io(directory.path); Worker worker(io, fixed, SnapshotFixture::quota(), limits(), compact, {4, 1}, SnapshotLimits{7, 100000});
+	worker.recover([](auto&) {});
+	for (unsigned turn = 0; turn < 200 && !worker.ready(); ++turn) { worker.run_one({0, 100}); }
+	check(worker.ready() && worker.base_index() == 4, "the follower reopens from the image");
+	expect(worker, m3, m2, 4, "reopened");
+	auto drain = [&] { for (const auto& action : worker.take_actions()) { if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); } } };
+	auto pump = [&] { worker.run_one({0, 100}); drain(); }; worker.try_submit(Start{}); drain();
+	deliver(worker, pump, Receive{2, AppendRequest{1, 43, 5, 1, 5, 0, {}}}, 5);
+	expect(worker, m3, m3, 5, "m3 committed after the reopen");
+}
+
 void snapshot_install_admission() {
 	for (bool all_control_slots : {false, true}) {
 		SnapshotFixture fixture("install-admission-" + std::to_string(all_control_slots)); auto& worker = fixture.worker;
@@ -2427,6 +2481,7 @@ void continuation_pack_size() {
 
 int main(int argc, char** argv) {
 	try {
+		if (argc == 2 && std::string_view(argv[1]) == "--committed-membership") { committed_membership_install(); std::cout << checks << " committed membership checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--turn-room") { batch_turn_room(); std::cout << checks << " turn room checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--retained-regressions") { founding_and_join_records(); retained_checkpoint_funding(); std::cout << checks << " retained Worker checks, " << failures << " failures\n"; return failures ? 1 : 0; }
@@ -2441,6 +2496,6 @@ int main(int argc, char** argv) {
 		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); continuation_pack_size(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
 		for (unsigned mode : {1u, 2u, 3u, 5u}) { binary_transfer_integration(65553, mode); }
 		windowed_snapshot_transfer();
-		owned_snapshot_sources(); snapshot_reception_and_validation(); snapshot_policy_and_rejection(); snapshot_cancellation_phases(); snapshot_read_faults(); snapshot_restart_cleanup(); snapshot_protocol_progress(); snapshot_installation(); snapshot_rejection_branches(); snapshot_old_application(); snapshot_install_reopening(); snapshot_install_admission(); snapshot_publication_faults(); maintenance_preserves_protocol_timers(); real_worker(); partial_control_pack(); failures_and_multi_action_output(); interrupted_initialization(); checkpoint_crash_and_progress(); preparation_preserves_protocol_timers(); checkpoint_cancellation_and_completion(); checkpoint_faults(); worker_repair(); } catch (const std::exception& error) { check(false, error.what()); }
+		owned_snapshot_sources(); snapshot_reception_and_validation(); snapshot_policy_and_rejection(); snapshot_cancellation_phases(); snapshot_read_faults(); snapshot_restart_cleanup(); snapshot_protocol_progress(); snapshot_installation(); snapshot_rejection_branches(); snapshot_old_application(); snapshot_install_reopening(); committed_membership_install(); snapshot_install_admission(); snapshot_publication_faults(); maintenance_preserves_protocol_timers(); real_worker(); partial_control_pack(); failures_and_multi_action_output(); interrupted_initialization(); checkpoint_crash_and_progress(); preparation_preserves_protocol_timers(); checkpoint_cancellation_and_completion(); checkpoint_faults(); worker_repair(); } catch (const std::exception& error) { check(false, error.what()); }
 	std::cout << checks << " worker checks, " << failures << " failures\n"; return failures ? 1 : 0;
 }

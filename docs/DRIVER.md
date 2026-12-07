@@ -152,8 +152,9 @@ public:
 	task::task<void> close(GroupId);            // retirement until drained; no caller token
 	task::task<void> leave(GroupId);            // close, then delete the group's log, checkpoint and image (Leave and rejoin)
 
-	// On the loop: an open group's role, term, leader, indexes (last: its log end) and membership in force.
-	struct GroupState { Role role; Term term; NodeId leader; Index committed, applied, last; Membership membership; bool resting = false; };
+	// On the loop: an open group's role, term, leader, indexes (last: its log end), its latest
+	// membership and its committed one (Membership in GroupState).
+	struct GroupState { Role role; Term term; NodeId leader; Index committed, applied, last; Membership membership, committed_membership; bool resting = false; };
 	std::optional<GroupState> state(GroupId) const;
 	// The closed state (RFTCLOS1) when the group can close now: started, no call or frame
 	// waiting, at rest at a checkpoint covering applied; bound to the host table's incarnation.
@@ -172,6 +173,33 @@ T run(Driver<Sink>& driver, task::blocking_scheduler& scheduler, task::task<T> w
 
 }  // namespace kronuz::consensus
 ```
+
+## Membership in GroupState
+
+`state(id)` answers two memberships, both the Core's and both read when it is called
+(`Worker::membership()` and `Worker::committed_membership()` answer the same):
+
+- `membership`, the latest: the newest Configuration entry in the log, committed or not, else
+  the base's (the founding membership, a checkpoint's or an installed image's; empty for a
+  joiner before its first). It is the one the Core acts on (Track C, D1): quorums, votes and
+  replication follow it from its append. A new leader whose log lacks the entry truncates it, and
+  `membership` moves back to the entry before it.
+- `committed_membership`: the newest Configuration entry at or below the commit index, else the
+  base's. It moves only forward, with the commit index, and no leader rolls it back. A host that
+  answers who the group's members are (Xapiand's `members`) reads this one.
+
+| Event | `membership` | `committed_membership` |
+|---|---|---|
+| a Configuration entry appended (`change_membership` on the leader, an append on a follower) | the new entry's | unchanged |
+| the commit index reaches the entry (durable on a lone voter: at once, after a lazy leader's NoOp) | unchanged | the entry's |
+| a conflicting leader truncates uncommitted entries | the newest entry left, else the base's | unchanged (never truncated) |
+| a checkpoint compacts the log | unchanged | unchanged (the base takes the membership at its boundary) |
+| a snapshot installs at a boundary | the image's, or a retained suffix's newest entry | the newest at or below the new commit index (at least the boundary) |
+| `recover` (a restart or a reopen) | the recovered log's newest entry, else the base's | the newest at or below the durable commit index |
+
+Both are empty until the group's Core exists (`create` or `recover` started it). The commit
+index is the durable one (`committed`), so a restart never shows a committed membership the node
+had not persisted as committed.
 
 ## What completes when
 

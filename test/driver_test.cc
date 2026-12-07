@@ -679,6 +679,95 @@ void witness_removal_restart() {
 	witness_case::expect(loop, g, 7, 0, 7, "removed at 7 after a restart at 6");
 }
 
+// A1: GroupState's latest and committed membership on joiner 4, fed by hand: a change appended
+// and not committed is only the latest; committed, it is both; a conflicting leader's truncation
+// takes the latest back to the earlier change, still uncommitted, then to the committed one;
+// a restart restores both from the log and the durable commit index.
+namespace committed_case {
+Membership learners(std::vector<NodeId> extra) {
+	Membership m{{{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Voter}, {3, 3, MemberRole::Voter}}, 4, 0};
+	for (auto id : extra) { m.members.push_back({id, id, MemberRole::Learner}); m.next_incarnation = id + 1; }
+	return m;
+}
+const Membership m1 = learners({4}), m2 = learners({4, 5}), m3 = learners({4, 5, 6}), m4 = learners({4, 5, 6, 7});
+const Membership m5 = [] { auto m = learners({4}); m.next_incarnation = 6; return m; }();  // 5 removed from m2
+Entry configuration(Index index, Term term, const Membership& m) { return Entry{index, term, EntryKind::Configuration, encode_membership(m)}; }
+void append(Loop& loop, GroupId g, NodeId leader, Term term, Token rpc, LogBoundary previous, Index commit, std::vector<Entry> entries) {
+	loop.driver->receive(g, Receive{leader, AppendRequest{term, rpc, previous.index, previous.term, commit, 0, std::move(entries)}});
+	loop.release();
+	loop.apply(g);
+}
+void expect(Loop& loop, GroupId g, const Membership& latest, const Membership& committed, Index commit, const std::string& when) {
+	auto s = loop.driver->state(g);
+	check(s && s->committed == commit, when + ": committed through " + std::to_string(commit) + ", got " + std::to_string(s ? s->committed : 0));
+	check(s && s->membership == latest, when + ": the latest membership");
+	check(s && s->committed_membership == committed, when + ": the committed membership");
+}
+}  // namespace committed_case
+
+void committed_membership() {
+	using namespace committed_case;
+	constexpr GroupId g = 91;
+	fl::filesystem disk;
+	{
+		Loop loop(disk);
+		loop.current = g;
+		loop.driver->open(g, options({}, 4));
+		std::exception_ptr error;
+		check(loop.settle(loop.driver->create(g, j::Identity{'C', 'M'}), error) && !error, "a joiner creates its group");
+		expect(loop, g, Membership{}, Membership{}, 0, "created");
+		append(loop, g, 1, 1, 1, {0, 0}, 2, {Entry{1, 1, EntryKind::NoOp, {}}, configuration(2, 1, m1), Entry{3, 1, EntryKind::Command, "a"}, configuration(4, 1, m2)});
+		expect(loop, g, m2, m1, 2, "m2 appended at 4, commit 2");
+		append(loop, g, 1, 1, 2, {4, 1}, 4, {});
+		expect(loop, g, m2, m2, 4, "m2 committed");
+		append(loop, g, 1, 1, 3, {4, 1}, 4, {configuration(5, 1, m3), Entry{6, 1, EntryKind::Command, "b"}, configuration(7, 1, m4)});
+		expect(loop, g, m4, m2, 4, "m3 at 5 and m4 at 7 appended");
+		// Leader 2, term 2, holds 5 and 6 but not 7: its NoOp at 7 truncates m4.
+		append(loop, g, 2, 2, 4, {6, 1}, 4, {Entry{7, 2, EntryKind::NoOp, {}}});
+		expect(loop, g, m3, m2, 4, "leader 2 truncated m4");
+		// Leader 3, term 3, holds through 4: its NoOp at 5 truncates m3.
+		append(loop, g, 3, 3, 5, {4, 1}, 4, {Entry{5, 3, EntryKind::NoOp, {}}});
+		expect(loop, g, m2, m2, 4, "leader 3 truncated m3");
+		append(loop, g, 3, 3, 6, {5, 3}, 5, {configuration(6, 3, m5)});
+		expect(loop, g, m5, m2, 5, "m5 appended at 6, commit 5");
+	}
+	Loop loop(disk);
+	loop.current = g;
+	loop.driver->open(g, options({}, 4));
+	std::exception_ptr error;
+	check(loop.settle(loop.driver->recover(g, [](j::ArtifactReader&) {}), error) && !error, "recover: " + what(error));
+	loop.apply(g);
+	expect(loop, g, m5, m2, 5, "recovered");
+	append(loop, g, 3, 3, 7, {6, 3}, 6, {});
+	expect(loop, g, m5, m5, 6, "m5 committed after the restart");
+}
+
+// A1: a lone voter's change is committed once its batch is durable, after the lazy leader's
+// NoOp: while the NoOp's batch is held both memberships are the founding one; while the
+// change's batch is held it is only the latest; once durable it is both.
+void committed_membership_lone() {
+	constexpr GroupId g = 92;
+	fl::filesystem disk; Loop loop(disk, true);
+	loop.lone(g);
+	const Membership founding{{{1, 1, MemberRole::Voter}}, 2, 0};
+	const Membership next{{{1, 1, MemberRole::Voter}, {2, 2, MemberRole::Learner}}, 3, 0};
+	auto s = loop.driver->state(g);
+	check(s && s->role == Role::Leader && s->last == 0 && s->membership == founding && s->committed_membership == founding, "a lazy lone leader, founding membership");
+	auto change = loop.start(loop.driver->change_membership(g, next));
+	s = loop.driver->state(g);
+	check(!change->done && loop.held.held() == 1 && s && s->last == 1 && s->committed == 0, "the NoOp's batch is held, the change waits: " + what(change->error));
+	check(s && s->membership == founding && s->committed_membership == founding, "both memberships are the founding one behind the NoOp");
+	loop.held.complete(loop.held.tickets().front()); loop.run();
+	s = loop.driver->state(g);
+	check(!change->done && loop.held.held() == 1 && s && s->last == 2 && s->committed == 1, "the NoOp committed and the change's batch is held: last " +
+		std::to_string(s ? s->last : 0) + ", committed " + std::to_string(s ? s->committed : 0) + ", held " + std::to_string(loop.held.held()));
+	check(s && s->membership == next && s->committed_membership == founding, "the appended change is only the latest");
+	loop.release();
+	s = loop.driver->state(g);
+	check(change->done && !change->error && change->value && change->value->index == 2, "the change is placed at 2: " + what(change->error));
+	check(s && s->committed == 2 && s->membership == next && s->committed_membership == next, "durable, the lone voter's change is committed at once");
+}
+
 // A wake() from another thread ends the blocking entry's sleep toward an operation deadline
 // within 50 ms (journal turn-seal.md): a journal group beside the Driver's, sealed on the same
 // turn driver, gets its open record written and the work's wait returns, round after round. A
@@ -1239,6 +1328,8 @@ const std::map<std::string, void (*)()> cases{
 	{"fence", &fence_and_shutdown},
 	{"sink_throws", &sink_throws},
 	{"truncated_promotion", &truncated_promotion},
+	{"committed_membership", &committed_membership},
+	{"committed_membership_lone", &committed_membership_lone},
 	{"witness_promotion", &witness_promotion},
 	{"witness_removal", &witness_removal},
 	{"witness_removal_restart", &witness_removal_restart},

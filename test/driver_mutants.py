@@ -7,6 +7,19 @@
 import pathlib, shutil, sys
 
 MUTANTS = {
+    # The Worker answers the latest membership as the committed one: GroupState's
+    # committed_membership runs ahead of the commit index (driver_test committed_membership,
+    # committed_membership_lone; worker_test --committed-membership).
+    "committed-membership-latest": ("worker.h",
+        "std::optional<Membership>(core_->committed_membership())",
+        "std::optional<Membership>(core_->membership())",
+    ),
+    # The Core's committed membership is the latest: the simulation's committed-membership
+    # invariant (simulation_test, built with this include copy) catches it.
+    "core-committed-membership-latest": ("core.h",
+        "const Membership& committed_membership() const noexcept { return membership_at(durable_.commit_index); }",
+        "const Membership& committed_membership() const noexcept { return membership(); }",
+    ),
     # The lazy NoOp (docs/mechanisms/lazy-noop.md) without condition (1)'s commit == last: the D4
     # handoff's target defers its NoOp (membership_test).
     "lazy-any-commit": ("core.h",

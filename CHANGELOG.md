@@ -8,6 +8,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ## 2026-12-07
 
+### Added
+
+- `Driver::GroupState::committed_membership` and `Worker::committed_membership()`: the membership in force at the commit index (the newest Configuration entry at or below it, else the base's), beside the latest one, `GroupState::membership` and `Worker::membership()`, whose name and meaning stay (the newest entry, committed or not, which a new leader can still truncate). The committed one moves only with the commit index: unchanged by an append and by a conflicting leader's truncation, the appended entry's once its index commits (at once on a lone voter, after a lazy leader's NoOp), the image's or newer after a snapshot install, and the one at the durable commit index after a restart ([docs/DRIVER.md](docs/DRIVER.md), Membership in GroupState). Xapiand's cluster answers a group's `members` from it. No wire or format change (`driver_test committed_membership`, `committed_membership_lone`; `worker_test --committed-membership`; `simulation_test`'s committed-membership invariant; mutants `committed-membership-latest`, `core-committed-membership-latest`).
+
 ### Changed
 
 - `Driver::change_membership` on a lazy leader succeeds on its first call, as it did when every election appended its NoOp ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md)). The Driver's admission asks the Core for the term's NoOp ahead of the change, and the change waits while the Core persists the NoOp and its commit, then the Core places it; before, the call appended the NoOp and failed with `rejected{NotReady}`, passing on a retry. A higher term that ends the leadership before the NoOp gets the Core's answer, `rejected{NotLeader}`, as a leader whose NoOp committed at election gets. `Core`'s `ChangeMembership` and `can_change_membership()` are unchanged (`driver_test rows`, `lazy_change_lost`; mutant `change-skips-lazy-noop`).

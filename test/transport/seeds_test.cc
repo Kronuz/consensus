@@ -2,11 +2,13 @@
 //   codec        the datagram's round trip, limits and every fault
 //   drops        malformed, oversized, wrong-version and other-cluster datagrams counted, never seeds;
 //                several services per host, a listener seeds only those it asks for
-//   processes    three processes find each other and report the same seed set (A1)
+//   processes    three processes find each other and report the same seed set (A1); run ports
+//                two processes hold at once are distinct
 //   unavailable  no route to the group: reported once, nothing thrown, no seeds (A1)
 //   forged       a forged seed whose TLS hello fails adds no member and backs off (A3)
 //   forged_rotating  the same with a new sender per datagram, after a 256-sender flood (A3)
-//   rate         the burst, then one announcement per interval plus jitter; options applied (A4)
+//   rate         the burst, then one announcement per interval plus jitter, plus the slack the loop's
+//                timers measurably had; options applied (A4)
 //   recovers     a start() that fails is retried with backoff and seeds once it succeeds
 //   receive_errors  a failing receive is counted, reported once and backed off
 //   throws       an on_dial that throws releases its seed as a failed dial
@@ -29,7 +31,9 @@
 #include <netinet/in.h>
 #include <openssl/pem.h>
 #include <atomic>
+#include <set>
 #include <spawn.h>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <sys/resource.h>
@@ -54,8 +58,30 @@ kronuz::consensus::Identity identity(char c, std::uint32_t n = 0) {
 		std::memcpy(r.data(), &n, sizeof n);
 	return r;
 }
-// A port and cluster of this run's own, so concurrent runs never hear each other.
-std::uint16_t run_port() { return std::uint16_t(20000 + std::random_device{}() % 20000); }
+// A port of this run's own, so concurrent runs never hear each other: the kernel's free ephemeral
+// port on loopback, kept bound until the process exits, so no other process is handed it (the
+// group's receivers bind 239.192.168.1, never this address). Never the default port 58880.
+std::uint16_t run_port() {
+	for (;;) {
+		const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+		sockaddr_in a{};
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		socklen_t size = sizeof a;
+		assert(fd >= 0 && ::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);  // a child process holds its own
+		assert(::bind(fd, reinterpret_cast<sockaddr *>(&a), size) == 0);
+		assert(::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &size) == 0);
+		if (ntohs(a.sin_port) != SeedOptions{}.port)
+			return ntohs(a.sin_port);  // fd stays open: the port is this run's
+	}
+}
+// Room for `n` more descriptors: the soft limit raised toward the hard one.
+void allow_descriptors(rlim_t n) {
+	rlimit limit{};
+	assert(::getrlimit(RLIMIT_NOFILE, &limit) == 0);
+	limit.rlim_cur = std::max(limit.rlim_cur, std::min(limit.rlim_max, limit.rlim_cur + n));
+	assert(::setrlimit(RLIMIT_NOFILE, &limit) == 0);
+}
 SeedOptions local(std::uint16_t port) {
 	SeedOptions o;
 	o.port = port;
@@ -281,21 +307,33 @@ int child(std::uint16_t port, std::uint16_t node_port) {
 	stop(loop, seeds);
 	return 0;
 }
+// Prints `n` ports reserved at once by run_port(), for processes to compare with its own.
+int ports(int n) {
+	allow_descriptors(rlim_t(n) + 64);
+	for (int i = 0; i < n; ++i)
+		std::printf("%u ", unsigned(run_port()));
+	return 0;
+}
 void processes(const char *self) {
 	const auto port = std::to_string(run_port());
+	// The run ports one process holds are distinct, never 58880, and never another process's.
+	constexpr int held = 500;
+	allow_descriptors(held + 64);
+	std::set<std::uint16_t> taken{std::uint16_t(std::stoi(port))};
+	for (int i = 0; i < held; ++i)
+		assert(taken.insert(run_port()).second);
 	struct Child {
 		pid_t pid;
 		int out;
 	};
-	std::vector<Child> children;
-	for (const char *node : {"9101", "9102", "9103"}) {
+	auto spawn = [&](std::vector<std::string> args) {
 		int pipe_fds[2];
 		assert(::pipe(pipe_fds) == 0);
 		posix_spawn_file_actions_t actions;
 		posix_spawn_file_actions_init(&actions);
 		posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], 1);
 		posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
-		std::vector<std::string> args{self, fixture.string(), "child", port, node, interface_};
+		args.insert(args.begin(), {self, fixture.string()});
 		std::vector<char *> argv;
 		for (auto &a : args)
 			argv.push_back(a.data());
@@ -304,17 +342,32 @@ void processes(const char *self) {
 		assert(posix_spawn(&pid, self, &actions, nullptr, argv.data(), environ) == 0);
 		posix_spawn_file_actions_destroy(&actions);
 		::close(pipe_fds[1]);
-		children.push_back({pid, pipe_fds[0]});
-	}
-	std::vector<std::string> sets;
-	for (auto &c : children) {
+		return Child{pid, pipe_fds[0]};
+	};
+	// Reads a child's output to its end and reaps it.
+	auto finish = [](Child c, int &status) {
 		std::string out;
 		char buffer[256];
 		for (ssize_t n; (n = ::read(c.out, buffer, sizeof buffer)) > 0;)
 			out.append(buffer, std::size_t(n));
 		::close(c.out);
-		int status = 0;
 		assert(::waitpid(c.pid, &status, 0) == c.pid);
+		return out;
+	};
+	int status = 0;
+	std::istringstream others(finish(spawn({"ports", std::to_string(held)}), status));
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	int heard = 0;
+	for (unsigned p; others >> p; ++heard)
+		assert(p != SeedOptions{}.port && taken.insert(std::uint16_t(p)).second);
+	assert(heard == held);
+	std::printf("processes: %zu run ports held at once by two processes, all distinct\n", taken.size());
+	std::vector<Child> children;
+	for (const char *node : {"9101", "9102", "9103"})
+		children.push_back(spawn({"child", port, node, interface_}));
+	std::vector<std::string> sets;
+	for (auto &c : children) {
+		const auto out = finish(c, status);
 		std::printf("child: %s", out.c_str());
 		if (out.starts_with("unavailable"))
 			skip(out.substr(12, out.find('\n') - 12));
@@ -535,6 +588,13 @@ void rate() {
 		interface_.empty() ? asio::ip::address_v4::any() : asio::ip::make_address_v4(interface_)));
 	std::vector<Clock::time_point> heard;
 	std::size_t foreign = 0;
+	// The slack the loop's timers had at each wait: as datagram k is heard, a probe timer on this
+	// loop is armed for the longest wait, interval plus jitter. The source armed its wait before
+	// (its send completes before the datagram is read), so it fires no later than the probe;
+	// slack[k] is how late the probe fired, which the gap after datagram k may add.
+	const auto longest = o.interval + o.jitter;
+	std::vector<Clock::duration> slack;
+	std::vector<std::unique_ptr<asio::steady_timer>> probes;
 	std::array<char, 1024> buffer;
 	asio::ip::udp::endpoint from;
 	std::function<void()> receive = [&] {
@@ -542,9 +602,15 @@ void rate() {
 			if (e)
 				return;
 			Announcement a;
-			if (decode_announcement({buffer.data(), n}, a) == SeedFault::none && a.sender == seeds.sender())
+			if (decode_announcement({buffer.data(), n}, a) == SeedFault::none && a.sender == seeds.sender()) {
 				heard.push_back(Clock::now());
-			else
+				slack.push_back(Clock::duration::zero());
+				auto *probe = probes.emplace_back(std::make_unique<asio::steady_timer>(loop.io, longest)).get();
+				probe->async_wait([&slack, probe, k = slack.size() - 1](asio::error_code e) {
+					if (!e)
+						slack[k] = Clock::now() - probe->expiry();
+				});
+			} else
 				++foreign;
 			receive();
 		});
@@ -572,14 +638,19 @@ void rate() {
 	stop(loop, seeds);
 	raw.close();
 	loop.run_for(20ms);
-	std::printf("rate: %zu datagrams in 1.5 s, %llu sent, %zu from other sources, the host's lag %lld ms\n",
-				heard.size(), (unsigned long long)seeds.stats().announced, foreign, (long long)lagged.count());
+	probes.clear();
+	const auto worst = slack.empty() ? Clock::duration::zero() : *std::max_element(slack.begin(), slack.end());
+	std::printf("rate: %zu datagrams in 1.5 s, %llu sent, %zu from other sources, the host's lag %lld ms, "
+				"its timers' slack up to %lld us\n",
+				heard.size(), (unsigned long long)seeds.stats().announced, foreign, (long long)lagged.count(),
+				(long long)std::chrono::duration_cast<std::chrono::microseconds>(worst).count());
 	// The burst: three within 80 ms of the start (20 ms nominal; without it the third is past 200 ms).
 	assert(heard.size() >= 3 && heard[2] - start < 80ms + lagged);
-	// Then each gap is one interval plus at most its jitter, and the host's lag when it stalled one.
+	// Then each gap is one interval plus at most its jitter, the slack the loop's timers had at that
+	// wait, and the host's lag when it stalled one.
 	for (std::size_t i = 3; i < heard.size(); ++i) {
 		const auto gap = heard[i] - heard[i - 1];
-		assert(gap >= 90ms && gap <= 150ms + lagged);
+		assert(gap >= 90ms && gap <= longest + slack[i - 1] + lagged);
 	}
 	// 1.5 s holds at most 3 + 1500 / 100 datagrams; at least 3 + 1500 / 150 - 3, less one per 150 ms of lag.
 	assert(heard.size() <= 18 && heard.size() + std::size_t(lagged / 150ms) >= 10);
@@ -752,6 +823,8 @@ int main(int argc, char **argv) {
 	}
 	if (name == "skip")
 		skip("this case always skips");
+	if (name == "ports")
+		return ports(std::stoi(argv[3]));
 	if (name == "require")
 		return require(argv[0]), 0;
 	if (name != "codec" && name != "unavailable")

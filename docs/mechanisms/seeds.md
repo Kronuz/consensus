@@ -115,7 +115,8 @@ The threat model is the trusted cluster's: honest faults and the perimeter, not 
 - `codec`: the round trip, the largest datagram (321 bytes), every truncation, and each fault.
 - `drops`: oversized, malformed, wrong-version and other-cluster datagrams counted and never
   seeds; a host announcing three services seeded only with the two a listener asks for.
-- `processes`: three processes on one host find each other and report the same seed set.
+- `processes`: three processes on one host find each other and report the same seed set; the
+  run ports two processes hold at once (501 and 500) are all distinct and never 58880.
 - `unavailable`: an interface no device has: reported once, nothing thrown, no seeds.
 - `drops` also floods 64 ports from one address at a listener with `per_address` 4: that address
   holds 4 entries, the rest counted in `address_full`.
@@ -125,9 +126,13 @@ The threat model is the trusted cluster's: honest faults and the perimeter, not 
 - `forged_rotating`: the same forger flooding 256 senders, then a new sender per datagram: one
   seed, the same backoff bound, and a genuine node started after the flood joins.
 - `rate`: the burst within 80 ms, then gaps of at least one interval and at most one interval
-  plus jitter and the host's measured lag, timed on the source's own datagrams (its sender; a
-  concurrent case on the same port is counted apart); the TTL and interface reach the sending
-  socket; the defaults and every refused option.
+  plus jitter, the slack the loop's timers had at that wait, and the host's measured lag, timed
+  on the source's own datagrams (its sender; any other source on the port is counted apart); the
+  TTL and interface reach the sending socket; the defaults and every refused option. The slack is
+  measured, not assumed: as each datagram is heard, a probe timer on the same loop is armed for
+  interval plus jitter; the source armed its own wait first, so it fires no later than the probe,
+  and the gap may add what the probe fired late by (up to about 1 ms on macOS, which coalesces
+  timers).
 - `recovers`: a `start()` with no file descriptor left fails, retries at 50 and 150 ms, reports
   once, and seeds once descriptors are back.
 - `receive_errors`: a receiving descriptor turned into a pipe fails every receive: 3 to 6 failures
@@ -137,7 +142,10 @@ The threat model is the trusted cluster's: honest faults and the perimeter, not 
 - `require`: the always-skipping case exits 77, and 1 where `CI` or `CONSENSUS_SEEDS_REQUIRE` is set.
 
 Announcements in tests stay on the host (TTL 0) on loopback, or on the default interface where
-loopback carries no multicast; a host where neither works skips the cases with the reason. Where
+loopback carries no multicast; a host where neither works skips the cases with the reason. Each
+run's port is its own: the kernel's free ephemeral port on 127.0.0.1, held by a socket until the
+process exits, so concurrent cases and suites on one host never share a group port (the group's
+receivers bind 239.192.168.1, so the held socket hears nothing). Where
 `CI` (GitHub Actions sets it, and the FreeBSD VM receives it) or `CONSENSUS_SEEDS_REQUIRE` is set,
 that is a failure, so CI never passes these cases by skipping them. The `forged` cases dial over
 the transport's TLS, whose OpenSSL `write()` to a closed peer raises `SIGPIPE` where

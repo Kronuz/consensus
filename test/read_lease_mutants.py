@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
+change drops one rule. The plain test at it, `test/read_lease.sh BUILD CASE` with the case named
+below, or the simulation for "simulation" (`campaign job submit --fails-without --commit SHA`),
+proves the case catches it.
+
+    test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
+    test/read_lease_mutants.py --list         names every mutant and its case"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "transport"))
+import mutant_commit  # noqa: E402
+
+C = "include/consensus/core.h"
+# name: (case, (file, search, replace))
+CASES = {
+    # A follower anchors a grant at its arrival, not at the answer it echoes.
+    "anchor-at-arrival": ("grants", (C, "answer->at + remaining - lease_rounding;", "now_ + remaining - lease_rounding;")),
+    # A restarted voter's guard does not run from its Start.
+    "start-guard-dropped": ("guards", (C, "\t\tif (held_) { leader_contact_ = now_; }\n", "")),
+    # A frame steps at the clock of the last Tick, not at its receipt.
+    "frame-at-stale-tick": ("guards", (C, "\t\tnow_ = std::max(now_, receive.at);\n", "")),
+    # A leader that leaves leadership keeps no guard.
+    "leaving-unguarded": ("guards", (C, "\t\tif (held_ && role_ == Role::Leader) { leader_contact_ = now_; }", "")),
+    # A TimeoutNow leaves before the leases granted end.
+    "timeout-now-unguarded": ("abort", (C, "\t\tif (now_ < timeout_after_) { return; }\n", "")),
+    # R3: a TimeoutNow waits only for the leader's own lease, not E - d past its newest grant's anchor.
+    "timeout-now-at-lease-end": ("transfer-wait", (C, "timeout_after_ = std::max(timeout_after_, lease->anchor + timing_.election_min - lease_rounding);",
+                                                   "timeout_after_ = std::max(timeout_after_, lease->until);")),
+    # L1: appends sent before the commit index answers reads anchor the lease.
+    "trailing-counted": ("trailing", (C, "\t\tif (!flight.recorded) { return; }\n", "")),
+    # L2: the leader counts itself outside the membership in force.
+    "leader-outside-counted": ("membership", (C, "\t\tif (is_voter(configuration_.local)) { anchors[count++] = {now_, durable_.commit_index}; }",
+                                              "\t\tanchors[count++] = {now_, durable_.commit_index};")),
+    # L3: a transfer whose TimeoutNow left aborts to leading on.
+    "abort-keeps-leading": ("abort", (C, "\t\t\tif (held_ && left) { follower(0, output); return; }\n", "")),
+    # L4: Gone and LeaderGone clear the vote guard.
+    "gone-clears-guard": ("drops", (C, "\t\tif (held_) { follower(0, output); return; }", "\t\tif (held_) { follower(0, output); leader_contact_ = 0; return; }")),
+    # L4: answers match by token alone, across a reopen.
+    "token-alone": ("identity", (C, "const bool ours = held_ && start_ && response.start == start_;", "const bool ours = held_ && start_;")),
+    # L6: an entry is dropped although none dominates it.
+    "undominated-dropped": ("staircase", (C, "while (last != entries.end() && last->until <= until) { ++last; }", "last = entries.end();")),
+    # R1: a lone voter is leased before its commit index answers reads.
+    "lone-early": ("lone", (C, "|| transfer_ || !reads_at_commit()) { return std::nullopt; }", "|| transfer_ || (!reads_at_commit() && quorum() > 1)) { return std::nullopt; }")),
+    # R2: a Void leader records appends before its commit index answers reads.
+    "void-records-early": ("unconfirmed", (C, "bool recording() const { return held_ && start_ && reads_at_commit(); }",
+                                           "bool recording() const { return held_ && start_ && (reads_at_commit() || transfer_); }")),
+    # R2: a Void leader credits appends sent before its commit index answered reads.
+    "void-credits-early": ("unconfirmed", (C, "\t\tif (!flight.recorded) { return; }\n", "\t\tif (!flight.recorded && !transfer_) { return; }\n")),
+}
+mutant_commit.MUTANTS = {name: edit for name, (case, edit) in CASES.items()}
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--list"]:
+        print("\n".join(f"{name} {case}" for name, (case, edit) in CASES.items()))
+        sys.exit(0)
+    sys.exit(mutant_commit.main())

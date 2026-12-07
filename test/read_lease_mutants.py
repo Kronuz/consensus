@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
-change drops one rule. The plain test at it, `test/read_lease.sh BUILD CASE` with the case named
-below, or the simulation for "simulation" (`campaign job submit --fails-without --commit SHA`),
-proves the case catches it.
+change drops one rule. The plain test at it, `build/consensus_read_lease_test CASE` with the case
+named below, or `build/consensus_simulation_test` for "simulation" (`campaign job submit
+--fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
 
     test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
     test/read_lease_mutants.py --list         names every mutant and its case"""

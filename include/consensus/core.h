@@ -516,14 +516,16 @@ private:
 	// `left`: a TimeoutNow went out; with read leases its abort steps the leader down.
 	struct Transfer { NodeId target; Token token; std::uint64_t until; bool sent = false, left = false; };
 	// A follower's read lease (docs/mechanisms/read-lease.md), for its leader in its term: the ring
-	// of its last answers to it (the leader's start and rpc, and when it answered), and the entries
-	// grants added, sorted by index with `until` rising, so none dominates another.
+	// of its last answers to it (the leader's start and rpc, and when it answered), the newest rpc
+	// it answered of each start, and the entries grants added, sorted by index with `until`
+	// rising, so none dominates another.
 	struct LeaseAnswer { Token start = 0, rpc = 0; std::uint64_t at = 0; };
 	struct LeaseEntry { Index index; std::uint64_t until; };
 	static constexpr std::size_t lease_ring = 16;
 	struct FollowerLease {
 		Term term = 0; NodeId leader = 0;
 		std::array<LeaseAnswer, lease_ring> ring{}; std::size_t next = 0;
+		std::vector<std::pair<Token, Token>> newest;
 		std::vector<LeaseEntry> entries;
 	};
 	// The leader's lease: until when, over state from `index`, anchored at its clock's `anchor` (s_q).
@@ -1277,7 +1279,7 @@ private:
 	FollowerLease& follower_lease() {
 		auto& lease = *held_;
 		if (lease.term != hard_.term || lease.leader != leader_) {
-			lease.term = hard_.term; lease.leader = leader_; lease.ring = {}; lease.next = 0; lease.entries.clear();
+			lease.term = hard_.term; lease.leader = leader_; lease.ring = {}; lease.next = 0; lease.newest.clear(); lease.entries.clear();
 		}
 		return lease;
 	}
@@ -1303,12 +1305,18 @@ private:
 		while (last != entries.end() && last->until <= until) { ++last; }
 		entries.insert(entries.erase(first, last), LeaseEntry{g.index, until});
 	}
-	// Each answer to the current leader goes into the ring, with the time of its step.
+	// Each first answer to an rpc of the current leader goes into the ring, with the time of its
+	// step. A duplicate or reordered append, at or below the newest rpc answered of its start,
+	// answers later than the answer its leader may have counted: it joins nothing.
 	void respond(NodeId leader, const AppendRequest& request, AppendResponse response, Actions& output) {
 		response.start = request.start;
 		if (held_) {
 			auto& lease = follower_lease();
-			lease.ring[lease.next++ % lease_ring] = LeaseAnswer{request.start, request.rpc, now_};
+			auto seen = std::find_if(lease.newest.begin(), lease.newest.end(), [&](const auto& n) { return n.first == request.start; });
+			if (seen == lease.newest.end() || request.rpc > seen->second) {
+				if (seen == lease.newest.end()) { lease.newest.emplace_back(request.start, request.rpc); } else { seen->second = request.rpc; }
+				lease.ring[lease.next++ % lease_ring] = LeaseAnswer{request.start, request.rpc, now_};
+			}
 		}
 		output.emplace_back(Send{leader, std::move(response)});
 	}

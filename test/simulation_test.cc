@@ -73,7 +73,7 @@ std::uint64_t failures = 0;
 std::uint64_t current_seed = 0;
 
 void fail(const std::string& what) {
-	if (failures++ < 20) { std::fprintf(stderr, "seed %llu: %s\n", (unsigned long long)current_seed, what.c_str()); }
+	if (failures++ < 20) { std::fprintf(stderr, "FAIL seed %llu: %s\n", (unsigned long long)current_seed, what.c_str()); }
 }
 
 FixedConfiguration config(NodeId local, std::size_t voters) {
@@ -980,7 +980,9 @@ private:
 			const double anchor = end - double(timing_.election_min - 2) / 1.01;
 			const auto ack = m.core->role() == Role::Leader ? acked_.end() : std::upper_bound(acked_.begin(), acked_.end(), anchor, [](double t, const Ack& a) { return t < double(a.at); });
 			if (ack != acked_.begin() && std::prev(ack)->most > applied) {
-				fail("node " + std::to_string(id) + " leased at " + std::to_string(applied) + " misses write " + std::to_string(std::prev(ack)->most) + " acknowledged before its anchor");
+				fail("node " + std::to_string(id) + " (role " + std::to_string(int(m.core->role())) + ", term " + std::to_string(m.core->term()) + ") leased at " + std::to_string(applied) +
+					" until " + std::to_string(until) + " (" + std::to_string(double(until) - m.local) + " left) misses write " + std::to_string(std::prev(ack)->most) +
+					" acknowledged at " + std::to_string(std::prev(ack)->at) + ", before its anchor " + std::to_string(anchor) + " (now " + std::to_string(now_) + ")");
 			}
 		}
 	}

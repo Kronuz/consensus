@@ -128,7 +128,7 @@ The control frame bound grows from 76 to 108 bytes.
 
 ## Tests
 
-- `test/read_lease_test.cc` (`test/read_lease.sh BUILD CASE`): one case per lifecycle transition,
+- `test/read_lease_test.cc` (`consensus_read_lease_test [CASE]`): one case per lifecycle transition,
   on a cluster with per-host clock rates and latency.
 - `simulation_test`'s lease seeds: clocks within 1% (a leader at +1%, a follower at -1% among
   them), frames stepped at receipt, stalls, restarts and reopens, partitions, membership changes,

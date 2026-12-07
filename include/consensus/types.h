@@ -117,6 +117,9 @@ struct Timing {
 	// Quiescence (docs/mechanisms/quiescence.md): a group at rest stops its timers, and the
 	// host's node-pair detector raises LeaderGone in their place.
 	bool quiesce = false;
+	// Read leases (docs/mechanisms/read-lease.md): the clock drift bound in parts per million. 0
+	// grants and holds no lease and keeps the vote guard as it was; invalid with quiesce.
+	std::uint64_t lease_drift = 0;
 };
 
 // Pipelined replication (Track C, D15): Append RPCs and bytes in flight per peer. One
@@ -141,6 +144,10 @@ struct TimeoutNow { Term term; Index last_index; Token token; };
 // Quiescence (docs/mechanisms/quiescence.md): the sender's replica of the group stopped in
 // `term` (its Driver reports a fence); a follower of it drops it as on LeaderGone.
 struct Gone { Term term; };
+// A leader's read lease grant (docs/mechanisms/read-lease.md): `echo`, the newest of this leader's
+// appends the follower answered; `remaining`, the leader's lease left when it sent this one;
+// `index`, the commit index the lease covers from. 0 grants nothing.
+struct LeaseGrant { Token echo = 0; std::uint64_t remaining = 0; Index index = 0; bool operator==(const LeaseGrant&) const = default; };
 struct AppendRequest {
 	Term term;
 	Token rpc;
@@ -150,6 +157,8 @@ struct AppendRequest {
 	Token read_probe;
 	std::vector<Entry> entries;
 	Index data_matched = 0;  // what every data voter has matched, for a witness's truncation (D9)
+	Token start = 0;  // the leader's Start::nonce: (start, rpc) names this append across a reopen
+	LeaseGrant lease{};
 };
 struct LogBoundary { Index index; Term term; bool operator==(const LogBoundary&) const = default; };
 struct SnapshotKey { Term leader_term; Token transfer; LogBoundary boundary; bool operator==(const SnapshotKey&) const = default; };
@@ -173,6 +182,7 @@ struct AppendResponse {
 	Index next_hint;
 	Token read_probe;
 	std::optional<LogBoundary> compacted{};
+	Token start = 0;  // the start of the append it answers
 };
 // An install request (docs/mechanisms/install-request.md): a follower whose application state
 // is lost asks its leader in `term` for the leader's image; `base` is the requester's own base
@@ -207,7 +217,9 @@ struct Tick { std::uint64_t now; std::uint64_t election_delay; };
 // `more`: further Append requests from the same peer, each starting where the one before
 // ended, received while a batch persisted (D15); one storage batch takes them all, and each
 // is answered with its own token once it is durable.
-struct Receive { NodeId authenticated_peer; Message message; std::vector<AppendRequest> more{}; };
+// `at`: the host's clock (as Tick::now) read after the frame was decoded; the Core steps it at
+// the later of its clock and `at`, as it steps a Tick at the later of its clock and Tick::now.
+struct Receive { NodeId authenticated_peer; Message message; std::vector<AppendRequest> more{}; std::uint64_t at = 0; };
 struct Propose { RequestId request; std::string command; };
 // At a leader, ReadReady once a quorum confirms its leadership and the index is applied; at a
 // follower, forwarded to its leader (ReadIndexRequest) and ReadReady once its answer is applied.

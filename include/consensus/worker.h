@@ -287,6 +287,8 @@ public:
 	NodeId leader_node() const { return core_ ? core_->leader_node() : 0; }
 	bool resting() const noexcept { return core_ && core_->resting(); }
 	bool transferring() const noexcept { return core_ && core_->transferring(); }
+	// The read lease covering `applied`, as Core time; 0 for none (Core::lease_until, read-lease.md).
+	std::uint64_t lease_until(Index applied) const { return core_ && !fenced() ? core_->lease_until(applied) : 0; }
 	Index last_index() const noexcept { return core_ ? core_->last_index() : 0; }
 	// The index a witness may truncate its log through (Core::witness_bound).
 	Index witness_bound() const noexcept { return core_ ? core_->witness_bound() : 0; }

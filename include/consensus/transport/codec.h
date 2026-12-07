@@ -9,9 +9,9 @@
 namespace kronuz::consensus::transport {
 inline std::size_t control_frame_bound(kronuz::consensus::Limits limits) {
 	constexpr auto maximum = std::numeric_limits<std::size_t>::max();
-	if (limits.rpc_bytes > maximum - 76 || limits.rpc_entries > (maximum - 76 - limits.rpc_bytes) / 32)
+	if (limits.rpc_bytes > maximum - 108 || limits.rpc_entries > (maximum - 108 - limits.rpc_bytes) / 32)
 		throw std::invalid_argument("control frame bound overflow");
-	return 76 + 32 * limits.rpc_entries + limits.rpc_bytes;
+	return 108 + 32 * limits.rpc_entries + limits.rpc_bytes;
 }
 // Versioned, bounded binary control messages. TLS admission supplies identity;
 // decoded bytes never create an authenticated peer capability.
@@ -100,6 +100,11 @@ inline std::string encode(const kronuz::consensus::Message &message,
 					bytes += entry.payload;
 				}
 				number(value.data_matched);
+				// The rpc's start and the read lease grant (docs/mechanisms/read-lease.md): 32 bytes.
+				number(value.start);
+				number(value.lease.echo);
+				number(value.lease.remaining);
+				number(value.lease.index);
 			} else if constexpr (std::is_same_v<T, AppendResponse>) {
 				number(value.rpc);
 				number(value.success);
@@ -111,6 +116,7 @@ inline std::string encode(const kronuz::consensus::Message &message,
 					number(value.compacted->index);
 					number(value.compacted->term);
 				}
+				number(value.start);
 			} else if constexpr (std::is_same_v<T, SnapshotResponse>) {
 				if (!valid_snapshot_response(value))
 					throw std::invalid_argument("invalid snapshot correlation");
@@ -215,6 +221,10 @@ inline kronuz::consensus::Message decode(std::string_view bytes, kronuz::consens
 				{index, entry_term, static_cast<EntryKind>(entry_kind), std::string(payload)});
 		}
 		value.data_matched = get64(bytes);
+		value.start = get64(bytes);
+		value.lease.echo = get64(bytes);
+		value.lease.remaining = get64(bytes);
+		value.lease.index = get64(bytes);
 		result = std::move(value);
 		break;
 	}
@@ -227,6 +237,7 @@ inline kronuz::consensus::Message decode(std::string_view bytes, kronuz::consens
 			auto index = get64(bytes), boundary_term = get64(bytes);
 			value.compacted = LogBoundary{index, boundary_term};
 		}
+		value.start = get64(bytes);
 		result = value;
 		break;
 	}

@@ -223,6 +223,7 @@ public:
 		auto* g = live(id);
 		if (!g || g->closing) { count_drop(id); return; }
 		if (g->inbox.size() >= g->inbox_limit) { ++g->dropped; return; }
+		if (g->timing.lease_drift && !message.at) { message.at = scheduler_.now() / 1'000'000; }  // its receipt, on the Tick's clock
 		g->inbox.push_back(std::move(message)); mark_ready(*g);
 	}
 	void applied(GroupId id, Applied completion) {
@@ -296,6 +297,12 @@ public:
 		auto found = groups_.find(id);
 		if (found == groups_.end() || !found->second->worker) { return std::nullopt; }
 		return found->second->worker->witness_bound();
+	}
+	// The read lease covering `applied` in the group, on the Tick's clock (ms); 0 for none
+	// (Core::lease_until, docs/mechanisms/read-lease.md).
+	std::uint64_t lease_until(GroupId id, Index applied) const {
+		auto found = groups_.find(id);
+		return found == groups_.end() || !found->second->worker ? 0 : found->second->worker->lease_until(applied);
 	}
 	std::optional<GroupState> state(GroupId id) const {
 		auto found = groups_.find(id);

@@ -54,6 +54,9 @@ struct PeerOptions {
 	// snapshot channel, a Bulk session opened or lost (docs/mechanisms/peers-wake.md). It must
 	// not throw; it may call back into Peers. Empty: none.
 	std::function<void()> wake;
+	// The host's Tick clock (Tick::now): stamps each received frame's Receive::at (read leases,
+	// docs/mechanisms/read-lease.md). Empty: 0, the Core's own clock.
+	std::function<std::uint64_t()> clock;
 };
 struct PeerStats {
 	std::uint64_t admitted = 0, rejected = 0, dropped = 0, reconnects = 0;
@@ -725,6 +728,8 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 														  sizeof(kronuz::consensus::Entry));
 					connection->input.emplace(kronuz::consensus::Receive{
 						connection->peer, decode(frame.bytes(), configuration_.consensus)});
+					if (options_.clock)
+						std::get<kronuz::consensus::Receive>(*connection->input).at = options_.clock();
 					connection->received_at = std::chrono::steady_clock::now();
 					const auto &message = std::get<kronuz::consensus::Receive>(*connection->input).message;
 					if (auto response = std::get_if<kronuz::consensus::AppendResponse>(&message)) {

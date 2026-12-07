@@ -129,8 +129,11 @@ int main() {
 					  6,
 					  8,
 					  13,
-					  {{10, 7, EntryKind::Command, std::string("a\0b", 3)}, {11, 7, EntryKind::NoOp, {}}}},
-		AppendResponse{7, 11, true, 11, 12, 13, LogBoundary{8, 6}},
+					  {{10, 7, EntryKind::Command, std::string("a\0b", 3)}, {11, 7, EntryKind::NoOp, {}}},
+					  0,
+					  5,
+					  LeaseGrant{10, 900, 9}},
+		AppendResponse{7, 11, true, 11, 12, 13, LogBoundary{8, 6}, 5},
 		SnapshotResponse{7, {7, 19, {11, 7}}, SnapshotReply::Installed},
 		VoteRequest{8, 9, 6, true}, PreVoteRequest{8, 9, 6}, PreVoteResponse{7, 8, true}, TimeoutNow{7, 11, 21}, Gone{7},
 		InstallRequest{7, 11, {9, 6}}, InstallRequestResponse{7, 11, InstallRequestReply::NotLeader, 2},
@@ -226,7 +229,11 @@ int main() {
 		entry.payload.assign(maximum.command_bytes, 'x');
 	}
 	auto largest_bytes = kronuz::consensus::transport::encode(largest, maximum);
-	assert(largest_bytes.size() == 76 + 32 * largest.entries.size() + maximum.rpc_bytes);
+	assert(largest_bytes.size() == 108 + 32 * largest.entries.size() + maximum.rpc_bytes);
+	// The rpc's start and the read lease grant ride every append and answer (read-lease.md).
+	auto granted = std::get<AppendRequest>(kronuz::consensus::transport::decode(kronuz::consensus::transport::encode(messages[2])));
+	assert(granted.start == 5 && granted.lease == (LeaseGrant{10, 900, 9}));
+	assert(std::get<AppendResponse>(kronuz::consensus::transport::decode(kronuz::consensus::transport::encode(messages[3]))).start == 5);
 	assert(kronuz::consensus::transport::encode(kronuz::consensus::transport::decode(largest_bytes, maximum), maximum) ==
 		   largest_bytes);
 	for (auto bad : {kronuz::consensus::transport::encode(messages[1]), kronuz::consensus::transport::encode(messages[2]),

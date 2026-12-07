@@ -134,21 +134,25 @@ inline std::string encode_storage_batch(const StorageBatch& batch) {
 }
 
 // The closed hard state a shared group's close writes into the journal's record when that
-// record supersedes the ballot batches after the checkpoint (docs/mechanisms/lazy-noop.md):
-// RFTHARD1, term, vote (0 for none), commit, CRC32C; 36 bytes, within Journal::maximum_closed.
+// record supersedes the batches after its checkpoint, or after a created group's founding record
+// (docs/mechanisms/lazy-noop.md): RFTHARD2, term, vote (0 for none), commit, the CRC32C of the
+// group's fixed configuration (encode_initialization), CRC32C; 40 bytes, within
+// Journal::maximum_closed. Recovery refuses the record under any other configuration.
 namespace storage_detail {
-constexpr std::uint64_t closed_hard_magic = 0x3144524148544652ull;
-constexpr std::size_t closed_hard_size = 36;
+constexpr std::uint64_t closed_hard_magic = 0x3244524148544652ull;
+constexpr std::size_t closed_hard_size = 40;
+inline std::uint32_t configuration_digest(const FixedConfiguration& configuration) { return kronuz::journal::crc32c(encode_initialization(configuration)); }
 } // namespace storage_detail
-inline std::string encode_closed_hard(const HardState& hard) {
+inline std::string encode_closed_hard(const HardState& hard, const FixedConfiguration& configuration) {
 	using namespace storage_detail;
 	std::string result;
 	put64(result, closed_hard_magic); put64(result, hard.term); put64(result, hard.voted_for.value_or(0)); put64(result, hard.commit_index);
+	put32(result, configuration_digest(configuration));
 	put32(result, kronuz::journal::crc32c(result));
 	return result;
 }
-// Throws kronuz::journal::Corruption for damaged bytes.
-inline HardState decode_closed_hard(std::string_view bytes) {
+// Throws kronuz::journal::Corruption for damaged bytes or a record closed under another configuration.
+inline HardState decode_closed_hard(std::string_view bytes, const FixedConfiguration& expected) {
 	using namespace storage_detail;
 	if (bytes.size() != closed_hard_size) { throw Corruption("closed hard state length"); }
 	auto tail = bytes.substr(closed_hard_size - 4);
@@ -158,6 +162,7 @@ inline HardState decode_closed_hard(std::string_view bytes) {
 	if (auto vote = get64(bytes)) { hard.voted_for = vote; }
 	hard.commit_index = get64(bytes);
 	if (hard.term == 0 && hard.voted_for) { throw Corruption("closed hard state ballot"); }
+	if (get32(bytes) != configuration_digest(expected)) { throw Corruption("stored fixed configuration does not match"); }
 	return hard;
 }
 

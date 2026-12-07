@@ -41,17 +41,64 @@ MUTANTS = {
          "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n",
          "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n\t\tconst bool tabled = mutant_host_ && mutant_host_->status(mutant_group_) == kronuz::journal::GroupStatus::closed;\n"),
         ("worker.h",
-         "recovery.supersede(selected.sequence, decode_closed_hard(selected.closed));",
-         "recovery.supersede(selected.sequence, tabled ? decode_closed_hard(selected.closed) : HardState{});"),
+         "recovery.supersede(selected.sequence, decode_closed_hard(selected.closed, configuration_));",
+         "recovery.supersede(selected.sequence, tabled ? decode_closed_hard(selected.closed, configuration_) : HardState{});"),
         ("worker.h",
          "\tstd::string initialization_;\n",
          "\tstd::string initialization_;\n\tkronuz::journal::Host* mutant_host_ = nullptr; std::uint64_t mutant_group_ = 0;\n"),
     ],
-    # A close supersedes batches after a log change: a created group only read forgets its
-    # founding record (driver_close_test lazy_created_close).
+    # A close supersedes batches after a log change: a created group with founding limits forgets
+    # its founding record (driver_close_test lazy_created_founding).
     "ballot-close-ignores-log": ("worker.h",
-        " &&\n\t\t\tlog_sequence_ <= store_.frontier().base_sequence;\n",
-        ";\n",
+        "\t\treturn log_sequence_ <= frontier.base_sequence || (log_sequence_ == 1 && bare(frontier) && options_founded_);\n",
+        "\t\treturn true;\n",
+    ),
+    # A created group closes over a founding record the options do not give: a new process
+    # recovers the options' membership, not its founding limits (driver_close_test
+    # lazy_created_founding).
+    "ballot-close-ignores-founding": ("worker.h",
+        "(log_sequence_ == 1 && bare(frontier) && options_founded_)",
+        "(log_sequence_ == 1 && bare(frontier))",
+    ),
+    # Recovery from a closed record over the founding record keeps the options' hard state, not
+    # the record's: a new process re-elects the ballot's term (driver_close_test lazy_created_close).
+    "closed-founding-ignored": ("worker.h",
+        "recovery.supersede(at, hard);",
+        "recovery.supersede(at, HardState{});",
+    ),
+    # A recovered group's founding record is judged by the options, not by the record the log
+    # holds: one founded with limits, recovered (no founding handed to the Worker), closes over its
+    # founding record and a new process loses its limits (driver_close_test
+    # lazy_created_founding_recovered).
+    "founding-from-options": ("worker.h",
+        "if (sequence == 1) { options_founded_ = options_record(bytes); }",
+        "if (sequence == 1) { options_founded_ = options_record(initial_record()); }",
+    ),
+    # Recovery does not read whether the replayed founding record is the options' own: a created
+    # group killed before its close is released by the next process's close (driver_close_test
+    # lazy_created_killed).
+    "founding-ignores-log": ("worker.h",
+        "if (sequence == 1) { options_founded_ = options_record(bytes); }",
+        "",
+    ),
+    # The closed record's configuration digest is not compared: a closed created group recovers
+    # under another fixed configuration (driver_close_test lazy_created_configuration;
+    # lazy_noop_test closed_hard).
+    "closed-configuration-unchecked": ("storage.h",
+        "\tif (get32(bytes) != configuration_digest(expected)) { throw Corruption(\"stored fixed configuration does not match\"); }\n",
+        "\tget32(bytes);\n",
+    ),
+    # Driver::close drops its mode: a deferred close commits its table record at once
+    # (driver_close_test close_modes).
+    "close-drops-mode": ("driver.h",
+        "\t\t\tg.worker->close_mode(now ? Close::now : Close::deferred);\n",
+        "",
+    ),
+    # Joined closes take the last one's mode: a deferred close joined by one made now stages
+    # (driver_close_test close_modes).
+    "close-last-mode": ("driver.h",
+        "now |= x->kind == Kind::close && !x->deferred;",
+        "now = x->kind == Kind::close ? !x->deferred : now;",
     ),
     # ChangeMembership on a lazy leader answers NotReady without appending the NoOp: it never
     # passes (lazy_noop_test change_membership).

@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
 	opt.window = 128 << 10;
 	opt.redial = 20ms;
 	opt.rpc.fetch_deadline = 5s;
-	opt.rpc.reader = [](std::string_view name) -> std::optional<std::string> { return content(name, size_of(name)); };
+	opt.rpc.reader = bytes_reader([](std::string_view name) -> std::optional<std::string> { return content(name, size_of(name)); });
 	one.open(addresses({&two}), opt);
 	two.open(addresses({&one}), opt);
 	install_echo(*one.transport);

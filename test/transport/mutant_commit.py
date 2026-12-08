@@ -92,6 +92,8 @@ MUTANTS = {
     "payload-budgets": (T + "host_transport.h", "std::uint64_t window = 2 * data_frame_bound(), data_queue = 4 * data_frame_bound();",
                         "std::uint64_t window = 2 * control_frame_bound({}), data_queue = 4 * control_frame_bound({});"),
     "post-unbounded": (T + "host_transport.h", "(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))", "false"),
+    # A7: a served fetch reply is charged only as its frames queue
+    "fetch-uncharged": (T + "host_transport.h", "\t\t\t\tif (!serving_.try_acquire(n, n))\n\t\t\t\t\treturn stop(c, rpc::Code::overloaded);\n\t\t\t\tstate->held = rpc::Charge(serving_, n);\n", ""),
     "no-credit": (T + "host_transport.h", "return !a.data.empty() && (!a.outstanding || a.outstanding + a.data.front().size() <= options_.window);",
                   "return !a.data.empty();"),
     "reader-loop-delivers": (T + "host_transport.h", "\t\t\tif (to == k) {\n\t\t\t\tdeliver(k, std::move(moved));",

@@ -385,6 +385,15 @@ template <class S, class A> void warm(S send, A arrived) {
 		std::this_thread::sleep_for(10ms);
 	}
 }
+// A FetchReader of `f`'s bytes for a name (nullopt: none), built when the name is looked up.
+template <class F> FetchReader bytes_reader(F f) {
+	return [f = std::move(f)](std::string_view name) -> std::optional<FetchFile> {
+		auto bytes = f(name);
+		if (!bytes)
+			return std::nullopt;
+		return in_memory(std::move(*bytes));
+	};
+}
 std::string number(std::uint64_t v) {
 	std::string s;
 	j::put64(s, v);
@@ -2802,9 +2811,10 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	Cluster c(leader_sync ? "fetch-alongside-leader-sync" : "fetch-alongside", {g});  // a journal directory each: ctest runs both at once
 	c.options_of = [&reply, &replies](NodeId n) {
 		HostTransportOptions o;
-		o.rpc.outgoing_bytes = o.rpc.calling_bytes = o.rpc.serving_bytes = budget;
+		o.rpc.outgoing_bytes = o.rpc.calling_bytes = budget;
+		o.rpc.serving_bytes = 8 * size;  // the replies a node serves at once: `fetches` (4) for each of two peers
 		o.rpc.fetch_bytes = 2 * size;
-		o.rpc.reader = [n, &reply, &replies](std::string_view name) -> std::optional<std::string> {
+		o.rpc.reader = bytes_reader([n, &reply, &replies](std::string_view name) -> std::optional<std::string> {
 			if (name != "history/table")
 				return std::nullopt;
 			auto &r = replies[n];
@@ -2818,7 +2828,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 			}
 			++r.on_loop;
 			return reply(n);
-		};
+		});
 		return o;
 	};
 	for (NodeId n = 1; n <= 3; ++n)

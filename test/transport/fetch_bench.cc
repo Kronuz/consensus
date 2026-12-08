@@ -25,7 +25,7 @@ struct Pair {
 	Pair(std::size_t bytes) : reply(bytes, 'f') {
 		HostTransportOptions client, server;
 		client.rpc.fetch_bytes = std::max<std::size_t>(client.rpc.fetch_bytes, bytes);
-		server.rpc.reader = [this](std::string_view) -> std::optional<std::string> { return reply; };
+		server.rpc.reader = bytes_reader([this](std::string_view) -> std::optional<std::string> { return reply; });
 		one.open(addresses({&two}), client);
 		two.open(addresses({&one}), server);
 	}

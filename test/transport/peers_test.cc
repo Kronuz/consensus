@@ -924,13 +924,13 @@ std::string pattern(std::size_t size, unsigned seed) {
 using Files = std::map<std::string, std::string, std::less<>>;
 // A voter's reader over its files; the name "throws" throws, and `hook` sees every read.
 FetchReader reader(std::shared_ptr<Files> files, std::function<void(std::string_view)> hook = {}) {
-	return [files, hook](std::string_view name) -> std::optional<std::string> {
+	return [files, hook](std::string_view name) -> std::optional<FetchFile> {
 		if (hook)
 			hook(name);
 		if (name == "throws")
 			throw std::runtime_error("unreadable");
 		auto found = files->find(name);
-		return found == files->end() ? std::nullopt : std::optional<std::string>(found->second);
+		return found == files->end() ? std::nullopt : std::optional<FetchFile>(in_memory(found->second));
 	};
 }
 struct Fetched {

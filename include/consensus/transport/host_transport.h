@@ -632,7 +632,7 @@ class HostTransport {
 	// on this loop and never within this call: the bytes, nullopt when the node holds none, or an
 	// error (io_error: the reader failed or the file is over its fetch_bytes; message_size: over
 	// this host's; timed_out; resource_unavailable_try_again: `fetches` already await the node,
-	// or a drain refused it; connection_aborted: its connection ended and no next one took it;
+	// a drain refused it, or the reply did not fit the node's serving pool; connection_aborted: its connection ended and no next one took it;
 	// not_connected). A fetch is a read: when its connection ends under it, it asks once more,
 	// within the same fetch_deadline, on a connection that is up or comes up. It ends
 	// connection_aborted when the redial makes no connection, and, never asked again, when this
@@ -1600,6 +1600,8 @@ class HostTransport {
 		case rpc::Outcome::error:
 			if (status.code == std::uint32_t(fetch_missing))
 				return fetched(k, state, {}, std::nullopt);
+			if (status.code == std::uint32_t(rpc::Code::overloaded))
+				return fetched(k, state, std::make_error_code(errc::resource_unavailable_try_again), std::nullopt);
 			return fetched(k, state, std::make_error_code(errc::io_error), std::nullopt);
 		case rpc::Outcome::cancel:  // this end's stop: past fetch_bytes, or the deadline after the Call left
 			if (status.code == std::uint32_t(rpc::Code::deadline_exceeded))
@@ -1650,13 +1652,17 @@ class HostTransport {
 		events->done = ending(k, c, std::move(events->done));
 		return events;
 	}
-	// Method 1's server (D8): the name, then the reader's bytes under the call's credit, or
-	// fetch_missing, handler_failed (the reader threw) or message_size (over fetch_bytes).
+	// Method 1's server (D8): the name, then the file's bytes under the call's credit, or
+	// fetch_missing, handler_failed (the reader or the read threw, or the read's size differs),
+	// message_size (over fetch_bytes, before it is read) or overloaded (the reply does not fit the
+	// serving pool). The reply's bytes count in the serving pool from before the read until the
+	// call ends, so what a peer holds by not reading stays within rpc_serving_bytes.
 	std::optional<rpc::Events> serve_fetch(RpcCall c, const rpc::Incoming &in) {
 		if (in.total > rpc::chunk_bytes)
 			return std::nullopt;
 		struct State {
 			std::string name, bytes;
+			rpc::Charge held;
 			std::size_t sent = 0;
 			bool replying = false;
 		};
@@ -1677,7 +1683,7 @@ class HostTransport {
 			consume(c, bytes.size());
 			if (!end)
 				return;
-			std::optional<std::string> file;
+			std::optional<FetchFile> file;
 			try {
 				file = options_.rpc.reader(state->name);
 			} catch (...) {
@@ -1685,16 +1691,31 @@ class HostTransport {
 			}
 			if (!file)
 				return stop(c, fetch_missing);
-			if (file->size() > options_.rpc.fetch_bytes)
+			if (file->size > options_.rpc.fetch_bytes)
 				return stop(c, rpc::Code::message_size);
-			total(c, file->size());
-			if (file->empty())
+			if (file->size) {
+				const auto n = std::size_t(file->size);
+				if (!serving_.try_acquire(n, n))
+					return stop(c, rpc::Code::overloaded);
+				state->held = rpc::Charge(serving_, n);
+				try {
+					state->bytes = file->read();
+				} catch (...) {
+					return stop(c, rpc::Code::handler_failed);
+				}
+				if (state->bytes.size() != file->size)
+					return stop(c, rpc::Code::handler_failed);
+			}
+			total(c, file->size);
+			if (!file->size)
 				return write(c, {}, true);
-			state->bytes = std::move(*file);
 			state->replying = true;
 			pump();
 		};
-		events.done = [state](const rpc::Status &) { std::string().swap(state->bytes); };
+		events.done = [state](const rpc::Status &) {
+			std::string().swap(state->bytes);
+			state->held = {};
+		};
 		return events;
 	}
 	// The lane has a frame to write: the connection is fed once the running work yields.

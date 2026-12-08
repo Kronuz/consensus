@@ -665,13 +665,13 @@ constexpr std::size_t late_bytes = 64 * 1024;
 int serve_stopped(std::uint16_t parent) {
 	Host two(2, 1);
 	HostTransportOptions options;
-	options.rpc.reader = [](std::string_view name) -> std::optional<std::string> {
+	options.rpc.reader = bytes_reader([](std::string_view name) -> std::optional<std::string> {
 		if (name == "frozen")
 			::raise(SIGSTOP);  // the placed stop: the reply leaves only after SIGCONT
 		if (name == "gone")
 			::raise(SIGKILL);  // gone at once: TSan's _exit sleeps atexit_sleep_ms (1 s) with the sockets open
 		return bytes_at(0, late_bytes);
-	};
+	});
 	two.open({{1, {"127.0.0.1", parent}}}, options);
 	two.start();
 	std::printf("%u\n", unsigned(two.port()));
@@ -966,7 +966,7 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 	Host one(1, L), two(2, L);
 	HostTransportOptions client, server;
 	client.rpc.fetch_bytes = 32 << 20;
-	server.rpc.reader = [&mutex, &ready, &build, &on_loop](std::string_view name) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&mutex, &ready, &build, &on_loop](std::string_view name) -> std::optional<std::string> {
 		{
 			std::lock_guard hold(mutex);
 			if (auto it = ready.find(name); it != ready.end() && !it->second.empty()) {
@@ -978,7 +978,7 @@ bool fetch(std::chrono::milliseconds stall = {}) {
 		auto bytes = build(name);
 		on_loop += bytes.has_value();
 		return bytes;
-	};
+	});
 	one.open(addresses({&two}), client);
 	SendStall::ms = std::uint64_t(stall.count());
 	two.open(addresses({&one}), server, [stall](asio::ssl::context &tls) {
@@ -1130,13 +1130,13 @@ bool fetch_dead() {
 	client.links.connection.dead_after = 1000ms;
 	server.links.connection.keepalive = 100ms;  // host 1 hears it every 100 ms but while it is held
 	std::atomic<int> held{0};
-	server.rpc.reader = [&](std::string_view name) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view name) -> std::optional<std::string> {
 		if (name == "held" && held++ == 0)
 			std::this_thread::sleep_for(1500ms);
 		if (name == "huge")
 			return std::string(48 << 20, 'h');
 		return expected;
-	};
+	});
 	one.open(addresses({&two}), client);
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1210,7 +1210,7 @@ bool fetch_partial() {
 	client.links.connection.dead_after = 1000ms;
 	server.links.connection.keepalive = 100ms;
 	std::atomic<int> held{0}, partials{0};
-	server.rpc.reader = [&](std::string_view name) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view name) -> std::optional<std::string> {
 		if (name == "held") {
 			if (held++ == 0)
 				std::this_thread::sleep_for(1500ms);
@@ -1218,7 +1218,7 @@ bool fetch_partial() {
 		}
 		++partials;
 		return expected;
-	};
+	});
 	one.open(addresses({&two}), client);
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1246,11 +1246,11 @@ bool fetch_twice() {
 	client.links.connection.dead_after = 1000ms;
 	server.links.connection.keepalive = 100ms;
 	std::atomic<int> calls{0};
-	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view) -> std::optional<std::string> {
 		++calls;
 		std::this_thread::sleep_for(1500ms);
 		return std::string("x");
-	};
+	});
 	one.open(addresses({&two}), client);
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1305,10 +1305,10 @@ bool fetch_unverified() {
 	Host one(1, 2), two(2, 2);
 	HostTransportOptions client, server;
 	client.rpc.fetch_deadline = 4s;
-	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view) -> std::optional<std::string> {
 		std::this_thread::sleep_for(500ms);
 		return std::string("x");
-	};
+	});
 	one.open(addresses({&two}), client);
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1386,10 +1386,10 @@ bool fetch_removed() {
 		Host one(1, 2), two(2, 2);
 		HostTransportOptions client, server;
 		client.rpc.drain_deadline = 300ms;
-		server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+		server.rpc.reader = bytes_reader([&](std::string_view) -> std::optional<std::string> {
 			std::this_thread::sleep_for(1500ms);
 			return std::string("x");
-		};
+		});
 		one.open(addresses({&two}), client);
 		two.open(addresses({&one}), server);
 		one.start();
@@ -1426,11 +1426,11 @@ bool fetch_oversize() {
 	Host one(1, 2), two(2, 2);
 	HostTransportOptions client, server;
 	client.rpc.fetch_bytes = 32 << 20;
-	server.rpc.reader = [&](std::string_view name) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view name) -> std::optional<std::string> {
 		if (name == "huge")
 			return std::string(48 << 20, 'h');
 		return expected;
-	};
+	});
 	one.open(addresses({&two}), client);
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1458,6 +1458,85 @@ bool fetch_oversize() {
 }
 
 // The ways a connection ends under a fetch (docs/mechanisms/rpc-lane.md, A fetch whose connection ends).
+// fetch-budget (A7, transport-security F2): a served reply's bytes count in rpc_serving_bytes from
+// before it is read until its call ends. Host 1, a peer that never reads, keeps 256 fetch Calls for
+// a 384 KiB name in flight with a 1-byte window it never opens: host 2, with a 1 MiB serving pool,
+// reads two and answers the other 254 `overloaded`. Meanwhile host 3's fetch of 128 KiB arrives
+// exact, and its fetch of a name over fetch_bytes ends io_error without a read. Once host 1
+// cancels, host 2's pool is back to 0.
+bool fetch_budget() {
+	constexpr std::size_t large = 384 << 10, small = 128 << 10, calls = 256;
+	Host one(1, 1), two(2, 1), three(3, 1);
+	HostTransportOptions server;
+	server.rpc.serving_bytes = 1 << 20;
+	server.rpc.fetch_bytes = 4 << 20;
+	std::atomic<std::uint64_t> reads{0}, looked{0};
+	server.rpc.reader = [&reads, &looked](std::string_view name) -> std::optional<FetchFile> {
+		++looked;
+		const std::uint64_t size = name == "large" ? large : name == "small" ? small : name == "huge" ? 8 << 20 : 0;
+		if (!size)
+			return std::nullopt;
+		return FetchFile{size, [&reads, size] {
+							 ++reads;
+							 return bytes_at(0, size);
+						 }};
+	};
+	one.open(addresses({&two, &three}));
+	two.open(addresses({&one, &three}), server);
+	three.open(addresses({&one, &two}));
+	one.start();
+	two.start();
+	three.start();
+	const auto &pool = two.transport->serving_pool();
+
+	std::atomic<std::uint64_t> overloaded{0}, other{0}, ended{0}, twice{0};
+	std::vector<RpcCall> held;
+	auto dones = std::make_shared<std::vector<std::atomic<int>>>(calls);
+	one.at(2, [&] {
+		for (std::size_t i = 0; i != calls; ++i) {
+			rpc::Events events;
+			events.body = [](std::string_view, bool) {};  // never consumed: the window stays shut
+			events.done = [&, dones, i](const rpc::Status &st) {
+				twice += (*dones)[i]++ != 0;
+				++ended;
+				(st.outcome == rpc::Outcome::error && st.code == std::uint32_t(rpc::Code::overloaded) ? overloaded : other)++;
+			};
+			held.push_back(one.transport->call(2, fetch_method, {.deadline = rpc::Clock::now() + 60s, .window = 1, .total = 5}, "large",
+											   std::move(events)));
+		}
+		return 0;
+	});
+	const bool refused = until([&] { return overloaded + other >= calls - 2 && looked >= calls; }, 20s);
+	std::this_thread::sleep_for(200ms);  // a read past the budget would land here
+	const auto reads_held = reads.load(), used_held = pool.used(), high = pool.high_water();
+	auto honest = fetch_of(three, "small");
+	const bool answered = until([&] { return honest->done.load(); }, 10s);
+	auto huge = fetch_of(three, "huge");
+	const bool refused_huge = until([&] { return huge->done.load(); }, 10s);
+	const auto reads_before_cancel = reads.load();
+	one.at(2, [&] {
+		for (auto c : held)
+			one.transport->stop(c, rpc::Code::cancelled);
+		return 0;
+	});
+	const bool all_ended = until([&] { return ended == calls; }, 10s);
+	const bool freed = until([&] { return pool.used() == 0; }, 10s);
+	const bool honest_ok = answered && !honest->error && honest->bytes && *honest->bytes == bytes_at(0, small);
+	const bool huge_ok = refused_huge && huge->error == std::make_error_code(std::errc::io_error) && reads_before_cancel == reads_held + 1;
+	const bool ok = refused && reads_held == 2 && overloaded == calls - 2 && used_held <= pool.limit() && high <= pool.limit() &&
+					honest_ok && huge_ok && all_ended && !twice && freed;
+	std::printf("fetch-budget: %zu Calls never read: %llu read (want 2), %llu overloaded (want %zu), %llu other; serving pool %zu then, high water %zu of %zu; "
+				"honest fetch of %zu: %s; over fetch_bytes: %s, reads %llu -> %llu; after the cancel %llu ended, %llu twice, pool %zu %s\n",
+				calls, (unsigned long long)reads_held, (unsigned long long)overloaded.load(), calls - 2, (unsigned long long)other.load(), used_held, high,
+				pool.limit(), small, honest->said().c_str(), huge->said().c_str(), (unsigned long long)reads_held,
+				(unsigned long long)reads_before_cancel, (unsigned long long)ended.load(), (unsigned long long)twice.load(), pool.used(),
+				ok ? "ok" : "FAILED");
+	one.stop();
+	two.stop();
+	three.stop();
+	return ok;
+}
+
 bool fetch_ends() { return fetch_partial() & fetch_twice() & fetch_gone() & fetch_unverified() & fetch_removed() & fetch_oversize(); }
 
 // The loop of `host` whose thread runs this, or -1.
@@ -1512,10 +1591,10 @@ bool placement() {
 	Host one(1, L), two(2, L);
 	std::atomic<int> read_on{-1}, served_on{-1}, gone_here{0}, gone_elsewhere{0};
 	HostTransportOptions server;
-	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view) -> std::optional<std::string> {
 		read_on = loop_here(two);
 		return std::string("x");
-	};
+	});
 	one.open(addresses({&two}));
 	two.open(addresses({&one}), server);
 	two.transport->handle(hang, [&](RpcCall, const rpc::Incoming &) -> std::optional<rpc::Events> {
@@ -1580,10 +1659,10 @@ bool placement() {
 bool removed_mid_fetch() {
 	Host one(1, 2), two(2, 2);
 	HostTransportOptions server;
-	server.rpc.reader = [&](std::string_view) -> std::optional<std::string> {
+	server.rpc.reader = bytes_reader([&](std::string_view) -> std::optional<std::string> {
 		std::this_thread::sleep_for(1500ms);
 		return std::string("x");
-	};
+	});
 	one.open(addresses({&two}));
 	two.open(addresses({&one}), server);
 	one.start();
@@ -1732,7 +1811,7 @@ bool requeued() {
 bool stop_mid_send() {
 	Host one(1, 2), two(2, 2);
 	HostTransportOptions server;
-	server.rpc.reader = [](std::string_view) -> std::optional<std::string> { return bytes_at(0, 4 << 20); };
+	server.rpc.reader = bytes_reader([](std::string_view) -> std::optional<std::string> { return bytes_at(0, 4 << 20); });
 	one.open(addresses({&two}));
 	SendStall::armed = SendStall::fired = false;
 	SendStall::ms = 1500;
@@ -1921,7 +2000,7 @@ bool reader() {
 
 int main(int argc, char **argv) {
 	if (argc != 3 && argc != 4) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|boot-replaced|reader|stop-drain\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|boot-replaced|reader|stop-drain|fetch-budget\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -1978,6 +2057,8 @@ int main(int argc, char **argv) {
 		ok = fetch_removed();
 	else if (which == "fetch-oversize")
 		ok = fetch_oversize();
+	else if (which == "fetch-budget")
+		ok = fetch_budget();
 	else if (which == "stop-drain")
 		ok = stop_drain();
 	else

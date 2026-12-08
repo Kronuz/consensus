@@ -550,7 +550,8 @@ void past_commit() {
 		auto& three = c.nodes.at(3);
 		check(c.checkpoint(three), at + ": node 3 checkpoints again, so its group keeps artifacts");
 		check(!three.call(three.driver->close(group)) && three.files() > 0, at + ": node 3 closes its group");
-		const auto artifacts = three.files(), renamed = three.disk.operations(fl::op::replace), synced = three.disk.operations(fl::op::sync);
+		const std::size_t artifacts = three.files();
+		const std::uint64_t renamed = three.disk.operations(fl::op::replace), synced = three.disk.operations(fl::op::sync);
 		three.disk.add_fault(fault);
 		const auto error = three.call(three.driver->leave(group));
 		const auto state = "artifacts left " + std::to_string(three.files()) + " of " + std::to_string(artifacts) + ", renames " + std::to_string(three.disk.operations(fl::op::replace) - renamed) + ", file syncs " + std::to_string(three.disk.operations(fl::op::sync) - synced);

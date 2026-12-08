@@ -34,7 +34,7 @@
 //               fetch-dead: host 2's bulk loop held past host 1's dead_after ends its Bulk link
 //               with three fetches on it, and each is asked again and ends as it would have
 //               (control: fetch-not-asked-again); then each way a connection ends under a fetch
-//               (rpc-lane.md's table): fetch-partial, fetch-twice, fetch-gone, fetch-unverified,
+//               (rpc-lane.md's table): fetch-waiting, fetch-partial, fetch-twice, fetch-gone, fetch-unverified,
 //               fetch-removed and fetch-oversize, each runnable alone for its control
 //   fetch-stall fetch's first part with one 16 KB record of host 2's held 3 s in SSL_write (macOS's
 //               sosend M_WAIT sleep), beside 256 MiB of uploads: the bulk loop waits,
@@ -1199,6 +1199,47 @@ std::shared_ptr<Fetched> fetch_of(Host &one, const char *name) {
 	return f;
 }
 
+// A fetch waiting for `calling` credit when its connection ends is asked again too: host 1's
+// 1 MiB calling pool goes to a first fetch, whose read holds host 2's bulk loop 1.5 s past host
+// 1's 1 s dead_after, so the second's Call never left when the link ends dead (groups_test
+// fetch-alongside's shape on CI run 48049955908). Both are asked again and arrive exact, the
+// second read once (control: fetch-waiting-not-asked-again, which ends it not_processed:
+// resource_unavailable_try_again).
+bool fetch_waiting() {
+	const std::string expected = bytes_at(0, 4 << 20);
+	Host one(1, 2), two(2, 2);
+	HostTransportOptions client, server;
+	client.rpc.calling_bytes = 1 << 20;
+	client.links.connection.dead_after = 1000ms;
+	server.links.connection.keepalive = 100ms;
+	std::atomic<int> held{0}, waiting{0};
+	server.rpc.reader = bytes_reader([&](std::string_view name) -> std::optional<std::string> {
+		if (name == "held" && held++ == 0)
+			std::this_thread::sleep_for(1500ms);
+		if (name == "waiting")
+			++waiting;
+		return expected;
+	});
+	one.open(addresses({&two}), client);
+	two.open(addresses({&one}), server);
+	one.start();
+	two.start();
+	auto first = fetch_of(one, "held");
+	auto second = fetch_of(one, "waiting");
+	const bool ended = until([&] { return first->done && second->done; }, 30s);
+	const auto exact = [&](const Fetched &f) { return !f.error && f.bytes && *f.bytes == expected; };
+	const auto dead = one.total(&HostTransportStats::dead);
+	const auto again = one.lane(&LaneStats::fetches_asked_again);
+	const bool ok = ended && dead >= 1 && again == 2 && held == 2 && waiting == 1 && exact(*first) && exact(*second);
+	std::printf("fetch-waiting: the link ended dead %llu times with the second fetch waiting for calling credit; asked again %llu (want 2), "
+				"read %d and %d times (want 2 and 1); the first %s (%s), the second %s (%s) %s\n",
+				(unsigned long long)dead, (unsigned long long)again, held.load(), waiting.load(), exact(*first) ? "exact" : "NOT EXACT",
+				first->said().c_str(), exact(*second) ? "exact" : "NOT EXACT", second->said().c_str(), ok ? "ok" : "FAILED");
+	one.stop();
+	two.stop();
+	return ok;
+}
+
 // A fetch whose connection ends with 2 MiB of a 48 MiB reply in (host 2's reader then holds the
 // connection's loop past host 1's dead_after) is asked again and arrives exact: the first
 // attempt's bytes are dropped (control: the retry keeps them, no-clear).
@@ -1538,7 +1579,7 @@ bool fetch_budget() {
 	return ok;
 }
 
-bool fetch_ends() { return fetch_partial() & fetch_twice() & fetch_gone() & fetch_unverified() & fetch_removed() & fetch_oversize(); }
+bool fetch_ends() { return fetch_waiting() & fetch_partial() & fetch_twice() & fetch_gone() & fetch_unverified() & fetch_removed() & fetch_oversize(); }
 
 // The loop of `host` whose thread runs this, or -1.
 int loop_here(const Host &host) {
@@ -2046,6 +2087,8 @@ int main(int argc, char **argv) {
 		ok = fetch(3000ms);
 	else if (which == "fetch-dead")  // fetch's parts alone, for their controls
 		ok = fetch_dead();
+	else if (which == "fetch-waiting")
+		ok = fetch_waiting();
 	else if (which == "fetch-partial")
 		ok = fetch_partial();
 	else if (which == "fetch-twice")

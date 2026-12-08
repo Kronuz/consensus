@@ -631,10 +631,11 @@ class HostTransport {
 	// On bulk_loop_of_node(node) (D8): asks `node` for `name` on the lane, method 1. `done` runs once,
 	// on this loop and never within this call: the bytes, nullopt when the node holds none, or an
 	// error (io_error: the reader failed or the file is over its fetch_bytes; message_size: over
-	// this host's; timed_out; resource_unavailable_try_again: `fetches` already await the node,
-	// a drain refused it, or the reply did not fit the node's serving pool; connection_aborted: its connection ended and no next one took it;
-	// not_connected). A fetch is a read: when its connection ends under it, it asks once more,
-	// within the same fetch_deadline, on a connection that is up or comes up. It ends
+	// this host's; timed_out; resource_unavailable_try_again: `fetches` already await the node, a
+	// drain refused it, or the reply did not fit the node's serving pool; connection_aborted: its
+	// connection ended and no next one took it; not_connected). A fetch is a read: when its
+	// connection ends under it, its Call sent or still waiting there for `calling` credit, it asks
+	// once more, within the same fetch_deadline, on a connection that is up or comes up. It ends
 	// connection_aborted when the redial makes no connection, and, never asked again, when this
 	// host drains, stops or removes the node (docs/mechanisms/rpc-lane.md, A fetch whose
 	// connection ends).
@@ -1572,8 +1573,10 @@ class HostTransport {
 			consume(state->call, bytes.size());
 		};
 		events.done = [this, k, state](const rpc::Status &status) {
-			if (status.outcome != rpc::Outcome::connection_aborted || state->asked_again || rpc::Clock::now() >= state->deadline)
+			if (!ended_under(k, state->node, status))
 				return end(k, *state, status);
+			if (state->asked_again || rpc::Clock::now() >= state->deadline)
+				return end(k, *state, {rpc::Outcome::connection_aborted});
 			state->asked_again = true;  // a read is safe to ask again: the next connection serves it
 			state->bytes.clear();
 			on(k, [this, k, state] {
@@ -1587,6 +1590,16 @@ class HostTransport {
 		const auto size = state->name.size();
 		state->call = place(state->node, fetch_method, {.deadline = state->deadline, .total = size}, state->name,
 							std::move(events), state->asked_again);
+	}
+	// A fetch's call ended with its connection: its Call left (connection_aborted), or it waited on
+	// the lane for `calling` credit when the connection closed (not_processed with the lane gone);
+	// a drain's refusal keeps the lane.
+	bool ended_under(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Status &status) const {
+		if (status.outcome == rpc::Outcome::connection_aborted)
+			return true;
+		const auto &here = loops_[k];
+		const auto it = here.rpc.find(node);
+		return status.outcome == rpc::Outcome::not_processed && !here.draining && it != here.rpc.end() && !it->second.lane;
 	}
 	// A fetch's last call ended: it frees its `fetches` slot, and `done` gets the outcome.
 	void end(std::uint32_t k, Fetch &state, const rpc::Status &status) {

@@ -94,6 +94,9 @@ MUTANTS = {
     "post-unbounded": (T + "host_transport.h", "(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))", "false"),
     # A7: a served fetch reply is charged only as its frames queue
     "fetch-uncharged": (T + "host_transport.h", "\t\t\t\tif (!serving_.try_acquire(n, n))\n\t\t\t\t\treturn stop(c, rpc::Code::overloaded);\n\t\t\t\tstate->held = rpc::Charge(serving_, n);\n", ""),
+    # rpc_host_test fetch-waiting: a fetch waiting for calling credit when its connection ends is not asked again
+    "fetch-waiting-not-asked-again": (T + "host_transport.h", "return status.outcome == rpc::Outcome::not_processed && !here.draining",
+                                      "return false && !here.draining"),
     "no-credit": (T + "host_transport.h", "return !a.data.empty() && (!a.outstanding || a.outstanding + a.data.front().size() <= options_.window);",
                   "return !a.data.empty();"),
     "reader-loop-delivers": (T + "host_transport.h", "\t\t\tif (to == k) {\n\t\t\t\tdeliver(k, std::move(moved));",

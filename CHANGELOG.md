@@ -15,6 +15,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Fixed
 
+- A fetch whose connection ends while its Call still waits on the lane for `calling` credit is asked again on the next connection, as one whose Call left is; it ended `not_processed`, reported as `resource_unavailable_try_again`, so a Bulk link that ended dead failed the fetch queued behind another ([docs/mechanisms/rpc-lane.md](docs/mechanisms/rpc-lane.md), A fetch whose connection ends; `rpc_host_test fetch-waiting`; mutant `fetch-waiting-not-asked-again`).
 - A group loop's frames posted to a connection on another loop are bounded per connection and group by the connection's own queue rule (`data_queue` bytes, `control_queue` frames) until that loop queues them; past it `send` drops and counts them. A bulk loop held in the kernel no longer lets an open-loop sender pile memory into its post queue ([docs/mechanisms/host-transport.md](docs/mechanisms/host-transport.md), The send bound; `groups_test post-bound`; mutant `post-unbounded`).
 
 ### Added

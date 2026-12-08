@@ -528,35 +528,34 @@ void in_doubt(fl::fault fault) {
 
 // The delete fails after its first commit (an artifact's unlink, their directory sync, the second
 // commit): the group is gone, so leave fails with the IO error, not close_in_doubt; a repeated
-// leave completes and the host's reopen keeps nothing.
+// leave completes and the host's reopen keeps nothing. Each fault's position is the step it names:
+// the leave's state when the fault fires (artifacts left, commits renamed, file syncs run, the
+// fault's own included) is checked, so a position the delete's order shifted fails by value.
 void past_commit() {
-	const std::pair<fl::fault, std::string> faults[]{
-		{fl::fault{fl::op::remove, 2, EIO, false}, "an artifact's unlink"},
-		{fl::fault{fl::op::sync_directory, 2, EIO, false}, "the unlinks' directory sync"},
-		{fl::fault{fl::op::sync, 2, EIO, false}, "the second commit's file sync"},
-		{fl::fault{fl::op::replace, 2, EIO, false}, "the second commit's rename"},
+	struct step {
+		fl::fault fault;
+		std::string at;
+		std::size_t removed;  // artifacts unlinked before the fault fires
+		std::uint64_t renames, syncs;
 	};
-	{
-		Cluster c; remove_past_checkpoint(c); auto& three = c.nodes.at(3);
-		check(c.checkpoint(three), "x"); check(!three.call(three.driver->close(group)) && three.files() > 0, "x");
-		auto snap = [&] { std::string s; for (auto k : {fl::op::remove, fl::op::sync_directory, fl::op::sync, fl::op::replace, fl::op::create, fl::op::write, fl::op::flush_device}) { s += std::to_string(three.disk.operations(k)) + ' '; } return s; };
-		const auto s0 = snap(); const auto f0 = three.files();
-		check(!three.call(three.driver->leave(group)), "uncut");
-		std::cerr << "DIAG uncut files " << f0 << "->" << three.files() << " before " << s0 << " after " << snap() << '\n';
-	}
-	for (const auto& [fault, at] : faults) {
+	const step steps[]{
+		{fl::fault{fl::op::remove, 4, EIO, false}, "an artifact's unlink (the second)", 1, 1, 1},
+		{fl::fault{fl::op::sync_directory, 4, EIO, false}, "the unlinks' directory sync", 4, 1, 1},
+		{fl::fault{fl::op::sync, 2, EIO, false}, "the second commit's file sync", 4, 1, 2},
+		{fl::fault{fl::op::replace, 2, EIO, false}, "the second commit's rename", 4, 2, 2},
+	};
+	for (const auto& [fault, at, removed, renames, syncs] : steps) {
 		Cluster c;
 		remove_past_checkpoint(c);
 		auto& three = c.nodes.at(3);
 		check(c.checkpoint(three), at + ": node 3 checkpoints again, so its group keeps artifacts");
 		check(!three.call(three.driver->close(group)) && three.files() > 0, at + ": node 3 closes its group");
-		const auto d0 = fl::op::remove; (void)d0;
-		auto snap = [&] { std::string s; for (auto k : {fl::op::remove, fl::op::sync_directory, fl::op::sync, fl::op::replace, fl::op::create, fl::op::write, fl::op::flush_device}) { s += std::to_string(three.disk.operations(k)) + ' '; } return s; };
-		const auto s0 = snap(); const auto f0 = three.files();
+		const auto artifacts = three.files(), renamed = three.disk.operations(fl::op::replace), synced = three.disk.operations(fl::op::sync);
 		three.disk.add_fault(fault);
 		const auto error = three.call(three.driver->leave(group));
+		const auto state = "artifacts left " + std::to_string(three.files()) + " of " + std::to_string(artifacts) + ", renames " + std::to_string(three.disk.operations(fl::op::replace) - renamed) + ", file syncs " + std::to_string(three.disk.operations(fl::op::sync) - synced);
+		check(artifacts == 4 && artifacts - three.files() == removed && three.disk.operations(fl::op::replace) - renamed == renames && three.disk.operations(fl::op::sync) - synced == syncs, at + ": the fault hit that step, not another (" + state + ", expected " + std::to_string(4 - removed) + " left, " + std::to_string(renames) + ", " + std::to_string(syncs) + ")");
 		three.disk.clear_faults();
-		std::cerr << "DIAG " << at << " files " << f0 << "->" << three.files() << " before[rm sd sy rp cr wr fl] " << s0 << " after " << snap() << '\n';
 		check(error_number(error) == EIO && !is<close_in_doubt>(error), at + " fails the leave with the IO error: " + what(error));
 		check(three.status() == j::GroupStatus::none && three.driver->groups() == 0, at + ": the group is gone and the Driver holds no row of it");
 		const auto again = three.call(three.driver->leave(group));

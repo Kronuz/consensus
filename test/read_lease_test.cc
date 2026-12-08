@@ -466,6 +466,7 @@ void abort_transfer() {
 		auto c = three();
 		c.isolated.insert(3);
 		c.propose(1); c.run_until(c.now + 50);  // 3 falls behind: no TimeoutNow goes
+		c.step(1, Tick{c.clock(1), c.host(1).delay});  // the transfer's end counts from here
 		c.step(1, TransferLeadership{++c.request, 3});
 		check(c.core(1).transferring() && c.lease(1) == 0, "a transfer voids the leader's lease");
 		const double began = c.now;
@@ -480,6 +481,7 @@ void abort_transfer() {
 		auto c = three();
 		c.lose = [](const Frame& f) { return std::holds_alternative<TimeoutNow>(f.message); };
 		const auto term = c.core(1).term();
+		c.step(1, Tick{c.clock(1), c.host(1).delay});
 		c.step(1, TransferLeadership{++c.request, 3});
 		const double began = c.now;
 		c.run_until(began + 1990);

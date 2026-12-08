@@ -1692,7 +1692,8 @@ void snapshot_install_admission() {
 	}
 }
 void snapshot_publication_faults() {
-	for (unsigned fault = 0; fault < 3; ++fault) {
+	// The install's directory syncs: artifacts, generation, the manifest's ordering point, its publication (after the rename).
+	for (unsigned fault = 0; fault < 4; ++fault) {
 		SnapshotFixture::Directory directory("install-publication-fault-" + std::to_string(fault));
 		{
 			FaultIO io(directory.path); Worker worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), compact, {4, 1}, SnapshotLimits{7, 100000});
@@ -1708,7 +1709,7 @@ void snapshot_publication_faults() {
 			FaultIO io(directory.path); Worker worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), compact); std::string image;
 			worker.recover([&](auto& reader) { image.resize(static_cast<std::size_t>(reader.descriptor().length)); reader.read_at(0, std::span<char>(image.data(), image.size())); });
 			while (!worker.ready()) { worker.run_one({0, 100}); }
-			check(!worker.fenced() && (fault == 2 ? image == "image" && worker.base_index() == 1 && worker.committed() == 1 : image.empty() && worker.base_index() == 0 && worker.committed() == 0), "reopen selects the exact old or renamed new frontier after each publication failure boundary");
+			check(!worker.fenced() && (fault == 3 ? image == "image" && worker.base_index() == 1 && worker.committed() == 1 : image.empty() && worker.base_index() == 0 && worker.committed() == 0), "reopen selects the exact old or renamed new frontier after each publication failure boundary");
 		}
 	}
 }

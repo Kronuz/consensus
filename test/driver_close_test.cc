@@ -1043,7 +1043,7 @@ void failed_close() {
 		auto published = loop.start(checkpoint_of(loop, g, acknowledged));
 		loop.release();
 		check(published->done && !published->error, "the checkpoint publishes: " + what(published->error));
-		disk.add_fault({fl::op::sync_directory});  // the next directory sync fails: the table commit's
+		disk.add_fault({fl::op::sync_directory, 3});  // the third directory sync fails: the close commit's, after its renames (two ordering points, then the sync)
 		check(loop.close(g, error) && !error, "close completes when its table commit fails: " + what(error));
 		check(loop.driver->groups() == 0, "the row is erased");
 		check(loop.host->driver(0).evicted(g), "the fenced Store released the group: evicted");
@@ -1090,7 +1090,7 @@ void second_driver() {
 		loop.apply(g);
 		auto published = loop.start(checkpoint_of(loop, g, acknowledged));
 		loop.release();
-		disk.add_fault({fl::op::sync_directory});  // the next directory sync fails: the table commit's
+		disk.add_fault({fl::op::sync_directory, 3});  // the third directory sync fails: the close commit's, after its renames (two ordering points, then the sync)
 		check(loop.close(g, error) && !error, "the close's table commit fails: " + what(error));
 		loop.driver_stop.request(task::cancel_reason::shutdown);
 		loop.release();

@@ -536,15 +536,27 @@ void past_commit() {
 		{fl::fault{fl::op::sync, 2, EIO, false}, "the second commit's file sync"},
 		{fl::fault{fl::op::replace, 2, EIO, false}, "the second commit's rename"},
 	};
+	{
+		Cluster c; remove_past_checkpoint(c); auto& three = c.nodes.at(3);
+		check(c.checkpoint(three), "x"); check(!three.call(three.driver->close(group)) && three.files() > 0, "x");
+		auto snap = [&] { std::string s; for (auto k : {fl::op::remove, fl::op::sync_directory, fl::op::sync, fl::op::replace, fl::op::create, fl::op::write, fl::op::flush_device}) { s += std::to_string(three.disk.operations(k)) + ' '; } return s; };
+		const auto s0 = snap(); const auto f0 = three.files();
+		check(!three.call(three.driver->leave(group)), "uncut");
+		std::cerr << "DIAG uncut files " << f0 << "->" << three.files() << " before " << s0 << " after " << snap() << '\n';
+	}
 	for (const auto& [fault, at] : faults) {
 		Cluster c;
 		remove_past_checkpoint(c);
 		auto& three = c.nodes.at(3);
 		check(c.checkpoint(three), at + ": node 3 checkpoints again, so its group keeps artifacts");
 		check(!three.call(three.driver->close(group)) && three.files() > 0, at + ": node 3 closes its group");
+		const auto d0 = fl::op::remove; (void)d0;
+		auto snap = [&] { std::string s; for (auto k : {fl::op::remove, fl::op::sync_directory, fl::op::sync, fl::op::replace, fl::op::create, fl::op::write, fl::op::flush_device}) { s += std::to_string(three.disk.operations(k)) + ' '; } return s; };
+		const auto s0 = snap(); const auto f0 = three.files();
 		three.disk.add_fault(fault);
 		const auto error = three.call(three.driver->leave(group));
 		three.disk.clear_faults();
+		std::cerr << "DIAG " << at << " files " << f0 << "->" << three.files() << " before[rm sd sy rp cr wr fl] " << s0 << " after " << snap() << '\n';
 		check(error_number(error) == EIO && !is<close_in_doubt>(error), at + " fails the leave with the IO error: " + what(error));
 		check(three.status() == j::GroupStatus::none && three.driver->groups() == 0, at + ": the group is gone and the Driver holds no row of it");
 		const auto again = three.call(three.driver->leave(group));

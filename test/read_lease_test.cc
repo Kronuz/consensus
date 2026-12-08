@@ -123,6 +123,16 @@ void grants() {
 		check(s.core->lease_until(0) == 100 + 900 - d, "an rpc answered under another start does not match this start's");
 	}
 	{
+		// A duplicate append answered again, its answer landing in a lower slot of the wrapped
+		// ring: the lease still runs from the first answer, which the leader may have counted.
+		Solo s;
+		s.step(Tick{0, 1500}); s.step(Start{11});
+		for (Token rpc = 1; rpc <= 16; ++rpc) { s.append(2, 1, rpc, 100 + rpc); }
+		s.append(2, 1, 16, 400);
+		s.append(2, 1, 17, 410, LeaseGrant{16, 900, 0});
+		check(s.core->lease_until(0) == 116 + 900 - d, "a duplicate's later answer anchors nothing: " + std::to_string(s.core->lease_until(0)));
+	}
+	{
 		auto s = answered();
 		s.append(3, 1, 2, 150, LeaseGrant{1, 900, 0});
 		check(s.core->leader() == 3 && s.core->lease_until(0) == 0, "a grant from another leader of the term adds nothing");
@@ -513,12 +523,13 @@ void unconfirmed_transfer() {
 	c.lose = nullptr;
 	c.run_until(c.now + 100 + 2 * c.latency + 1);
 	check(c.leased(1), "a lease once an append sent after the commit is answered");
+	c.run_until(c.now + 100);  // its next heartbeat grants it
 	std::uint64_t anchor = 0;
 	for (const auto& f : c.sent) {
 		auto a = std::get_if<AppendRequest>(&f.message);
 		if (f.from == 1 && a && a->lease.remaining) { anchor = f.sent + a->lease.remaining - l_L; break; }
 	}
-	check(anchor >= committed_at, "the first lease anchors at an append sent after the commit: anchor " + std::to_string(anchor) + ", commit at " + std::to_string(committed_at));
+	check(anchor && anchor >= committed_at, "the first lease anchors at an append sent after the commit: anchor " + std::to_string(anchor) + ", commit at " + std::to_string(committed_at));
 }
 
 // Guard: a restarted voter refuses pre-votes and untransferred votes for E after its Start; a

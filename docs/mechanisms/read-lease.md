@@ -46,7 +46,9 @@ too: leased at once with its NoOp deferred, else once its NoOp commits), during 
 past `U_L`.
 
 Follower: each answer it sends its leader goes into a ring of 16 per (term, leader): the leader's
-start, the rpc and the Core time of the step (`a`). Each append carries a grant
+start, the rpc and the Core time of the step (`a`). Only an rpc's first answer does: an append at or
+below the newest rpc it answered of that start, a duplicate or a reordered one, answers after the
+answer the leader may have counted, so it joins nothing. Each append carries a grant
 `lease{echo, remaining, index}`: the newest rpc of this start the follower answered, `U_L - now`
 at the sending step (0 without a lease), and `C_q`. The follower takes it only from its current
 leader in its term, with `(start, echo)` in its ring and `remaining > d`, capped at its own `l_L`,

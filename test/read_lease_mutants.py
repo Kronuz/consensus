@@ -17,6 +17,12 @@ C = "include/consensus/core.h"
 CASES = {
     # A follower anchors a grant at its arrival, not at the answer it echoes.
     "anchor-at-arrival": ("grants", (C, "answer->at + remaining - lease_rounding;", "now_ + remaining - lease_rounding;")),
+    # A follower records a duplicate append's later answer, which a grant may then match.
+    "duplicate-recorded": ("grants", (C, "if (seen == lease.newest.end() || request.rpc > seen->second) {", "if (true) {")),
+    # A snapshot keepalive anchors with commit 0: its lease covers state below writes it acknowledged.
+    "keepalive-commit-zero": ("simulation", (C, "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};", "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording()};")),
+    # A deadline a frame's time passed waits for the next one: a transfer aborts late.
+    "deadline-after-frame": ("abort", (C, "const auto driven = held_ ? driven_ : now_;", "const auto driven = now_;")),
     # A restarted voter's guard does not run from its Start.
     "start-guard-dropped": ("guards", (C, "\t\tif (held_) { leader_contact_ = now_; }\n", "")),
     # A frame steps at the clock of the last Tick, not at its receipt.

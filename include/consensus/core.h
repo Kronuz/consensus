@@ -392,9 +392,11 @@ public:
 		if (auto next = removal(); next && configuration_fits(encode_membership(*next).size())) { return now_; }
 		if (!transfer_ && witness_self() && handoff_target()) { return now_; }
 		auto at = peers_.empty() ? maximum : heartbeat_deadline_;  // a leader with nobody to heartbeat sleeps
+		// A deadline the last drive passed is done; one a frame's time passed since is due now.
+		const auto driven = held_ ? driven_ : now_;
 		auto later = [&](std::uint64_t base, std::uint64_t delay) {
 			const auto due = delay > maximum - base ? maximum : base + delay;
-			if (due > now_) { at = std::min(at, due); }
+			if (due > driven) { at = std::min(at, due); }
 		};
 		for (const auto& [id, answer] : answered_) { if (is_voter(id)) { later(answer, timing_.election_max); } }  // CheckQuorum
 		if (transfer_) { later(transfer_->until, 0); if (!transfer_->sent) { later(timeout_after_, 0); } }
@@ -1704,6 +1706,7 @@ private:
 	// `tick`: an admitted Tick drives, whose admission funds a campaign or a due D3 removal.
 	void drive(Actions& output, bool tick) {
 		if (!started_ || busy() || resting_) { return; }
+		driven_ = now_;
 		if (role_ != Role::Leader) {
 			expire_reads(output);
 			if (tick) { ask_install(output); }
@@ -1825,7 +1828,7 @@ private:
 	Index membership_index() const noexcept { return configs_.empty() ? base_index_ : configs_.rbegin()->first; }
 	void snapshot_keepalive(NodeId id, Peer& peer, Actions& output) {
 		if (peer.keepalive && now_ - peer.keepalive->sent < timing_.heartbeat) { return; }
-		auto rpc = token(); peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording()};
+		auto rpc = token(); peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};
 		output.emplace_back(Send{id, AppendRequest{hard_.term, rpc, 0, 0, 0, 0, {}, 0, start_, grant(peer)}});
 	}
 
@@ -1970,6 +1973,7 @@ private:
 	std::unique_ptr<Transfer> transfer_;  // a leader's transfer in progress (D6), off the idle object
 	std::pair<NodeId, Token> acted_timeout_{};  // the last TimeoutNow this node acted on
 	std::uint64_t leadership_start_ = 0;  // when this node last became leader
+	std::uint64_t driven_ = 0;  // the clock of the last drive: with read leases a frame's time moves the clock past deadlines
 	std::uint64_t timeout_after_ = 0;  // read leases: a TimeoutNow waits for this clock, E - d past the newest anchor granted with
 	std::unique_ptr<FollowerLease> held_;  // read leases (lease_drift): a follower's ring and entries; null without
 	std::uint64_t held_back_ = 0;  // appends sent empty: the peer's next entry is above its limits

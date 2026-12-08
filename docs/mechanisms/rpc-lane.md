@@ -130,10 +130,15 @@ groups' snapshot frames:
 
 - **Fetch is method 1 (D8).** `fetch(node, name, done)` on `bulk_loop_of_node(node)` is a call of
   method 1 whose request is the name, with `fetch_deadline` (30 s); `done` runs on that loop,
-  never within the call. With `RpcOptions::reader` set, the host serves method 1: the reader's
-  bytes under the call's credit with `total` the file's size, `Error` 256 (`fetch_missing`) for a
-  name it holds none of, `handler_failed` when the reader throws and `message_size` past its
-  `fetch_bytes`. The fetcher maps them to bytes, nullopt and `io_error`; it cancels a reply past
+  never within the call. With `RpcOptions::reader` set, the host serves method 1: the reader
+  gives the name's file, a size and a `read` (fetch.h's `FetchFile`), and the host answers the
+  file's bytes under the call's credit with `total` its size, `Error` 256 (`fetch_missing`) for a
+  name it holds none of, `handler_failed` when the reader or the read throws or the read's size
+  differs, and `message_size` past its `fetch_bytes`, before the file is read. The reply's size
+  counts in `rpc_serving_bytes` from before the read until the call ends, so what a peer holds
+  open by never granting credit stays within the pool; a reply that does not fit answers
+  `overloaded`, unread (`fetch-budget`). The fetcher maps them to bytes, nullopt, `io_error` and,
+  for `overloaded`, `resource_unavailable_try_again`; it cancels a reply past
   its own `fetch_bytes` (`message_size`) once the bytes it holds would exceed it: a `Cancel` of
   that call alone, so the connection stays and every other call on it goes on; past `fetches`
   (4) awaiting the node a fetch ends `resource_unavailable_try_again`, as does one a drain refused
@@ -218,6 +223,7 @@ so calls wait for `calling`, `outgoing` and room (N4); its corpus `fuzz/corpus/r
 | `fetch-stall` | `fetch`'s first part with host 2's first 16 KB TLS record after the fetch is asked held 3 s inside `SSL_write` (a TLS message callback; macOS's `sosend` sleeps there in its `M_WAIT` cluster allocation, 3.5 s on CI), beside 256 MiB of uploads, bounded as a group's window bounds them (the uploader shares host 2's Control loop, which the stall no longer holds): the stall holds host 2's bulk loop, the fetch arrives exact, and heartbeats on Control keep the same bound | `bulk-on-group-loops` (Bulk on the node's group loop, as before bulk loops) |
 | `bulk-loops` | host-transport.md's Bulk loops tables as values. `placement`: each end's Control link on the node's group loop and Bulk link on its bulk loop, dialed and accepted; the fetch reader and the served handler on host 2's bulk loop; host 2 stops with a call outstanding: it ends `connection_aborted` on host 1's bulk loop, and node 2 is gone once on each group loop of host 1, on its own thread, none on the bulk loop. `remove-node`: `remove_node` with a fetch in flight ends it `connection_aborted` at once on the bulk loop, not asked again, and a call after it `not_connected`. `readmitted`: `remove_node` and `admit_node` at the node's pin while the bulk loop is busy, then a call: the bulk loop runs all three before the aborted link's end, and the call completes on a new Bulk link. `requeued`: a Bulk link ends dead (bulk loop held 1.5 s against `dead_after` 1 s) with nine of a group's frames queued; they arrive on the next link, in order. `stop-mid-send` and `drain-mid-send`: a bulk loop held 1.5 s inside `SSL_write`; `stop()` drains every loop once it returns and the peer's fetch ends `connection_aborted`; `drain()` lets the echo in flight complete exact, ends a later call `not_processed`, closes Bulk and keeps Control carrying a group's frame | `accept-by-node` (an accepted Bulk connection stays on the group loop), `remove-control-only` (Bulk and its calls outlive `remove_node`), `remove-table-late` (the call table stays on the aborted link until it ends), `bulk-on-group-loops` |
 | `reader` | a group loop of host 2's is held; 10 echoes on node 1's Bulk connection complete, the slowest in under 200 ms (T5) | `lane-via-other-loop` |
+| `fetch-budget` | transport-security F2: host 1, a peer that never reads, keeps 256 fetch Calls for a 384 KiB name in flight with a 1-byte window it never opens; host 2, with a 1 MiB serving pool, reads two (its pool's high water within the limit) and answers 254 `overloaded`; host 3's 128 KiB fetch meanwhile arrives exact, and its fetch of an 8 MiB name over a 4 MiB `fetch_bytes` ends `io_error` without a read; once host 1 cancels, every call has ended once and the pool is back to 0 | `fetch-uncharged` (only the queued frames are charged: all 256 replies are read and held) |
 | `stop-drain` | host 2 runs in a child process that raises SIGSTOP in its reader; host 1's fetch ends `timed_out`, and after SIGCONT the late reply arrives, is dropped (rule 9) on the same connection, and the next fetch is exact on it (F18) | `forget-is-violation` (never drain), `fetch-deadline-io-error` |
 | `local-throw` | a handler acting outside its events and a body consumer that throw each end their call `handler_failed`; the link count, `malformed` 0, a group's frames on Bulk and the next 1 MiB echo show the connection went on | `local-throw-closes` (a local throw closes the connection) |
 

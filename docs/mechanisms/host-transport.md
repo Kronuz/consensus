@@ -54,7 +54,7 @@ What runs where:
 | a group, its journal turn, `Deliver`, `on_peer_limits`, `on_node_gone` | its group loop |
 | a node's Control link: hellos, reads, writes, keepalive, `dead_after` | `loop_of_node(node)` |
 | a node's Bulk link, its call table (`call`, `fetch`, `hold`, `handle`'s events), the fetch reader and reply | `bulk_loop_of_node(node)` |
-| a group's frame for Bulk (`send(loop, Bulk, ...)`) | queued on its group loop, posted once per flush to the Bulk link's loop |
+| a group's frame for Bulk (`send(loop, Bulk, ...)`) | queued on its group loop within the send bound, posted once per flush to the Bulk link's loop |
 | a Bulk frame for a group | read on the bulk loop, batched and posted to the group loop; its credit posted back |
 | accepting | loop 0 reads the TLS handshake and the hello, then moves the connection to its lane's loop |
 
@@ -82,6 +82,13 @@ fetch and then `admit_node`; group frames re-queued after a Bulk link ends; `sto
 `drain()` while a bulk loop is held in a send.
 `rpc_host_test fetch-stall` holds one Bulk record 3 s inside `SSL_write` and heartbeats keep
 their bound; with Bulk back on the group loop (mutant `bulk-on-group-loops`) they do not.
+`bulk_loops_stress_test` runs these events at once: two hosts of L = 2 and B = 2, four workers
+each making calls and fetches (up to 300 KB) both ways, numbered group frames on both lanes and
+both kinds, and each host removing and re-admitting the other in four patterns; then a call each
+way and 64 x 30 KB of Bulk data per group across a 128 KiB window (no credit lost); then both hosts
+`stop()` while all of it runs. Every call and fetch ends exactly once, an ok echo or fetch is
+byte-exact, and each (group, lane, kind)'s frames arrive in strictly rising order. CI runs it
+under TSan.
 
 ## Frames
 
@@ -113,6 +120,17 @@ reader's own loop's batch is delivered in place. The loop hands each frame to th
 `Deliver`, which returns false when the group cannot take it now: the frame is dropped and
 counted (Raft resends), exactly what D10's `reader_test` prototype assumes. The reader never
 waits on a group, so a group whose admission is full never holds another group's heartbeat.
+
+**The send bound** mirrors it. A group loop's frames for a connection on another loop wait in a
+post until that loop queues them, so a connection loop held in the kernel (a bulk loop in
+`sosend`) would let an open-loop sender pile memory there. So per connection and group, what is
+posted and not yet queued holds what the connection's queues admit: `data_queue` bytes of data
+frames (one frame when none is held) and `control_queue` control and open frames. `send` drops
+past it and counts the frame in the group loop's `dropped`; the post itself carries the runs it
+holds, and the connection's loop, once it queued them, posts them back to release the count
+(`Loop::posted`, an entry only while frames are held). The bound equals the queue's own rule, so
+it never drops a frame the connection's queue would have taken from the same post. A frame for a
+connection on its own loop queues at once and holds nothing.
 
 After delivering a batch, the group's loop sends the batch's data credit back to the
 connection's loop in one post, with the count of control and open frames it took. Credit is per
@@ -205,7 +223,7 @@ to 64 KiB, picking in this order:
 3. Credit owed to the peer (window updates), coalesced per group, then the groups it refused
    (`closed`).
 4. A data frame, round robin across groups that have credit: a group may have at most
-   `window` (4 MiB) of data sent and not yet credited, and one frame always fits when nothing
+   `window` of data sent and not yet credited, and one frame always fits when nothing
    is outstanding. On Bulk it alternates with the RPC lane's chunks.
 
 A control frame so never waits behind what the lane owes, however long the backlog. Step 3 is
@@ -228,9 +246,19 @@ only as the peer's window opens, and its stuck deadline (a write wait of `dead_a
 the send queue did not drain) ends the connection (`connection_test`'s `slow_reader` and `busy_reader`). On macOS it bought
 nothing measurable in `upload` (a 233 ms gap without it, 195 ms with it).
 
-Queues are bounded: a group queues at most 64 control frames and 8 MiB of data frames per
-connection; more are dropped and counted. A lane with frames and no connection dials, at
-most once per `redial` (200 ms) after a failed dial.
+Queues are bounded: a group queues at most 64 control frames and `data_queue` bytes of data
+frames per connection; more are dropped and counted. A lane with frames and no connection dials,
+at most once per `redial` (200 ms) after a failed dial.
+
+**What the budgets count.** The window, the data queue, the receive bound, the send bound and
+credit all count a data frame whole, its 25-byte header included, as `put` hands it to the
+connection; the connection's own 4-byte length and TLS records are outside every budget, at both
+ends alike. The defaults hold the frames they name: `data_frame_bound()`, the largest data frame
+a node of default limits sends, is the header and an append of `rpc_bytes` with its codec,
+25 + 108 + 32 x 256 (`rpc_entries`) + 2 MiB = 2,105,477 B. `window` is two of them (4,210,954 B)
+and `data_queue` four (8,421,908 B), so a group keeps two full appends in flight and four queued.
+Sized in payload, the old 4 MiB and 8 MiB held one and three (two frames passed the window by
+50 B). `groups_test budgets` checks it as values.
 
 ## Node gone: one detector per node pair
 
@@ -260,6 +288,8 @@ entry into the hole).
 | `Opened::groups`, per connection | the group's | the group and the last source it reported (16 B) |
 | `Lane::opened` | the connection's | the serial of the open it carries (16 B) |
 | `Lane::active` | the connection's | `Active`, while it has something to send or uncredited |
+| `Lane::arriving` | the connection's | `Held` (data bytes, frame count), while its group loop has not taken frames read here |
+| `Loop::posted`, per connection | the group's | `Held`, while frames posted to the connection's loop are not queued there |
 
 `Lane::owed`, what the host owes the peer, is an `Owing`: a vector of records in arrival order,
 not a table (Send, above).
@@ -306,6 +336,8 @@ keep every byte and the closed (`coalesce-drops-credit`). `consensus_transport_g
 | `reconnect` | node 1 over raw Links opens g on host 2 and its frame arrives; after that connection ends, g's frame on the next one without the open is refused (1 `unopened`) and closed back, and arrives once node 1 opens g there | `no-generation-clear`; `no-current` survives (a stale batch never reaches a group loop: see Identity) |
 | `backlog` | node 1 over raw Links, through a gate that leaves host 2's bytes unread, opens 6,000 groups on host 2; with the gate held, host 2 sends it 24 MiB and node 1 sends 3 data frames to each group: host 2 owes 18,000 records with its queue full, so they merge per group; once all have arrived the gate opens and each group's credit comes back whole as values, in fewer credit frames than data frames | `coalesce-drops-credit` |
 | `owe-order` | as `backlog`, host 2 owes 2,000 groups' credit behind its gated queue, then queues 10 control frames for node 1; once the gate opens node 1 reads every control frame before any credit frame | `owed-before-control` |
+| `budgets` | default options; host 2 holds g's loop while node 1 sends g data frames of `data_frame_bound()` (2,105,477 B): two are uncredited at once (`uncredited` = 4,210,954), five more leave four queued and one dropped, and once g's loop runs the six arrive in order with no `overrun` | `payload-budgets` (the defaults sized in payload: the second frame waits) |
+| `post-bound` | host 1's bulk loop held; g's sender on its group loop sends 6 data frames of 64 KiB against a 4-frame `data_queue` and 10 control frames against `control_queue` 8: the group loop drops 4, then 2 more, the bulk loop none; once it runs, c0-c7 and d0-d3 arrive in order and the sender takes 4 and 8 more with no drop | `post-unbounded` |
 | `receive-bound` | host 2 of 2 loops holds g's loop; node 1 sends g 8 data frames of 16,000 B against a 64 KiB window: the connection ends at the fifth (1 `overrun`) and 4 are delivered; on a new connection 1,000 control frames: 256 delivered, 744 `flooded`, and the next frame arrives on the same connection | `data-unbounded`, `control-unbounded` |
 | `install` | three nodes of 2 loops with on-disk journals: node 3 is cut off while 1 and 2 commit and checkpoint; healed, it installs the leader's image (three chunks, as transfer frames on Bulk), validated and activated, and applies an entry past the boundary with its application state equal to the leader's | `no-transfer-out` (consensus-driver-install) |
 | `relayout` | three nodes of 2 loops with on-disk journals commit four groups; node 1 restarts with 3 loops, its journal re-partitions, two groups move loop, and all four commit on all three with node 1's frames on each group's new loop | |

@@ -317,6 +317,10 @@ int main() {
 		for (const auto &primitive : timings.submitted_to_reaped) {
 			reaped += primitive.count;
 		}
+		// Additive kinds (the manifest's OrderFiles) are timed in their own histograms.
+		for (const auto &primitive : timings.extension_submitted_to_reaped) {
+			reaped += primitive.count;
+		}
 		if (timings.original_drive.count != 1 || timings.original_drive.maximum_ns < 100000000 ||
 			reaped != queue->stats().native_completed + queue->stats().fallback_completed) {
 			throw std::runtime_error("original completion timing omitted ownership or held observation");

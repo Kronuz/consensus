@@ -1508,7 +1508,8 @@ bool fetch_budget() {
 	});
 	const bool refused = until([&] { return overloaded + other >= calls - 2 && looked >= calls; }, 20s);
 	std::this_thread::sleep_for(200ms);  // a read past the budget would land here
-	const auto reads_held = reads.load(), used_held = pool.used(), high = pool.high_water();
+	const std::uint64_t reads_held = reads.load();
+	const std::size_t used_held = pool.used(), high = pool.high_water();
 	auto honest = fetch_of(three, "small");
 	const bool answered = until([&] { return honest->done.load(); }, 10s);
 	auto huge = fetch_of(three, "huge");

@@ -786,7 +786,8 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 			return;
 		for (std::size_t i = 0; i != bulk.size(); ++i)
 			while (sent[i] - std::min(sent[i].load(), delivered[i].load()) < target) {
-				const auto g = bulk[i], k = one->loop_of_group(g);
+				const auto g = bulk[i];
+				const auto k = one->loop_of_group(g);
 				asio::post(loops1[k]->io, [&, g, k] { one->send(k, lane_of, FrameKind::data, {g, 1, 2}, 2, payload); });
 				sent[i] += frame;
 			}

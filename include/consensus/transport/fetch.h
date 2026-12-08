@@ -11,10 +11,23 @@ namespace kronuz::consensus::transport {
 // bytes the peer's reader holds, or not-found. Its frames ride the bulk lane beside snapshot
 // transfer frames, one per lane frame, told apart by their magic.
 //
-// A host's reader: a name's bytes, or nullopt when it holds none. It runs on the owner executor,
-// so its run time adds to consensus latency, and gets the peer's name unchecked. A fetch whose
-// connection ends under it asks once more, so one fetch may read a name twice.
-using FetchReader = std::function<std::optional<std::string>(std::string_view name)>;
+// A name's file as a host's reader finds it: its size, and `read`, its bytes, which a server
+// calls only once the reply's size is allowed and its bytes counted (a file of another size
+// fails the reply).
+struct FetchFile {
+	std::uint64_t size = 0;
+	std::function<std::string()> read;
+};
+// A file whose bytes are in memory.
+inline FetchFile in_memory(std::string bytes) {
+	const auto size = bytes.size();
+	return {size, [bytes = std::move(bytes)] { return bytes; }};
+}
+// A host's reader: a name's file, or nullopt when it holds none. It and the file's `read` run on
+// the owner executor, so their run time adds to consensus latency, and it gets the peer's name
+// unchecked. A fetch whose connection ends under it asks once more, so one fetch may read a name
+// twice.
+using FetchReader = std::function<std::optional<FetchFile>(std::string_view name)>;
 // A fetch's outcome, on the owner executor: an error when no answer came, else the peer's bytes,
 // or nullopt when the peer holds none.
 using FetchDone = std::function<void(std::error_code error, std::optional<std::string> bytes)>;

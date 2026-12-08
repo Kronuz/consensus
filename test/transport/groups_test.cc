@@ -385,6 +385,15 @@ template <class S, class A> void warm(S send, A arrived) {
 		std::this_thread::sleep_for(10ms);
 	}
 }
+// A FetchReader of `f`'s bytes for a name (nullopt: none), built when the name is looked up.
+template <class F> FetchReader bytes_reader(F f) {
+	return [f = std::move(f)](std::string_view name) -> std::optional<FetchFile> {
+		auto bytes = f(name);
+		if (!bytes)
+			return std::nullopt;
+		return in_memory(std::move(*bytes));
+	};
+}
 std::string number(std::uint64_t v) {
 	std::string s;
 	j::put64(s, v);
@@ -2802,9 +2811,10 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 	Cluster c(leader_sync ? "fetch-alongside-leader-sync" : "fetch-alongside", {g});  // a journal directory each: ctest runs both at once
 	c.options_of = [&reply, &replies](NodeId n) {
 		HostTransportOptions o;
-		o.rpc.outgoing_bytes = o.rpc.calling_bytes = o.rpc.serving_bytes = budget;
+		o.rpc.outgoing_bytes = o.rpc.calling_bytes = budget;
+		o.rpc.serving_bytes = 8 * size;  // the replies a node serves at once: `fetches` (4) for each of two peers
 		o.rpc.fetch_bytes = 2 * size;
-		o.rpc.reader = [n, &reply, &replies](std::string_view name) -> std::optional<std::string> {
+		o.rpc.reader = bytes_reader([n, &reply, &replies](std::string_view name) -> std::optional<std::string> {
 			if (name != "history/table")
 				return std::nullopt;
 			auto &r = replies[n];
@@ -2818,7 +2828,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 			}
 			++r.on_loop;
 			return reply(n);
-		};
+		});
 		return o;
 	};
 	for (NodeId n = 1; n <= 3; ++n)
@@ -3346,11 +3356,178 @@ void order() {
 		assert(a_during == 0 && crossed == 4 && a_order == "012012" && "credit is per group");
 	}
 }
+
+// budgets: with default options the window holds two of the largest data frames (an append of
+// rpc_bytes, header included) and the data queue four, counted as the wire carries them. Host 2
+// holds g's loop; node 1 sends g two such frames, then five more: the window takes two
+// (`uncredited` is two whole frames), the queue four, the seventh is dropped, and once g's loop
+// runs the six arrive in order.
+void budgets() {
+	const auto frame = data_frame_bound();
+	assert(frame - frame_header >= Limits{}.rpc_bytes && "an rpc_bytes frame fits wherever the largest does");
+	Host one(1, 1), two(2, 2);  // one's group loop holds its Control connection: no post between loops
+	one.open(addresses({&two}));
+	two.open(addresses({&one}));
+	const auto reading = two.transport->loop_of_node(1), held = 1 - reading;
+	const GroupId g = groups_on(2, held, 1)[0];
+	one.stores({g});
+	two.stores({g});
+	std::mutex mutex;
+	std::vector<std::uint64_t> got;
+	std::atomic<std::uint64_t> warmed{0};
+	two.transport->on_deliver(held, [&](const Received &r) {
+		if (!r.data) {
+			++warmed;
+		} else {
+			std::lock_guard lock(mutex);
+			got.push_back(number(r.payload));
+		}
+		return true;
+	});
+	one.start();
+	two.start();
+	auto send = [&](std::uint64_t from, std::uint64_t to) {
+		one.loops[0]->at([&] {
+			for (auto i = from; i != to; ++i)
+				one.transport->send(0, LinkLane::Control, FrameKind::data, {g, 1, 2}, 2, number(i) + std::string(frame - frame_header - 8, 'd'));
+		});
+		one.loops[0]->at([] {});  // the flush ran: what the queue took is queued, and the window's frames sent
+	};
+	auto dropped = [&] { return total(one, &HostTransportStats::dropped); };
+	step("budgets: the connection comes up");
+	warm([&] { one.post(0, [&] { one.transport->send(0, LinkLane::Control, FrameKind::control, {g, 1, 2}, 2, "w"); }); },
+		 [&] { return warmed > 0; });
+	std::promise<void> resume;
+	two.post(held, [ready = resume.get_future().share()] { ready.wait(); });
+
+	step("budgets: g's loop held on host 2; node 1 sends two frames of " + std::to_string(frame) + " B");
+	send(0, 2);
+	const bool two_out = until([&] { return one.transport->stats(0).uncredited == 2 * frame; }, 10'000);
+	const auto out1 = one.transport->stats(0).uncredited.load(), dropped1 = dropped();
+	step("budgets: five more");
+	send(2, 7);
+	std::this_thread::sleep_for(200ms);
+	const auto out2 = one.transport->stats(0).uncredited.load(), dropped2 = dropped();
+	resume.set_value();
+	const bool six = until(
+		[&] {
+			std::lock_guard lock(mutex);
+			return got.size() >= 6;
+		},
+		10'000);
+	const bool credited = until([&] { return one.transport->stats(0).uncredited == 0; }, 10'000);
+	std::this_thread::sleep_for(200ms);  // a seventh would arrive here
+	std::vector<std::uint64_t> arrived;
+	{
+		std::lock_guard lock(mutex);
+		arrived = got;
+	}
+	std::string order;
+	for (auto n : arrived)
+		order += std::to_string(n);
+	std::printf("budgets: frame %llu B, window %llu, data queue %llu; uncredited after two frames %llu (want %llu), after five more %llu, "
+				"dropped %llu then %llu (want 0, 1); delivered %s; credit back %s; overrun at host 2 %llu\n",
+				(unsigned long long)frame, (unsigned long long)HostTransportOptions{}.window, (unsigned long long)HostTransportOptions{}.data_queue,
+				(unsigned long long)out1, (unsigned long long)(2 * frame), (unsigned long long)out2, (unsigned long long)dropped1,
+				(unsigned long long)dropped2, order.c_str(), credited ? "yes" : "NO", (unsigned long long)total(two, &HostTransportStats::overrun));
+	one.stop();
+	two.stop();
+	assert(two_out && out1 == 2 * frame && "two of the largest data frames fit the window");
+	assert(out2 == 2 * frame && dropped1 == 0 && dropped2 == 1 && "four fit the data queue, a fifth does not");
+	assert(six && credited && order == "012345" && total(two, &HostTransportStats::overrun) == 0);
+}
+
+// post-bound: a group loop's frames posted to its bulk loop hold at most what the connection's
+// queues admit (data_queue bytes, control_queue frames) until that loop queues them. With host 1's
+// bulk loop held, g's sender on its group loop takes four data frames and eight control frames,
+// and drops the rest (counted on the group loop, none on the bulk loop); once the bulk loop runs,
+// those arrive in order and the sender takes as many again.
+void post_bound() {
+	constexpr std::size_t payload = 64 * 1024;
+	HostTransportOptions options;
+	options.window = 2 * (payload + frame_header);
+	options.data_queue = 4 * (payload + frame_header);
+	options.control_queue = 8;
+	Host one(1, 1), two(2, 1);  // loop 0 runs g, loop 1 is the bulk loop
+	one.open(addresses({&two}), options);
+	two.open(addresses({&one}), options);
+	const GroupId g = 1000;
+	one.stores({g});
+	two.stores({g});
+	std::mutex mutex;
+	std::string got;  // "d<n> " and "c<n> " as host 2 delivers them
+	std::atomic<std::uint64_t> warmed{0}, delivered{0};
+	two.transport->on_deliver(0, [&](const Received &r) {
+		if (r.payload.size() < 8) {
+			++warmed;
+			return true;
+		}
+		std::lock_guard lock(mutex);
+		got += (r.data ? "d" : "c") + std::to_string(number(r.payload)) + " ";
+		++delivered;
+		return true;
+	});
+	one.start();
+	two.start();
+	auto send = [&](std::initializer_list<std::uint64_t> data, std::initializer_list<std::uint64_t> control) {
+		one.loops[0]->at([&] {
+			for (auto i : data)
+				one.transport->send(0, LinkLane::Bulk, FrameKind::data, {g, 1, 2}, 2, number(i) + std::string(payload - 8, 'd'));
+			for (auto i : control)
+				one.transport->send(0, LinkLane::Bulk, FrameKind::control, {g, 1, 2}, 2, number(i));
+		});
+	};
+	auto settle = [&] {  // the bulk loop queued what was posted, then the group loop released it
+		one.loops[1]->at([] {});
+		one.loops[0]->at([] {});
+	};
+	step("post-bound: the Bulk connection comes up");
+	warm([&] { one.post(0, [&] { one.transport->send(0, LinkLane::Bulk, FrameKind::control, {g, 1, 2}, 2, "w"); }); },
+		 [&] { return warmed > 0; });
+	settle();
+	const auto group0 = one.transport->stats(0).dropped.load(), bulk0 = one.transport->stats(1).dropped.load();
+	std::promise<void> resume;
+	one.post(1, [ready = resume.get_future().share()] { ready.wait(); });
+
+	step("post-bound: host 1's bulk loop held; g sends 6 data and 10 control frames, then 1 and 1 more");
+	send({0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+	const auto stopped = one.transport->stats(0).dropped - group0;
+	send({6}, {10});
+	const auto held = one.transport->stats(0).dropped - group0;
+	resume.set_value();
+	const bool first = until([&] { return delivered >= 12; }, 10'000);
+	settle();
+	std::string before;
+	{
+		std::lock_guard lock(mutex);
+		before = got;
+	}
+	step("post-bound: the bulk loop runs; g sends 4 data and 8 control frames");
+	send({7, 8, 9, 10}, {11, 12, 13, 14, 15, 16, 17, 18});
+	const bool second = until([&] { return delivered >= 24; }, 10'000);
+	std::this_thread::sleep_for(200ms);  // a dropped frame would arrive here
+	settle();
+	const auto resumed = one.transport->stats(0).dropped - group0, bulk = one.transport->stats(1).dropped - bulk0;
+	std::string after;
+	{
+		std::lock_guard lock(mutex);
+		after = got.substr(before.size());
+	}
+	std::printf("post-bound: while held the group loop dropped %llu (want 4), then %llu (want 6); after it ran %llu (want 6), the bulk loop %llu (want 0)\n"
+				"  delivered while held: %s\n  delivered after: %s\n",
+				(unsigned long long)stopped, (unsigned long long)held, (unsigned long long)resumed, (unsigned long long)bulk,
+				before.c_str(), after.c_str());
+	one.stop();
+	two.stop();
+	assert(stopped == 4 && held == 6 && bulk == 0 && "the sender stops at the bound");
+	assert(first && before == "c0 c1 c2 c3 c4 c5 c6 c7 d0 d1 d2 d3 " && "what it took arrives, control first");
+	assert(second && resumed == 6 && after == "c11 c12 c13 c14 c15 c16 c17 c18 d7 d8 d9 d10 " && "it resumes once its posts are queued");
+}
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> threads|credit|reader|upload|driver|slow-sync|refill|identity|joiner|lagging|leftover|reconnect|backlog|owe-order|receive-bound|relayout|scan|order|fetch-alongside-consensus|fetch-alongside-leader-sync|install\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> threads|credit|reader|upload|driver|slow-sync|refill|identity|joiner|lagging|leftover|reconnect|backlog|owe-order|receive-bound|relayout|scan|order|fetch-alongside-consensus|fetch-alongside-leader-sync|install|budgets|post-bound\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -3407,6 +3584,10 @@ int main(int argc, char **argv) {
 		order();
 	else if (which == "install")
 		install();
+	else if (which == "budgets")
+		budgets();
+	else if (which == "post-bound")
+		post_bound();
 	else
 		return 2;
 	std::printf("%s: ok\n", which.c_str());

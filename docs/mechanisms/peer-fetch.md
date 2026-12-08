@@ -7,8 +7,9 @@ addresses and byte budgets the transport already has. This page describes the fe
 
 ## The contract
 
-A host gives each `Peers` a reader in `PeerOptions::reader`: a function from a name to its
-bytes, or `nullopt` when the voter holds none. With no reader, every name is not-found.
+A host gives each `Peers` a reader in `PeerOptions::reader`: a function from a name to its file
+(`FetchFile`: its size and a `read` of its bytes), or `nullopt` when the voter holds none. A file
+over `fetch_bytes` is refused before it is read. With no reader, every name is not-found.
 
 `fetch(peer, name, done)` asks `peer` for `name`. `done(error, bytes)` runs once, on the
 owner executor, and never within `fetch` itself:

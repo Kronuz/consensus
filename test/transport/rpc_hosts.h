@@ -174,6 +174,15 @@ inline std::vector<GroupId> groups_on(std::uint32_t L, std::uint32_t k, std::siz
 			r.push_back(g);
 	return r;
 }
+// A FetchReader of `f`'s bytes for a name (nullopt: none), built when the name is looked up.
+template <class F> FetchReader bytes_reader(F f) {
+	return [f = std::move(f)](std::string_view name) -> std::optional<FetchFile> {
+		auto bytes = f(name);
+		if (!bytes)
+			return std::nullopt;
+		return in_memory(std::move(*bytes));
+	};
+}
 template <class P> inline bool until(P done, std::chrono::milliseconds limit) {
 	const auto start = steady::now();
 	while (!done()) {

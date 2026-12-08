@@ -48,7 +48,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.scratch")  # the tests' state
 	# faultlab's faultfs, the crash model the journal tests run on; test-only. It reuses the
 	# completion target declared above.
-	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 0d1d33d663ad17e1b5c1c22dcc3072eb33fb3dc9)
+	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 86f9ce0520ec772112a8b714418f509064282ff4)
 	FetchContent_MakeAvailable(faultlab)
 	foreach(t consensus checkpoint_encoder retained_log retirement simulation membership pipeline retained_state follower_read core_deadline lazy_noop read_lease)
 		add_executable(consensus_${t}_test test/${t}_test.cc)
@@ -416,7 +416,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_transport_groups_test test/transport/groups_test.cc)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
-	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install)
+	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install budgets post-bound)
 		add_test(NAME consensus_transport_groups_${c} COMMAND consensus_transport_groups_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_groups_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 120)
 	endforeach()
@@ -431,13 +431,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_transport_rpc_host_test test/transport/rpc_host_test.cc)
 	target_link_libraries(consensus_transport_rpc_host_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_rpc_host_test PRIVATE -UNDEBUG)
-	foreach(c calls group-full call-full lane-only stream local-throw stalled-peer hold idle-race shutdown fetch fetch-stall bulk-loops reader stop-drain)
+	foreach(c calls group-full call-full lane-only stream local-throw stalled-peer hold idle-race shutdown fetch fetch-stall bulk-loops reader stop-drain fetch-budget)
 		add_test(NAME consensus_transport_rpc_host_${c} COMMAND consensus_transport_rpc_host_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_rpc_host_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 150)
 	endforeach()
 	# Latency bounds a runner that stops the process can break (D100): `ctest -LE timing` skips them; CI runs them.
 	set_tests_properties(consensus_transport_rpc_host_group-full consensus_transport_rpc_host_call-full
 		consensus_transport_rpc_host_stream consensus_transport_rpc_host_reader PROPERTIES LABELS timing)
+	# Calls, fetches and group frames on every loop beside remove/admit churn, then stop() (host-transport.md, Bulk loops).
+	add_executable(consensus_transport_bulk_loops_stress_test test/transport/bulk_loops_stress_test.cc)
+	target_link_libraries(consensus_transport_bulk_loops_stress_test PRIVATE consensus::transport)
+	target_compile_options(consensus_transport_bulk_loops_stress_test PRIVATE -UNDEBUG)
+	add_test(NAME consensus_transport_bulk_loops_stress COMMAND consensus_transport_bulk_loops_stress_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture)
+	set_tests_properties(consensus_transport_bulk_loops_stress PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 250)
 	# The node hello's limits and wire versions (docs/mechanisms/hello.md).
 	add_executable(consensus_transport_hello_test test/transport/hello_test.cc)
 	target_link_libraries(consensus_transport_hello_test PRIVATE consensus::transport)

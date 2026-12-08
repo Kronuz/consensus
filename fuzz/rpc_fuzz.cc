@@ -2,8 +2,10 @@
 // decode, which must decode or throw journal::Corruption and re-encode to the same bytes. Odd:
 // a call table (an acceptor for 1 mod 4, a dialer for 3) with two calls of its own and a server
 // for method 7, driven by records of [op][u16 length][bytes]: op 0 receives a frame, 1 consumes
-// every delivered byte, 2 advances time 40 ms and expires, 3 drains, 4 stops a call. A
-// violation closes the lane. Then: every call ended exactly once and every pool is back to 0.
+// every delivered byte, 2 advances time 40 ms and expires, 3 drains, 4 stops a call, 5 toggles
+// whether the peer reads: while it does not, the table's frames stay unsent (next() is not
+// drained), so refusals, slots and outgoing waits pile up. A violation closes the lane. Then:
+// every call ended exactly once and every pool is back to 0.
 // Every pool is below two windows and the queue below two frames, so calls wait for `calling`,
 // `outgoing` and room, and a served request's 4 KiB window is easy to overrun (rule 7.6).
 // Run it with fuzz/rpc_fuzz.sh, whose -max_len covers the lane's largest frame.
@@ -40,6 +42,7 @@ struct Table {
 				.done = [this, h](const Status &) { ++done[*h]; }};
 	}
 	std::deque<Handle> handles;
+	bool reading = true;  // the peer takes the table's frames
 	explicit Table(bool dialer) {
 		lane.emplace(
 			dialer, Pools{serving, calling, outgoing}, LaneOptions{.window = 1 << 12, .serving = 4, .queue_bytes = 96},
@@ -65,7 +68,7 @@ struct Table {
 			posted.pop_front();
 			f();
 		}
-		while (lane->next()) {
+		while (reading && lane->next()) {
 		}
 	}
 };
@@ -85,7 +88,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	Table t(data[0] % 4 == 3);
 	try {
 		while (in.size() >= 3) {
-			const auto op = static_cast<std::uint8_t>(in[0]) % 5;
+			const auto op = static_cast<std::uint8_t>(in[0]) % 6;
 			const std::size_t n = std::min<std::size_t>(in.size() - 3, static_cast<std::uint8_t>(in[1]) | static_cast<std::uint8_t>(in[2]) << 8);
 			const auto bytes = in.substr(3, n);
 			in.remove_prefix(3 + n);
@@ -102,6 +105,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 					require(*at > t.time - std::chrono::hours(2));
 			} else if (op == 3) {
 				t.lane->drain();
+			} else if (op == 5) {
+				t.reading = !t.reading;
 			} else if (!t.handles.empty()) {
 				t.lane->stop(t.handles[n % t.handles.size()], Code::cancelled); // valid as Cancel and Error
 			}
@@ -113,6 +118,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 	}
 	if (std::getenv("FUZZ_DEBUG"))
 		std::fprintf(stderr, "rpc table: %zu live, %llu late\n", t.lane->live(), (unsigned long long)t.lane->late());
+	t.reading = true;
 	t.lane->close();
 	t.settle();
 	for (auto &[h, n] : t.done)

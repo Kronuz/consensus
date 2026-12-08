@@ -6,6 +6,23 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-08
+
+### Changed
+
+- `HostTransportOptions::window` and `data_queue` default to two and four of the largest data frame a node of default limits sends, `data_frame_bound()` (the 25-byte header and an append of `rpc_bytes` with its codec, 2,105,477 B): 4,210,954 and 8,421,908 B. Every budget counts a frame whole, header included, so the old 4 MiB and 8 MiB held one and three such frames ([docs/mechanisms/host-transport.md](docs/mechanisms/host-transport.md), What the budgets count; `groups_test budgets`; mutant `payload-budgets`).
+- `FetchReader` returns a `FetchFile` (a size and a `read`) instead of the bytes; `in_memory(bytes)` makes one. A file over `fetch_bytes` is refused before it is read, by `HostTransport` and `Peers` alike. `HostTransport` counts a served reply's size in `rpc_serving_bytes` from before the read until the call ends and answers `overloaded` when it does not fit, so a peer that never grants credit holds at most the pool; the fetching host reports `overloaded` as `resource_unavailable_try_again` ([docs/mechanisms/rpc-lane.md](docs/mechanisms/rpc-lane.md); `rpc_host_test fetch-budget`; mutant `fetch-uncharged`).
+
+### Fixed
+
+- A fetch whose connection ends while its Call still waits on the lane for `calling` credit is asked again on the next connection, as one whose Call left is; it ended `not_processed`, reported as `resource_unavailable_try_again`, so a Bulk link that ended dead failed the fetch queued behind another ([docs/mechanisms/rpc-lane.md](docs/mechanisms/rpc-lane.md), A fetch whose connection ends; `rpc_host_test fetch-waiting`; mutant `fetch-waiting-not-asked-again`).
+- A group loop's frames posted to a connection on another loop are bounded per connection and group by the connection's own queue rule (`data_queue` bytes, `control_queue` frames) until that loop queues them; past it `send` drops and counts them. A bulk loop held in the kernel no longer lets an open-loop sender pile memory into its post queue ([docs/mechanisms/host-transport.md](docs/mechanisms/host-transport.md), The send bound; `groups_test post-bound`; mutant `post-unbounded`).
+
+### Added
+
+- `bulk_loops_stress_test`: calls, fetches and numbered group frames on every loop beside remove/admit churn, then `stop()`; every call and fetch ends once and frames arrive in order (run under TSan in CI).
+- The rpc fuzzer's op 5 toggles whether the peer reads, so a peer that does not read is fuzzed.
+
 ## 2026-12-07
 
 ### Added

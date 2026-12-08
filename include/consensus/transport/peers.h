@@ -452,13 +452,13 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 	}
 	FetchKind answer(Serving &reply) {
 		try {
-			auto bytes = options_.reader ? options_.reader(reply.name) : std::nullopt;
-			if (!bytes)
+			auto file = options_.reader ? options_.reader(reply.name) : std::nullopt;
+			if (!file)
 				return FetchKind::Missing;
-			if (bytes->size() > options_.fetch_bytes)
-				return FetchKind::Failed;
-			reply.bytes = std::move(*bytes);
-			return FetchKind::Data;
+			if (file->size > options_.fetch_bytes)
+				return FetchKind::Failed;  // before it is read
+			reply.bytes = file->read();
+			return reply.bytes.size() == file->size ? FetchKind::Data : FetchKind::Failed;
 		} catch (const std::exception &) {
 			return FetchKind::Failed;
 		}

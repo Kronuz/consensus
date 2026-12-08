@@ -211,6 +211,9 @@ void staircase() {
 	check(s.core->lease_until(6) == 0 && s.core->lease_until(8) == 1098, "an entry ends at its own end");
 	s.append(2, 1, 7, 999, LeaseGrant{3, 900, 4});
 	check(s.core->lease_until(4) == 1198 && s.core->lease_until(9) == 1198, "an entry at a lower index ending later dominates the others");
+	s.append(2, 1, 8, 1000, LeaseGrant{7, 150, 2});
+	check(s.core->lease_until(2) == 1147 && s.core->lease_until(3) == 1147, "an entry below another, ending before it, answers below the other's index");
+	check(s.core->lease_until(4) == 1198 && s.core->lease_until(9) == 1198, "and the later-ending entry above it stays");
 }
 
 // The clocks the oracle and the cases use: each host's clock is offset + rate x real time.
@@ -493,6 +496,31 @@ void abort_transfer() {
 		c.run_until(began + 2001);
 		check(c.core(1).role() == Role::Follower && c.lease(1) == 0, "an abort after a TimeoutNow left steps the leader down: " + c.state(1));
 	}
+	{
+		// A heartbeat of 900 puts the TimeoutNow's wait, E - d past the anchor a heartbeat back,
+		// before the next heartbeat. A frame stamped past the wait, and no Tick, leaves it due.
+		constexpr Timing slow{900, 500, 1000, 2000, 60000, false, 10000};
+		Cluster c(3, slow);
+		c.start(); c.run_until(1500);
+		check(c.leader() == 1, "node 1 is elected: " + c.state(1));
+		c.propose(1); c.run_until(c.now + 2000);
+		const auto beat = c.core(1).next_deadline();
+		c.run_until(c.real(c.host(1), beat));  // 1 heartbeats at `beat`; nothing more is delivered
+		std::size_t beats = 0;
+		for (const auto& f : c.sent) { beats += f.from == 1 && f.sent == beat && std::holds_alternative<AppendRequest>(f.message); }
+		check(c.core(1).role() == Role::Leader && beats == 2, "1 heartbeats both followers at its deadline " + std::to_string(beat) + ": " + c.state(1));
+		const std::size_t before = c.sent.size();
+		c.step(1, TransferLeadership{++c.request, 2});
+		const auto wait = c.core(1).next_deadline();
+		check(c.core(1).transferring() && c.sent.size() == before && wait > beat && wait < beat + 500,
+			"the TimeoutNow waits until " + std::to_string(wait) + ", before the heartbeats' rpc timeout at " + std::to_string(beat + 500));
+		c.step(1, Receive{3, PreVoteRequest{c.core(1).term() + 1, 0, 0}, {}, wait + 10});
+		check(c.core(1).next_deadline() == wait, "a deadline a frame's time passed is due at once: " + std::to_string(c.core(1).next_deadline()));
+		c.step(1, Tick{wait + 10, c.host(1).delay});
+		std::size_t left = 0;
+		for (std::size_t k = before; k < c.sent.size(); ++k) { left += c.sent[k].from == 1 && std::holds_alternative<TimeoutNow>(c.sent[k].message); }
+		check(left == 1, "the Tick it asks for sends the TimeoutNow");
+	}
 }
 
 // Leader: a transfer asked before the term's NoOp commits, its target cut off, aborted: no lease
@@ -649,6 +677,64 @@ void transfer_wait() {
 	check(!armed && c.leader() == 3, "the transfer elects 3: " + c.state(3));
 }
 
+// Vote guard: a restarted lone voter's own ballot waits out its start guard. 1 removes itself
+// from {1, 2}; 2 restarts once its log holds the removal, before its answer reaches 1, so 1's
+// lease still rests on 2's earlier answer: 2 leads term 2 only after that lease ended.
+void lone_restart() {
+	Cluster c(2);
+	c.start(); c.run_until(1500);
+	check(c.leader() == 1, "node 1 is elected: " + c.state(1));
+	c.propose(1); c.run_until(c.now + 300);
+	check(c.leased(1) && c.leased(2), "both members hold a lease");
+	Membership next = c.core(1).membership();
+	std::erase_if(next.members, [](const Member& m) { return m.incarnation == 1; });
+	c.step(1, ChangeMembership{++c.request, next});
+	const Index removal = c.core(1).last_index();
+	std::uint64_t restarted = 0;
+	double held = 0;  // the real end of 1's lease at 2's restart
+	c.delivered = [&](const Frame& f) {
+		if (restarted || f.to != 2 || c.core(2).last_index() < removal) { return; }
+		held = c.real(c.host(1), c.lease(1));
+		std::erase_if(c.wire, [](const Frame& w) { return w.from == 2; });
+		auto& h = c.host(2);
+		RecoveredState state; state.configuration = config(2, 2); state.hard = h.hard; state.entries = h.log;
+		h.core = std::make_unique<Core>(config(2, 2), std::move(state), Limits{}, lease_timing);
+		h.pending.reset();
+		restarted = c.clock(h);
+		c.step(2, Tick{restarted, h.delay});
+		c.step(2, Start{h.nonce + 100});
+	};
+	c.run_until(c.now + 20);
+	c.delivered = nullptr;
+	check(restarted && held > c.now, "2 restarted while 1 holds its lease: " + c.state(1));
+	c.run_until(c.now + 3000);
+	const auto later = c.elected.upper_bound(1);  // the first election after term 1
+	check(c.leader() == 2 && later != c.elected.end(), "2 leads a later term: " + c.state(2));
+	check(later != c.elected.end() && later->second >= held, "the first later election follows the end of 1's lease at " + std::to_string(held) + ": " + std::to_string(later != c.elected.end() ? later->second : 0.0));
+	c.propose(2, "after"); c.run_until(c.now + 5);
+	check(c.core(2).committed() == c.core(2).last_index(), "and writes: " + c.state(2));
+}
+
+// lease_drift 0 changes nothing: Receive::at moves no clock, so a frame stamped later than the
+// next Tick neither drops that Tick nor hides a deadline from next_deadline().
+void at_zero() {
+	const Timing plain{100, 500, 1000, 2000, 60000, false, 0};
+	std::size_t heartbeats[2] = {0, 0};
+	std::uint64_t deadlines[2] = {0, 0};
+	for (int stamped = 0; stamped < 2; ++stamped) {
+		Cluster c(3, plain);
+		c.start(); c.run_until(1500);
+		check(c.leader() == 1, "node 1 is elected: " + c.state(1));
+		c.wire.clear();
+		c.step(1, Receive{3, PreVoteRequest{c.core(1).term() + 1, 0, 0}, {}, stamped ? std::uint64_t(1700) : 0});
+		auto out = c.core(1).step(Tick{1650, c.host(1).delay});
+		heartbeats[stamped] = sends<AppendRequest>(out);
+		deadlines[stamped] = c.core(1).next_deadline();
+	}
+	check(deadlines[0] == 1750 && deadlines[1] == deadlines[0], "the next heartbeat is due at 1750, the frame stamped or not: " + std::to_string(deadlines[1]));
+	check(heartbeats[0] == 2 && heartbeats[1] == 2, "the Tick at 1650 heartbeats both followers, the frame stamped or not: " + std::to_string(heartbeats[1]));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -656,7 +742,7 @@ int main(int argc, char** argv) {
 	const std::pair<const char*, std::function<void()>> cases[] = {
 		{"grants", grants}, {"drops", drops}, {"staircase", staircase}, {"trailing", trailing}, {"lone", lone},
 		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
-		{"identity", identity}, {"transfer-wait", transfer_wait},
+		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

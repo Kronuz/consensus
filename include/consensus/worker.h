@@ -741,16 +741,16 @@ private:
 		std::size_t bytes = 0;
 		for (const auto& e : append->entries) { bytes += e.payload.size(); }
 		if (held_entries_ > scheduling_.follower_batch_entries || append->entries.size() > scheduling_.follower_batch_entries - held_entries_ || held_bytes_ > scheduling_.follower_batch_bytes || bytes > scheduling_.follower_batch_bytes - held_bytes_) { return false; }
-		held_peer_ = receive->authenticated_peer; held_bytes_ += bytes; held_entries_ += append->entries.size();
+		held_peer_ = receive->authenticated_peer; held_bytes_ += bytes; held_entries_ += append->entries.size(); held_at_ = std::max(held_at_, receive->at);
 		held_.push_back(std::move(*append));
 		return true;
 	}
-	// Steps the held appends as one Receive. Refused, they are dropped: the leader resends
-	// what it hears nothing about.
+	// Steps the held appends as one Receive, at the newest receipt among them (the vote guard runs
+	// from it). Refused, they are dropped: the leader resends what it hears nothing about.
 	TurnResult submit_held() {
-		Receive merged{held_peer_, std::move(held_.front()), {}};
+		Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};
 		for (std::size_t i = 1; i < held_.size(); ++i) { merged.more.push_back(std::move(held_[i])); }
-		held_.clear(); held_bytes_ = held_entries_ = 0;
+		held_.clear(); held_bytes_ = held_entries_ = 0; held_at_ = 0;
 		Event event = std::move(merged);
 		const auto result = submit_retained(event, false);
 		return result == SubmitResult::Accepted ? TurnResult::Idle : result == SubmitResult::Pressure ? TurnResult::Pressure :
@@ -1425,6 +1425,7 @@ private:
 	std::vector<AppendRequest> held_;  // D15: appends received while a batch persisted
 	NodeId held_peer_ = 0;
 	std::size_t held_bytes_ = 0, held_entries_ = 0;
+	std::uint64_t held_at_ = 0;  // the newest Receive::at among the held appends
 	std::optional<InstallActivated> activation_completion_;
 	std::optional<Fenced> terminal_;
 	std::shared_ptr<char> checkpoint_owner_ = std::make_shared<char>();

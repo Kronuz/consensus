@@ -64,11 +64,13 @@ request's `start`.
 
 Consensus reads no clock. The host gives the Core its time: `Tick::now`, and `Receive::at`, the
 host's clock read after the frame was decoded (`PeerOptions::clock` stamps at the reader). The host
-ticks before Start: the start guard stamps `contact` at the last Tick's time. The Core steps
-every input at `max(now, its time)`; with a lease a Tick earlier than a frame stepped since still
-drives heartbeats, CheckQuorum and elections (without one it is dropped). A frame's time moves the
-clock without a drive, so `next_deadline()` keeps every deadline the last drive did not pass: one a
-frame passed is due at once.
+ticks before Start: the start guard stamps `contact` at the last Tick's time. With a lease the Core
+steps every input at `max(now, its time)`, and a Tick earlier than a frame stepped since still
+drives heartbeats, CheckQuorum and elections. A frame's time moves the clock without a drive, so
+`next_deadline()` keeps every deadline the last drive did not pass: one a frame passed is due at
+once. Without a lease `Receive::at` is ignored and only Ticks move the clock, as before. A Worker
+that holds a follower's appends while a batch persists (D15) steps them at the newest receipt
+among them.
 
 The clock must be monotonic and count system suspend, with a rate within `rho` of real time:
 
@@ -123,7 +125,8 @@ newest grant answers from an older entry.
 Vote guard, at every member: with a lease, `heard_from_leader()` holds while leading and for
 `election_min` after `contact`, the newest of a current leader's frame stepped, the member's
 Start (a reopen included) and its last instant as leader. Pre-votes and untransferred votes are
-refused while it holds.
+refused while it holds, and a lone voter's own ballot waits for it: X5's election at Start, due at
+once without a lease, is due at `contact + election_min`.
 
 | State \ event | Leader's frame stepped | Start, reopen | Leaves leadership | `Gone`, `LeaderGone` | Time reaches `contact + E` | Pre-vote, untransferred vote |
 | --- | --- | --- | --- | --- | --- | --- |

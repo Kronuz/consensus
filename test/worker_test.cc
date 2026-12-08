@@ -2479,8 +2479,48 @@ void continuation_pack_size() {
 	check(fits({1191, 3}) && !fits({1190, 3}) && !fits({1191, 2}), "validate_configuration funds exactly that pack: 1191 bytes and 3 entries, not one less");
 }
 
+
+// Read leases with follower batching (D15): an append held while a batch persists steps at its own
+// receipt, so the vote guard runs from it. b, stamped 500, is held while a, stamped 100, persists:
+// a pre-vote stamped 550 is refused, as it is with b unheld.
+void follower_batch_lease_guard(bool batch) {
+	SnapshotFixture::Directory directory(std::string("lease-held-") + (batch ? "batch" : "plain"));
+	auto io = std::make_shared<FaultIO>(directory.path);
+	WorkerLimits scheduling{4, 1, false, false};
+	scheduling.follower_batch_bytes = batch ? (1 << 20) : 0;
+	scheduling.follower_batch_entries = batch ? 64 : 0;
+	const Timing lease{20, 40, 100, 200, 60000, false, 10000};
+	Worker worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), lease, scheduling);
+	kronuz::journal::Identity identity{}; identity[0] = 'B'; worker.create(identity);
+	for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); } }
+	worker.try_submit(Start{});
+	std::set<Token> answered; std::optional<bool> granted;
+	auto drain = [&] {
+		for (const auto& action : worker.take_actions()) {
+			if (auto send = std::get_if<Send>(&action)) {
+				if (auto r = std::get_if<AppendResponse>(&send->message); r && r->success) { answered.insert(r->rpc); }
+				if (auto r = std::get_if<PreVoteResponse>(&send->message)) { granted = r->granted; }
+			}
+			if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); }
+		}
+	};
+	drain();
+	Receive a{2, AppendRequest{1, 41, 0, 0, 0, 0, {{1, 1, EntryKind::Command, "a"}}}, {}, 100};
+	Receive b{2, AppendRequest{1, 42, 1, 1, 0, 0, {{2, 1, EntryKind::Command, "b"}}}, {}, 500};
+	const std::string mode = batch ? "batched" : "unbatched";
+	check(worker.try_submit(a) == SubmitResult::Accepted && worker.busy(), mode + ": the first append persists");
+	for (unsigned turn = 0; turn < 100 && worker.try_submit(b) != SubmitResult::Accepted; ++turn) { worker.run_one({100, 100}); drain(); }
+	for (unsigned turn = 0; turn < 100 && (answered.size() < 2 || worker.busy()); ++turn) { worker.run_one({100, 100}); drain(); }
+	check(answered == std::set<Token>{41, 42}, mode + ": both appends answered");
+	Receive prevote{3, PreVoteRequest{2, 2, 1}, {}, 550};
+	for (unsigned turn = 0; turn < 100 && worker.try_submit(prevote) != SubmitResult::Accepted; ++turn) { worker.run_one({100, 100}); drain(); }
+	for (unsigned turn = 0; turn < 20 && !granted; ++turn) { worker.run_one({100, 100}); drain(); }
+	check(granted && !*granted, mode + ": the append stamped 500 guards a pre-vote stamped 550: " + (granted ? (*granted ? "granted" : "refused") : "unanswered"));
+}
+
 int main(int argc, char** argv) {
 	try {
+		if (argc == 2 && std::string_view(argv[1]) == "--lease-held") { follower_batch_lease_guard(false); follower_batch_lease_guard(true); std::cout << checks << " lease-held checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--committed-membership") { committed_membership_install(); std::cout << checks << " committed membership checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--turn-room") { batch_turn_room(); std::cout << checks << " turn room checks, " << failures << " failures\n"; return failures ? 1 : 0; }
@@ -2492,7 +2532,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--transfer-benchmark") { std::ofstream(std::filesystem::current_path() / ".scratch" / "snapshot-transfer-benchmark.csv") << "image_bytes,wall_s,cpu_s,wire_bytes,retained_frame_bytes,payload_buffer_capacity,process_maxrss_native,sender_payload_reads,receiver_payload_reads\n"; binary_transfer_integration(1048576, 0, true); binary_transfer_integration(67108864, 0, true); std::cout << checks << " benchmark checks, " << failures << " failures\n"; return failures ? 1 : 0; }
-		batch_turn_room(); follower_batching();
+		batch_turn_room(); follower_batching(); follower_batch_lease_guard(false); follower_batch_lease_guard(true);
 		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); continuation_pack_size(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
 		for (unsigned mode : {1u, 2u, 3u, 5u}) { binary_transfer_integration(65553, mode); }
 		windowed_snapshot_transfer();

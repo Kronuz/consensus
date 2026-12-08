@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
 change drops one rule. The plain test at it, `build/consensus_read_lease_test CASE` with the case
-named below, `build/consensus_simulation_test` for "simulation", or `build/consensus_driver_test
-CASE` for "driver:CASE" (`campaign job submit --fails-without --commit SHA`), proves the case
-catches it: a failure prints a line starting FAIL.
+named below, `build/consensus_simulation_test` for "simulation", `build/consensus_driver_test CASE` for
+"driver:CASE", or `build/consensus_worker_test MODE` for "worker:MODE" (`campaign job submit
+--fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
 
     test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
     test/read_lease_mutants.py --list         names every mutant and its case"""
@@ -15,6 +15,7 @@ import mutant_commit  # noqa: E402
 
 C = "include/consensus/core.h"
 D = "include/consensus/driver.h"
+W = "include/consensus/worker.h"
 # name: (case, (file, search, replace))
 CASES = {
     # A follower anchors a grant at its arrival, not at the answer it echoes.
@@ -58,6 +59,12 @@ CASES = {
                                            "bool recording() const { return held_ && start_ && (reads_at_commit() || transfer_); }")),
     # R2: a Void leader credits appends sent before its commit index answered reads.
     "void-credits-early": ("unconfirmed", (C, "\t\tif (!flight.recorded) { return; }\n", "\t\tif (!flight.recorded && !transfer_) { return; }\n")),
+    # A restarted lone voter elects itself at once (X5), inside its start guard.
+    "lone-unguarded": ("lone-restart", (C, "\t\t\t\tif (held_ && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }\n", "")),
+    # The Worker steps its held appends at the Core's last clock, not at their receipt.
+    "held-unstamped": ("worker:--lease-held", (W, "Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};", "Receive merged{held_peer_, std::move(held_.front()), {}};")),
+    # Without leases a frame's time still moves the clock.
+    "stamped-without-lease": ("at-zero", (C, "if (held_) { now_ = std::max(now_, receive.at); }", "now_ = std::max(now_, receive.at);")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

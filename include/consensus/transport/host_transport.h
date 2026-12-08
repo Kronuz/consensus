@@ -35,6 +35,11 @@ struct Route {
 constexpr std::size_t frame_header = 25;  // kind, then group, source and destination (credit: group, bytes)
 constexpr std::size_t open_frame = 89;    // kind, group, then cluster, group identity, epoch and profile
 constexpr std::size_t closed_frame = 9;   // kind, group
+// The largest data frame a node of `limits` sends: the header and an append of rpc_bytes. The
+// window and the data queue count frames whole, header included.
+inline std::uint64_t data_frame_bound(const kronuz::consensus::Limits &limits = {}) {
+	return frame_header + control_frame_bound(limits);
+}
 
 // What every member of a group agrees on, checked per connection by the group-open exchange
 // (async-drivers Q7 (a)): what Peers' per-group hello checks. None of it is membership.
@@ -332,9 +337,10 @@ struct HostTransportOptions {
 	// their pool; without a hook the port takes nodes only.
 	JoinHook join;
 	JoinOptions joins;
-	std::uint64_t window = 4 << 20;     // data bytes a group may have sent and not yet credited, per connection
+	// Data frames' bytes, headers included: what a group may have sent and not yet credited per
+	// connection (two of the largest frames), and what it queues there (four; more are dropped).
+	std::uint64_t window = 2 * data_frame_bound(), data_queue = 4 * data_frame_bound();
 	std::size_t control_queue = 64;     // control frames a group queues per connection; more are dropped
-	std::uint64_t data_queue = 8 << 20; // data bytes a group queues per connection; more are dropped
 	std::size_t feed = 64 * 1024;       // bytes handed to a connection once its queue is out
 	std::chrono::milliseconds redial{200};
 	MemberOf member_of;  // required: the per-frame rule's source check
@@ -561,11 +567,12 @@ class HostTransport {
 		frame.append(payload);
 		auto &here = loops_.at(loop);
 		const auto *stored = here.stored.find(route.group);
-		if (frame.size() > options_.links.connection.maximum_frame || !stored) {
-			++here.stats.dropped;  // no connection carries it, or no open
+		const auto to = loop_of(node, lane);
+		if (frame.size() > options_.links.connection.maximum_frame || !stored ||
+			(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))) {
+			++here.stats.dropped;  // no connection carries it, no open, or past the send bound
 			return;
 		}
-		const auto to = loop_of(node, lane);
 		here.out[to].push_back({node, lane, kind, route.group, std::move(frame), {options_.open_of(route.group), stored->serial}});
 		if (!here.flushing) {
 			here.flushing = true;
@@ -720,6 +727,15 @@ class HostTransport {
 		std::string frame;
 		Opening open;
 	};
+	// A run of one group's frames for one connection in a post to another loop: what the send
+	// bound releases once that loop queued them.
+	struct Posted {
+		kronuz::consensus::NodeId node;
+		LinkLane lane;
+		GroupId group;
+		std::uint64_t data = 0;
+		std::uint32_t frames = 0;
+	};
 	// A connection of the host, as its frames' group loops know it.
 	struct Peer {
 		kronuz::consensus::NodeId node = 0;
@@ -782,17 +798,19 @@ class HostTransport {
 		GroupId head = 0, tail = 0;
 		std::size_t size = 0;
 	};
-	// One lane to one peer node, on the loop that holds its connection.
-	// A group's frames read on a connection and not yet taken by its group loop (the receive bound).
-	struct Arriving {
+	// A group's frames held between its loop and a connection's: read and not yet taken by the
+	// group loop (the receive bound), or posted and not yet queued on the connection's loop (the
+	// send bound).
+	struct Held {
 		std::uint64_t data = 0;
 		std::uint32_t frames = 0;  // control and open
 	};
+	// One lane to one peer node, on the loop that holds its connection.
 	struct Lane {
 		GroupTable<std::uint64_t> opened;  // the groups whose open the connection carries, by serial
 		GroupTable<Active> active;
 		Owing owed;  // what the host owes the peer on this connection
-		GroupTable<Arriving> arriving;  // what the connection's frames hold until their group loop takes them
+		GroupTable<Held> arriving;  // what the connection's frames hold until their group loop takes them
 		Ring rings[2];
 		const Link *link = nullptr;
 		std::uint64_t generation = 0, dial_after = 0;
@@ -839,6 +857,8 @@ class HostTransport {
 		NodeGone gone;
 		std::map<std::pair<kronuz::consensus::NodeId, LinkLane>, Lane> lanes;
 		std::vector<std::vector<Outgoing>> out;  // this loop's groups' frames, by connection loop
+		// The send bound: what this loop's groups posted to another loop's connection, not yet queued there.
+		std::map<std::pair<kronuz::consensus::NodeId, LinkLane>, GroupTable<Held>> posted;
 		std::vector<Batch> in;                   // this read's frames, by group loop
 		GroupTable<Stored> stored;               // the groups this host stores on this loop
 		std::map<std::pair<kronuz::consensus::NodeId, LinkLane>, Opened> opened;  // by connection
@@ -867,11 +887,59 @@ class HostTransport {
 				continue;
 			auto frames = std::move(here.out[to]);
 			here.out[to].clear();
-			if (to == k)
+			if (to == k) {
 				enqueue(to, std::move(frames));
-			else
-				on(to, [this, to, frames = std::move(frames)]() mutable { enqueue(to, std::move(frames)); });
+				continue;
+			}
+			std::vector<Posted> runs;
+			for (const auto &f : frames) {
+				if (runs.empty() || runs.back().node != f.node || runs.back().lane != f.lane || runs.back().group != f.group)
+					runs.push_back({f.node, f.lane, f.group});
+				if (f.kind == FrameKind::data)
+					runs.back().data += f.frame.size();
+				else
+					++runs.back().frames;
+			}
+			on(to, [this, k, to, frames = std::move(frames), runs = std::move(runs)]() mutable {
+				enqueue(to, std::move(frames));
+				on(k, [this, k, runs = std::move(runs)] { release_posts(k, runs); });
+			});
 		}
+	}
+	// The send bound: a group's frames posted to another loop's connection and not queued there
+	// yet hold what that connection's queues admit, `data_queue` bytes (one frame when none is
+	// held) and `control_queue` frames, so a connection loop held in the kernel holds its senders.
+	bool hold_post(Loop &here, kronuz::consensus::NodeId node, LinkLane lane, GroupId group, bool data, std::size_t bytes) {
+		auto &table = here.posted[{node, lane}];
+		auto &held = table[group];
+		if (data ? held.data && held.data + bytes > options_.data_queue : held.frames >= options_.control_queue) {
+			if (release(table, group, 0, 0))
+				here.posted.erase({node, lane});
+			return false;
+		}
+		if (data)
+			held.data += bytes;
+		else
+			++held.frames;
+		return true;
+	}
+	// On the sending group loop, once the connection's loop queued a post: its frames leave the send bound.
+	void release_posts(std::uint32_t k, const std::vector<Posted> &runs) {
+		auto &posted = loops_[k].posted;
+		for (const auto &r : runs)
+			if (const auto it = posted.find({r.node, r.lane}); it != posted.end() && release(it->second, r.group, r.data, r.frames))
+				posted.erase(it);
+	}
+	// A group's held frames go down by `data` bytes and `frames`; one holding nothing goes. True
+	// when the table is then empty.
+	static bool release(GroupTable<Held> &table, GroupId group, std::uint64_t data, std::uint32_t frames) {
+		if (auto *held = table.find(group)) {
+			held->data -= std::min(held->data, data);
+			held->frames -= std::min(held->frames, frames);
+			if (!held->data && !held->frames)
+				table.erase(group);
+		}
+		return table.empty();
 	}
 
 	// The rings. A group is in `control` while it has a control frame, and in `data` while its
@@ -905,16 +973,6 @@ class HostTransport {
 	static void settle(Lane &lane, GroupId id, const Active &a) {
 		if (!a.in && a.control.empty() && a.data.empty() && !a.outstanding)
 			lane.active.erase(id);
-	}
-	// The group loop took a run of a group's frames: the receive bound releases them.
-	static void take(Lane &lane, const Owed &o) {
-		auto *held = lane.arriving.find(o.group);
-		if (!held)
-			return;
-		held->data -= std::min(held->data, o.bytes);
-		held->frames -= std::min(held->frames, o.frames);
-		if (!held->data && !held->frames)
-			lane.arriving.erase(o.group);
 	}
 	// A batch's records join what the lane owes (Owing).
 	void owe(Lane &lane, std::vector<Owed> owed, HostTransportStats &stats) {
@@ -1207,8 +1265,7 @@ class HostTransport {
 		if (open || kind == int(FrameKind::control)) {
 			if (held.frames >= options_.arriving) {
 				++here.stats.flooded;
-				if (!held.data && !held.frames)
-					lane.arriving.erase(r.route.group);
+				release(lane.arriving, r.route.group, 0, 0);
 				return;
 			}
 			++held.frames;
@@ -1323,7 +1380,7 @@ class HostTransport {
 			if (lane.generation != peer.generation || !lane.link)
 				return;  // the connection the frames came on ended; its credit went with it
 			for (const auto &o : owed)
-				take(lane, o);
+				release(lane.arriving, o.group, o.bytes, o.frames);  // the group loop took them: the receive bound releases them
 			owe(lane, std::move(owed), loops_[from].stats);
 			feed(from, lane);
 		};

@@ -416,7 +416,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_transport_groups_test test/transport/groups_test.cc)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
-	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install)
+	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install budgets post-bound)
 		add_test(NAME consensus_transport_groups_${c} COMMAND consensus_transport_groups_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_groups_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 120)
 	endforeach()
@@ -438,6 +438,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# Latency bounds a runner that stops the process can break (D100): `ctest -LE timing` skips them; CI runs them.
 	set_tests_properties(consensus_transport_rpc_host_group-full consensus_transport_rpc_host_call-full
 		consensus_transport_rpc_host_stream consensus_transport_rpc_host_reader PROPERTIES LABELS timing)
+	# Calls, fetches and group frames on every loop beside remove/admit churn, then stop() (host-transport.md, Bulk loops).
+	add_executable(consensus_transport_bulk_loops_stress_test test/transport/bulk_loops_stress_test.cc)
+	target_link_libraries(consensus_transport_bulk_loops_stress_test PRIVATE consensus::transport)
+	target_compile_options(consensus_transport_bulk_loops_stress_test PRIVATE -UNDEBUG)
+	add_test(NAME consensus_transport_bulk_loops_stress COMMAND consensus_transport_bulk_loops_stress_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture)
+	set_tests_properties(consensus_transport_bulk_loops_stress PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 250)
 	# The node hello's limits and wire versions (docs/mechanisms/hello.md).
 	add_executable(consensus_transport_hello_test test/transport/hello_test.cc)
 	target_link_libraries(consensus_transport_hello_test PRIVATE consensus::transport)

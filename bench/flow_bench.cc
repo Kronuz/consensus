@@ -733,11 +733,18 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 			t->store(g, t == one.get() ? 1 : 2);
 		t->store(beat, t == one.get() ? 1 : 2);
 	}
-	std::atomic<std::uint64_t> delivered{0}, sent{0};
+	// Per data group: bytes posted to its loop, and bytes node 2 delivered.
+	std::vector<std::atomic<std::uint64_t>> sent(bulk.size()), delivered(bulk.size());
 	std::uint64_t last = 0, worst_gap = 0, beats = 0;
 	Samples delay;
+	auto delivered_total = [&] {
+		std::uint64_t n = 0;
+		for (auto &d : delivered)
+			n += d;
+		return n;
+	};
 	two->on_deliver(reader, [&](const Received &r) {
-		delivered += r.payload.size();
+		delivered[std::size_t(std::find(bulk.begin(), bulk.end(), r.route.group) - bulk.begin())] += r.payload.size();
 		return true;
 	});
 	two->on_deliver(other, [&](const Received &r) {
@@ -767,16 +774,21 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 			one->send(k, LinkLane::Control, FrameKind::control, {beat, 1, 2}, 2, p);
 		});
 	};
+	// Each group keeps its window's frames and one more undelivered, so the feed never runs dry.
+	// What it has queued is undelivered, so its queue holds at most that: none is dropped.
+	const HostTransportOptions options{};
+	const std::uint64_t in_window = std::max<std::uint64_t>(1, options.window / (frame + frame_header));
+	const std::uint64_t target = (in_window + 1) * frame;
+	if (in_window * (frame + frame_header) + frame + frame_header > options.data_queue)
+		throw std::runtime_error("gap: the data queue holds less than a window and a frame");
 	auto top_up = [&] {
 		if (lane == "none")
 			return;
-		// The groups keep their windows and a frame each more queued: the feed never runs dry.
-		const std::uint64_t target = bulk.size() * (HostTransportOptions{}.window + frame);
-		while (sent - std::min(sent.load(), delivered.load()) < target)
-			for (auto g : bulk) {
-				const auto k = one->loop_of_group(g);
+		for (std::size_t i = 0; i != bulk.size(); ++i)
+			while (sent[i] - std::min(sent[i].load(), delivered[i].load()) < target) {
+				const auto g = bulk[i], k = one->loop_of_group(g);
 				asio::post(loops1[k]->io, [&, g, k] { one->send(k, lane_of, FrameKind::data, {g, 1, 2}, 2, payload); });
-				sent += frame;
+				sent[i] += frame;
 			}
 	};
 	for (int i = 0; i != 100; ++i) {  // the connections come up
@@ -788,7 +800,7 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 		top_up();
 		std::this_thread::sleep_for(1ms);
 	}
-	const auto before = delivered.load();
+	const auto before = delivered_total();
 	measuring = true;
 	const auto start = us_now();
 	for (std::uint64_t next = start; us_now() - start < seconds * 1'000'000ull;) {
@@ -802,7 +814,7 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 	std::this_thread::sleep_for(50ms);
 	loops2[other]->at([&] { measuring = false; });
 	const double secs = double(us_now() - start) / 1e6;
-	const double rate = double(delivered - before) / secs;  // bytes per second
+	const double rate = double(delivered_total() - before) / secs;  // bytes per second
 	quiesce(*one, loops1);
 	quiesce(*two, loops2);
 	const auto wmem = sysctl_max("/proc/sys/net/ipv4/tcp_wmem"), rmem = sysctl_max("/proc/sys/net/ipv4/tcp_rmem");
@@ -812,7 +824,12 @@ void gap(const std::string &lane, std::size_t frame, unsigned seconds) {
 				(unsigned long long)worst_gap);
 	std::printf("  stated bound: one frame %zu + feed %zu + tcp_wmem max %llu + tcp_rmem max %llu at %.1f MB/s = %.1f ms; election_min %llu ms; leader dropped %llu\n",
 				frame, HostTransportOptions{}.feed, (unsigned long long)wmem, (unsigned long long)rmem, rate / 1e6, bound_ms,
-				(unsigned long long)Timing{}.election_min, (unsigned long long)(one->stats(0).dropped + one->stats(1).dropped));
+				(unsigned long long)Timing{}.election_min, (unsigned long long)[&] {
+					std::uint64_t n = 0;  // every loop's: the group loops' sends and the connections' queues
+					for (std::uint32_t k = 0; k != L + 1; ++k)
+						n += one->stats(k).dropped;
+					return n;
+				}());
 	for (auto *ls : {&loops1, &loops2})
 		for (auto &l : *ls)
 			l->join();

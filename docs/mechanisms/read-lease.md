@@ -65,7 +65,9 @@ Consensus reads no clock. The host gives the Core its time: `Tick::now`, and `Re
 host's clock read after the frame was decoded (the Driver stamps a frame without one at its
 receipt from its Scheduler's clock; `PeerOptions::clock` stamps at the reader). The Core steps
 every input at `max(now, its time)`; with a lease a Tick earlier than a frame stepped since still
-drives heartbeats, CheckQuorum and elections (without one it is dropped).
+drives heartbeats, CheckQuorum and elections (without one it is dropped). A frame's time moves the
+clock without a drive, so `next_deadline()` keeps every deadline the last drive did not pass: one a
+frame passed is due at once.
 
 The clock must be monotonic and count system suspend, with a rate within `rho` of real time:
 

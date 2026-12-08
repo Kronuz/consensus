@@ -539,7 +539,7 @@ void past_commit() {
 		std::uint64_t renames, syncs;
 	};
 	const step steps[]{
-		{fl::fault{fl::op::remove, 4, EIO, false}, "an artifact's unlink (the second)", 1, 1, 1},
+		{fl::fault{fl::op::remove, 2, EIO, false}, "an artifact's unlink", 0, 1, 1},
 		{fl::fault{fl::op::sync_directory, 4, EIO, false}, "the unlinks' directory sync", 4, 1, 1},
 		{fl::fault{fl::op::sync, 2, EIO, false}, "the second commit's file sync", 4, 1, 2},
 		{fl::fault{fl::op::replace, 2, EIO, false}, "the second commit's rename", 4, 2, 2},

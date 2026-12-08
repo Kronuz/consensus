@@ -820,7 +820,7 @@ private:
 		else if (resume_) { follower(resume_, output); leader_contact_ = now_; }
 		// X5: the only voter, with no witness, needs nobody's vote: its election is due at once,
 		// so the next Tick campaigns at the same clock and its admission funds the ballot (with a
-		// lease, once its start guard opens: drive).
+		// lease and a prior term, once its start guard opens: drive).
 		else if (lone_voter()) { election_deadline_ = now_; }
 		deliver(output);
 	}
@@ -1716,8 +1716,9 @@ private:
 			if (!tick || now_ < election_deadline_ || hard_.term == maximum) { return; }
 			if (!is_voter(configuration_.local)) { return; }  // learners and joiners never campaign
 			if (quorum() == 1) {
-				// Read leases: the lone voter's own ballot waits out its guard, as others' votes would.
-				if (held_ && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }
+				// Read leases: a restarted lone voter's own ballot waits out its guard, as others' votes
+				// would. At term 0 it never answered a leader, so no lease rests on it: it leads at once.
+				if (held_ && hard_.term && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }
 				campaign(output); return;
 			}
 			// Pre-vote first (Track C, D7): only a quorum of grants starts a campaign, so a

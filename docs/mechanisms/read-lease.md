@@ -126,7 +126,8 @@ Vote guard, at every member: with a lease, `heard_from_leader()` holds while lea
 `election_min` after `contact`, the newest of a current leader's frame stepped, the member's
 Start (a reopen included) and its last instant as leader. Pre-votes and untransferred votes are
 refused while it holds, and a lone voter's own ballot waits for it: X5's election at Start, due at
-once without a lease, is due at `contact + election_min`.
+once without a lease, is due at `contact + election_min`. A lone voter at term 0 answered no leader,
+so no lease rests on it: a fresh group's voter leads at once.
 
 | State \ event | Leader's frame stepped | Start, reopen | Leaves leadership | `Gone`, `LeaderGone` | Time reaches `contact + E` | Pre-vote, untransferred vote |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -60,7 +60,7 @@ CASES = {
     # R2: a Void leader credits appends sent before its commit index answered reads.
     "void-credits-early": ("unconfirmed", (C, "\t\tif (!flight.recorded) { return; }\n", "\t\tif (!flight.recorded && !transfer_) { return; }\n")),
     # A restarted lone voter elects itself at once (X5), inside its start guard.
-    "lone-unguarded": ("lone-restart", (C, "\t\t\t\tif (held_ && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }\n", "")),
+    "lone-unguarded": ("lone-restart", (C, "\t\t\t\tif (held_ && hard_.term && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }\n", "")),
     # The Worker steps its held appends at the Core's last clock, not at their receipt.
     "held-unstamped": ("worker:--lease-held", (W, "Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};", "Receive merged{held_peer_, std::move(held_.front()), {}};")),
     # Without leases a frame's time still moves the clock.

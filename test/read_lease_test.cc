@@ -436,7 +436,10 @@ void lone() {
 		state.entries = {{1, 1, EntryKind::Command, "a"}, {2, 1, EntryKind::Command, "b"}};
 		Solo s(1, 1, state);
 		s.step(Tick{50, 1500}); s.step(Start{11});
-		auto out = s.core->step(Tick{60, 1500});  // its ballot persists by hand
+		// Restarted with a prior term, its ballot waits out its start guard: Start + E by its clock.
+		s.step(Tick{60, 1500}); s.step(Tick{1049, 1500});
+		check(s.core->role() == Role::Follower && s.core->term() == 1, "a restarted lone voter does not campaign inside its start guard");
+		auto out = s.core->step(Tick{1050, 1500});  // its ballot persists by hand
 		std::optional<Token> pending;
 		for (std::size_t round = 0; round < 8; ++round) {
 			for (auto& a : out) { if (auto p = std::get_if<Persist>(&a)) { pending = p->token; } }
@@ -448,7 +451,7 @@ void lone() {
 			out = s.core->step(Persisted{token});
 		}
 		check(s.core->role() == Role::Leader && s.core->committed() == 3, "its NoOp commits");
-		check(s.core->lease_until(2) == 0 && s.core->lease_until(3) == 60 + l_L, "then it is leased over state from its NoOp");
+		check(s.core->lease_until(2) == 0 && s.core->lease_until(3) == 1050 + l_L, "then it is leased over state from its NoOp");
 	}
 }
 
@@ -725,14 +728,19 @@ void at_zero() {
 		Cluster c(3, plain);
 		c.start(); c.run_until(1500);
 		check(c.leader() == 1, "node 1 is elected: " + c.state(1));
-		c.wire.clear();
+		// Every frame in flight is answered at 1500, so no flight holds back the heartbeat due at 1650.
+		for (std::size_t guard = 0; !c.wire.empty() && guard < 64; ++guard) {
+			auto f = std::move(c.wire.front()); c.wire.erase(c.wire.begin());
+			c.step(f.to, Receive{f.from, f.message, {}, c.clock(f.to)});
+		}
+		check(c.wire.empty(), "the wire drains");
 		c.step(1, Receive{3, PreVoteRequest{c.core(1).term() + 1, 0, 0}, {}, stamped ? std::uint64_t(1700) : 0});
 		auto out = c.core(1).step(Tick{1650, c.host(1).delay});
 		heartbeats[stamped] = sends<AppendRequest>(out);
 		deadlines[stamped] = c.core(1).next_deadline();
 	}
-	check(deadlines[0] == 1750 && deadlines[1] == deadlines[0], "the next heartbeat is due at 1750, the frame stamped or not: " + std::to_string(deadlines[1]));
-	check(heartbeats[0] == 2 && heartbeats[1] == 2, "the Tick at 1650 heartbeats both followers, the frame stamped or not: " + std::to_string(heartbeats[1]));
+	check(deadlines[0] == 1750 && deadlines[1] == deadlines[0], "the next heartbeat is due at 1750, the frame stamped or not: " + std::to_string(deadlines[0]) + " and " + std::to_string(deadlines[1]));
+	check(heartbeats[0] == 2 && heartbeats[1] == 2, "the Tick at 1650 heartbeats both followers, the frame stamped or not: " + std::to_string(heartbeats[0]) + " and " + std::to_string(heartbeats[1]));
 }
 
 } // namespace

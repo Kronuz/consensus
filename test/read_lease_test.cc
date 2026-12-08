@@ -65,6 +65,7 @@ template <class M> const M* find(const Actions& actions) {
 	}
 	return nullptr;
 }
+template <class M> const M* find(Actions&&) = delete;  // a pointer into a temporary dangles
 template <class M> std::size_t sends(const Actions& actions) {
 	std::size_t n = 0;
 	for (const auto& a : actions) { if (auto s = std::get_if<Send>(&a)) { n += std::holds_alternative<M>(s->message); } }
@@ -575,7 +576,8 @@ void guards() {
 		c.isolated.insert(2); c.isolated.insert(3);
 		c.run_until(c.now + 2200);
 		check(c.core(1).role() == Role::Follower && c.core(1).term() == term, "CheckQuorum steps the cut-off leader down");
-		auto* r = find<PreVoteResponse>(c.core(1).step(Receive{3, PreVoteRequest{term + 1, 100, term}, {}, c.clock(1) + 10}));
+		const auto out = c.core(1).step(Receive{3, PreVoteRequest{term + 1, 100, term}, {}, c.clock(1) + 10});
+		auto* r = find<PreVoteResponse>(out);
 		check(r && !r->granted, "a leader that left leadership refuses pre-votes for E after");
 	}
 }

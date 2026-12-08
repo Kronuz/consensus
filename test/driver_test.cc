@@ -269,6 +269,19 @@ void lone_voter() {
 	}
 }
 
+// The Driver refuses read leases (read-lease.md, Clock): its Scheduler's clock stops in suspend.
+void lease_refused() {
+	fl::filesystem disk; Loop loop(disk);
+	constexpr GroupId g = 12;
+	auto leased = options({1}); leased.timing.lease_drift = 10'000;
+	bool threw = false;
+	try { loop.driver->open(g, leased); } catch (const std::invalid_argument&) { threw = true; }
+	check(threw, "open refuses a group with lease_drift");
+	check(loop.driver->groups() == 0 && !loop.driver->state(g), "the refused open leaves no row");
+	loop.lone(g);
+	check(loop.driver->state(g) && loop.driver->state(g)->role == Role::Leader, "the id opens without lease_drift");
+}
+
 // D8, row by row, on a lone voter.
 void rows() {
 	constexpr GroupId g = 21;
@@ -1320,6 +1333,7 @@ const std::map<std::string, void (*)()> cases{
 	{"fence_tells_peers", &fence_tells_peers},
 	{"leader_gone", &leader_gone},
 	{"lone_voter", &lone_voter},
+	{"lease_refused", &lease_refused},
 	{"rows", &rows},
 	{"lazy_change_lost", &lazy_change_lost},
 	{"checkpoints", &checkpoints},

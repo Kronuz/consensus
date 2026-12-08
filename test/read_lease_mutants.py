@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
 change drops one rule. The plain test at it, `build/consensus_read_lease_test CASE` with the case
-named below, or `build/consensus_simulation_test` for "simulation" (`campaign job submit
---fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
+named below, `build/consensus_simulation_test` for "simulation", or `build/consensus_driver_test
+CASE` for "driver:CASE" (`campaign job submit --fails-without --commit SHA`), proves the case
+catches it: a failure prints a line starting FAIL.
 
     test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
     test/read_lease_mutants.py --list         names every mutant and its case"""
@@ -13,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tra
 import mutant_commit  # noqa: E402
 
 C = "include/consensus/core.h"
+D = "include/consensus/driver.h"
 # name: (case, (file, search, replace))
 CASES = {
     # A follower anchors a grant at its arrival, not at the answer it echoes.
@@ -56,6 +58,8 @@ CASES = {
                                            "bool recording() const { return held_ && start_ && (reads_at_commit() || transfer_); }")),
     # R2: a Void leader credits appends sent before its commit index answered reads.
     "void-credits-early": ("unconfirmed", (C, "\t\tif (!flight.recorded) { return; }\n", "\t\tif (!flight.recorded && !transfer_) { return; }\n")),
+    # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
+    "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }
 mutant_commit.MUTANTS = {name: edit for name, (case, edit) in CASES.items()}
 

@@ -212,6 +212,8 @@ public:
 		on_loop();
 		if (groups_.contains(id)) { throw std::logic_error("the group is open on this Driver"); }
 		if (host_.loop(id) != loop_) { throw std::invalid_argument("the group is placed on another loop"); }
+		// The Scheduler's clock stops in suspend, which breaks a read lease (read-lease.md, Clock).
+		if (options.timing.lease_drift) { throw std::invalid_argument("a Driver serves no read leases: its clock stops in suspend"); }
 		auto group = row(id);
 		group->timing = options.timing; group->inbox_limit = options.inbox;
 		group->worker = std::make_unique<Worker>(host_, id, std::move(options.configuration), options.admission, options.limits, options.timing, options.scheduling, options.snapshots);
@@ -223,7 +225,6 @@ public:
 		auto* g = live(id);
 		if (!g || g->closing) { count_drop(id); return; }
 		if (g->inbox.size() >= g->inbox_limit) { ++g->dropped; return; }
-		if (g->timing.lease_drift && !message.at) { message.at = scheduler_.now() / 1'000'000; }  // its receipt, on the Tick's clock
 		g->inbox.push_back(std::move(message)); mark_ready(*g);
 	}
 	void applied(GroupId id, Applied completion) {
@@ -297,12 +298,6 @@ public:
 		auto found = groups_.find(id);
 		if (found == groups_.end() || !found->second->worker) { return std::nullopt; }
 		return found->second->worker->witness_bound();
-	}
-	// The read lease covering `applied` in the group, on the Tick's clock (ms); 0 for none
-	// (Core::lease_until, docs/mechanisms/read-lease.md).
-	std::uint64_t lease_until(GroupId id, Index applied) const {
-		auto found = groups_.find(id);
-		return found == groups_.end() || !found->second->worker ? 0 : found->second->worker->lease_until(applied);
 	}
 	std::optional<GroupState> state(GroupId id) const {
 		auto found = groups_.find(id);

@@ -4,8 +4,9 @@ With `Timing::lease_drift` set, a member holds a read lease: an end time, on its
 which it may answer reads from its applied state without a round. Every lease ends before any
 leader of a later term can be elected, for clock rates within the drift bound, and covers state
 that holds every write acknowledged before the lease's anchor. `Core::lease_until(applied)` (also
-`Worker::lease_until`, `Driver::lease_until`) answers it: the Core time until which state at
-`applied` may be served, 0 for none. With `lease_drift` 0, the default, nothing below changes.
+`Worker::lease_until`) answers it: the Core time until which state at `applied` may be served, 0
+for none. With `lease_drift` 0, the default, nothing below changes but the wire fields (Wire
+cost). The Driver refuses `lease_drift` (Clock).
 The design is Detent's `docs/design/voter-read-freshness.md`, "Lease" (D189, D192).
 
 At the leader answers are linearizable. At a follower they are bounded-stale: an answer holds
@@ -62,8 +63,8 @@ request's `start`.
 ## Clock
 
 Consensus reads no clock. The host gives the Core its time: `Tick::now`, and `Receive::at`, the
-host's clock read after the frame was decoded (the Driver stamps a frame without one at its
-receipt from its Scheduler's clock; `PeerOptions::clock` stamps at the reader). The Core steps
+host's clock read after the frame was decoded (`PeerOptions::clock` stamps at the reader). The host
+ticks before Start: the start guard stamps `contact` at the last Tick's time. The Core steps
 every input at `max(now, its time)`; with a lease a Tick earlier than a frame stepped since still
 drives heartbeats, CheckQuorum and elections (without one it is dropped). A frame's time moves the
 clock without a drive, so `next_deadline()` keeps every deadline the last drive did not pass: one a
@@ -74,8 +75,13 @@ The clock must be monotonic and count system suspend, with a rate within `rho` o
 | Platform | Clock | Why |
 | --- | --- | --- |
 | Linux | `CLOCK_BOOTTIME` | `CLOCK_MONOTONIC` (`steady_clock`) stops during suspend: a leader suspended 2 s would wake leased |
-| macOS | `CLOCK_MONOTONIC_RAW` | counts sleep, "unaffected by frequency or time adjustments" (`clock_gettime(3)`) |
-| FreeBSD | `CLOCK_BOOTTIME` (an alias of `CLOCK_MONOTONIC`) | "increments in SI seconds, even while the system is suspended" (`clock_gettime(2)`); not `CLOCK_UPTIME`, which counts "while the machine is running" |
+| macOS | `CLOCK_MONOTONIC_RAW` | counts sleep, "unaffected by frequency or time adjustments" (`clock_gettime(3)`); not `CLOCK_UPTIME_RAW` (libc++'s `steady_clock`), which stops in sleep |
+| FreeBSD | `CLOCK_MONOTONIC` | "increments in SI seconds, even while the system is suspended" (`clock_gettime(2)`) on every supported release; not `CLOCK_UPTIME`, which counts "while the machine is running", nor `CLOCK_BOOTTIME`, an alias of `CLOCK_UPTIME` on 13.x (`sys/_clock_id.h`) |
+
+The Driver serves no read leases: its Ticks and frames read its Scheduler's clock, `steady_clock`
+or a cycle counter calibrated against it, which stops in suspend on Linux and macOS. `Driver::open`
+throws `std::invalid_argument` for a group with `lease_drift` until it takes a clock from the table;
+a host that wants leases steps Workers itself on one (Detent does).
 
 A crystal (about 100 ppm) slewed by NTP (at most 500 ppm on Linux) stays within 600 ppm; 1% costs
 20 ms of the lease. A clock that stops while real time passes beyond what it counts (a guest
@@ -105,6 +111,10 @@ Follower:
 | Empty | entry added if `U_F > now`: Held | nothing | ring add | (none) | ring cleared | 0 |
 | Held | entry added unless another dominates it; those it dominates dropped | nothing | ring add | entry dropped | Empty, ring cleared | largest `U_F` with `index <= A` |
 
+The ring and entries are keyed by (term, leader) and cleared at the first answer or grant under
+another pair; while `Gone` or `LeaderGone` has dropped the leader, lookups answer 0. The same
+leader speaking again in its term finds them: each entry still ends by its own anchor.
+
 An entry dominates another with an index at or below its own and an end at or after it; a
 dominated entry never answers a lookup. The live entries form a staircase, index and end both
 rising, kept sorted by index; a lookup is a binary search, so a follower whose apply trails the
@@ -126,7 +136,8 @@ abort after one steps the leader down.
 
 ## Wire cost
 
-No message is added. Every AppendRequest carries the leader's start and the grant: 32 bytes
+No message is added. Every AppendRequest carries the leader's start and the grant, with
+`lease_drift` 0 too: 32 bytes
 (start, echo, remaining, index, each 8). Every AppendResponse carries the answered start: 8 bytes.
 The control frame bound grows from 76 to 108 bytes.
 
@@ -139,4 +150,5 @@ The control frame bound grows from 76 to 108 bytes.
   transfers, Gone and LeaderGone reaching part of the group, TimeoutNows and votes delivered at
   once; oracles fail a lease held after a later term's election, and a leased member missing a
   write acknowledged before its anchor.
+- `driver_test lease_refused`: `Driver::open` refuses `lease_drift` and leaves no row.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

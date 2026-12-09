@@ -19,5 +19,12 @@ foreach(node IN ITEMS one two three four five)
   run_openssl(x509 -req -in "${node}.csr" -CA ca.pem -CAkey ca.key -CAcreateserial
     -days 1 -extfile leaf.ext -out "${node}.pem")
 endforeach()
+# one-renewed: another certificate for one's key; one-rekeyed: the CA signs another key as one.
+run_openssl(x509 -req -in one.csr -CA ca.pem -CAkey ca.key -CAcreateserial
+  -days 2 -extfile leaf.ext -out one-renewed.pem)
+run_openssl(req -new -newkey rsa:2048 -nodes -subj /CN=one
+  -keyout one-rekeyed.key -out one-rekeyed.csr)
+run_openssl(x509 -req -in one-rekeyed.csr -CA ca.pem -CAkey ca.key -CAcreateserial
+  -days 1 -extfile leaf.ext -out one-rekeyed.pem)
 run_openssl(req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Untrusted-CA
   -keyout rogue.key -out rogue.pem -addext basicConstraints=critical,CA:TRUE)

@@ -20,11 +20,7 @@ Fingerprint pin(const std::filesystem::path &path) {
 	std::unique_ptr<X509, decltype(&X509_free)> certificate(
 		PEM_read_bio_X509(input.get(), nullptr, nullptr, nullptr), X509_free);
 	assert(certificate);
-	Fingerprint result{};
-	unsigned size = 0;
-	assert(X509_digest(certificate.get(), EVP_sha256(), result.data(), &size) == 1);
-	assert(size == result.size());
-	return result;
+	return key_pin(certificate.get());
 }
 
 Hello hello(unsigned node) {

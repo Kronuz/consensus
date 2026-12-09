@@ -428,8 +428,7 @@ void renew_case() {
 	check(one.echoes(3) && one.pins->pin(3) == pin_of("n3"), "node 3 joins");
 	three.stop();
 	std::this_thread::sleep_for(300ms);
-	check(pin_of("n3r") == pin_of("n3") && certificate_fingerprint(certificate("n3r").get()) !=
-												   certificate_fingerprint(certificate("n3").get()),
+	check(pin_of("n3r") == pin_of("n3") && join_detail::der(certificate("n3r").get()) != join_detail::der(certificate("n3").get()),
 		  "the renewed certificate is another certificate for the same key");
 	Host renewed(3, "n3r", 2);
 	renewed.start();

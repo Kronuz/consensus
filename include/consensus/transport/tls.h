@@ -33,15 +33,6 @@ inline void cache_certificates(asio::ssl::context &context) {
 		[](STACK_OF(X509) *certificates) { sk_X509_pop_free(certificates, X509_free); });
 	cache(trusted.get());
 }
-inline Fingerprint certificate_fingerprint(X509 *certificate) {
-	if (!certificate)
-		throw std::invalid_argument("missing certificate");
-	Fingerprint digest{};
-	unsigned length = 0;
-	if (X509_digest(certificate, EVP_sha256(), digest.data(), &length) != 1 || length != digest.size())
-		throw std::runtime_error("certificate fingerprint");
-	return digest;
-}
 // A key's pin: the SHA-256 of its DER SubjectPublicKeyInfo, as kubeadm and HPKP pin. Every
 // certificate for the key has it, so a renewal keeps its pin (docs/mechanisms/admission.md).
 inline Fingerprint key_pin(EVP_PKEY *key) {
@@ -61,6 +52,8 @@ inline Fingerprint key_pin(X509 *certificate) {
 		throw std::invalid_argument("missing certificate");
 	return key_pin(X509_get0_pubkey(certificate));
 }
+// Checks the voters' pins (key pins, one per voter, none shared) and that the context's own
+// certificate is the local voter's key.
 inline void validate_peer_identity(asio::ssl::context &context,
 								   const kronuz::consensus::FixedConfiguration &configuration,
 								   const std::map<kronuz::consensus::NodeId, Fingerprint> &pins) {
@@ -73,9 +66,9 @@ inline void validate_peer_identity(asio::ssl::context &context,
 		if (!voters.contains(node) || !unique.insert(fingerprint).second)
 			throw std::invalid_argument("duplicate or unknown voter pin");
 	}
-	const auto local = certificate_fingerprint(SSL_CTX_get0_certificate(context.native_handle()));
+	const auto local = key_pin(SSL_CTX_get0_certificate(context.native_handle()));
 	if (CRYPTO_memcmp(local.data(), pins.at(configuration.local).data(), local.size()) != 0)
-		throw std::invalid_argument("local voter certificate mismatch");
+		throw std::invalid_argument("local voter key mismatch");
 }
 inline kronuz::consensus::Identity fresh_connection_identity() {
 	kronuz::consensus::Identity result;
@@ -85,8 +78,8 @@ inline kronuz::consensus::Identity fresh_connection_identity() {
 	} while (result == kronuz::consensus::Identity{});
 	return result;
 }
-// Pin the verified leaf certificate to one configured voter. A trusted CA alone
-// cannot give an arbitrary certificate holder a voter identity.
+// Pins the verified leaf's key (key_pin) to one configured voter: a renewed certificate for the
+// key keeps its voter, and a trusted CA alone cannot give another key a voter identity.
 inline kronuz::consensus::NodeId
 authenticated_voter(SSL *ssl, const std::map<kronuz::consensus::NodeId, Fingerprint> &configured) {
 	if (!ssl || !(SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) || SSL_get_verify_result(ssl) != X509_V_OK)
@@ -94,7 +87,7 @@ authenticated_voter(SSL *ssl, const std::map<kronuz::consensus::NodeId, Fingerpr
 	std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(ssl), X509_free);
 	if (!certificate)
 		throw std::invalid_argument("missing peer certificate");
-	const auto digest = certificate_fingerprint(certificate.get());
+	const auto digest = key_pin(certificate.get());
 	kronuz::consensus::NodeId found = 0;
 	for (const auto &[node, pin] : configured) {
 		if (CRYPTO_memcmp(pin.data(), digest.data(), digest.size()) == 0) {

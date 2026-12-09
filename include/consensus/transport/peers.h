@@ -31,6 +31,7 @@ struct PeerOptions {
 	asio::ip::tcp::endpoint listen;
 	// Each peer by host name or IP literal; a dial resolves a name first (resolve.h).
 	std::map<kronuz::consensus::NodeId, PeerAddress> addresses;
+	// Each voter's key_pin, this node's included: a renewed certificate for the key keeps it.
 	std::map<kronuz::consensus::NodeId, Fingerprint> pins;
 	std::size_t incoming_bytes = 16 * 1024 * 1024, outgoing_bytes = 16 * 1024 * 1024;
 	std::size_t queued_messages = 4, handshakes = 2;

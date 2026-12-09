@@ -185,9 +185,15 @@ per connection, none per frame.
 key, or it throws) or a new CA bundle: NodePins and the cluster CA policy take its CAs, the join
 service its offer, new connections the context, and each loop then aborts every link, established
 or offered, whose peer's chain no longer verifies (`LinkStats::unverified`). The peer redials,
-and is refused until its own certificate chains to a trusted CA again. Pins do not change. Peers
-(the transport `Peers` replaces) still pins the certificate's DER (`certificate_fingerprint`),
-as Detent's configuration names it.
+and is refused until its own certificate chains to a trusted CA again. Pins do not change.
+
+`Peers`, the fixed-voter transport `HostTransport` replaces, pins the same way: each voter's pin in
+`PeerOptions::pins` is its `key_pin`. `validate_peer_identity` refuses a context whose own
+certificate is not the local voter's key, and `authenticated_voter` names a verified peer by its
+leaf's `key_pin`. A voter that renews its certificate for the same key keeps its identity with no
+configuration change; a certificate the CA signs for another key, under any name, matches no pin
+and is refused (`unknown voter certificate`). A new key is a new pin in every voter's
+configuration.
 
 ## Refusals
 
@@ -273,3 +279,11 @@ over the certificate's DER) fails `renew_*`; `reload-keeps-links` and `reload-ke
 `skip-boot-check` (the acceptor skips the boot check) fails `boot`; `redial-at-deadline` (such a
 call waits for its deadline) fails `redial`; `csr-any-key` (any CSR key reaches verification) and
 `issue-verify-first` (the issuer verifies before the secret) fail `forged`.
+
+`Peers`' key pins: `test/transport/authentication_test.cc` (ctest
+`consensus_transport_authentication`) checks over real TLS records that `key_pin` is the SHA-256
+of the leaf's DER SubjectPublicKeyInfo, that `one-renewed` (another certificate for one's key)
+authenticates as voter 1 and validates as the local voter, and that `one-rekeyed` (the CA signs
+another key as `/CN=one`) completes the handshake and is refused both ways. Mutants
+(`test/transport/tls_mutants.py`): `voter-pin-der` and `local-pin-der` (the peer's or the local
+certificate compared by its whole digest) and `pin-subject` (pins over the subject name) fail it.

@@ -760,6 +760,15 @@ private:
 		held_.push_back(std::move(*append));
 		return true;
 	}
+	// The commit a persisting leader's answers may allow persists after its batch, from the pack's next
+	// permit: one the batch's event left, or one reserved here (as a Receive's plan reserves one).
+	bool fund_commit() {
+		if (pack_next_ < pack_count_ && pack_[pack_next_]) { return true; }
+		auto permit = store_.reserve_append(kronuz::journal::AdmissionClass::Control, storage_batch_size(true, false));
+		if (!permit) { return false; }
+		release_pack(); pack_[0] = std::move(permit); pack_count_ = 1;
+		return true;
+	}
 	// The held Append's step does nothing `append` from the same sender in its term does not: it
 	// checks the log at or below the held one's `previous` (log matching: a match there is a match
 	// below), carries its entries, a commit as high, and its read probe, if any. The held one's lease
@@ -925,7 +934,7 @@ private:
 		// is done (docs/mechanisms/read-lease.md, "The lease step").
 		if (auto* receive = std::get_if<Receive>(&event); receive && waits && !maintenance_tick && ready() && output_.empty()) {
 			try {
-				auto step = core_->lease_step(*receive);
+				auto step = core_->lease_step(*receive, core_->busy() && std::holds_alternative<AppendResponse>(receive->message) && fund_commit());
 				ingest(std::move(step.actions));
 				if (fenced()) { return SubmitResult::Fenced; }
 				if (step.done) { return SubmitResult::Accepted; }

@@ -349,9 +349,10 @@ public:
 	// over yet (the Worker is Busy: a persistence outstanding): at a follower its leader's append
 	// (contact, grant, an answer for what its durable log holds), at a leader an answer (CheckQuorum,
 	// echo, anchor). `done`: nothing of the frame is left for its step (docs/mechanisms/read-lease.md,
-	// "The lease step"). The frame is not moved; stepping it again changes nothing.
+	// "The lease step"). The frame is not moved; stepping it again changes nothing. `funded`: the host
+	// holds the storage for the commit an answer may allow; a persisting leader steps one whole only then.
 	struct LeaseStep { Actions actions; bool done = false; };
-	LeaseStep lease_step(const Receive& receive) {
+	LeaseStep lease_step(const Receive& receive, bool funded) {
 		LeaseStep result;
 		if (!held_ || !started_ || retiring_ || role_ == Role::Fenced || install_ || !receive.more.empty() ||
 			receive.authenticated_peer == configuration_.local || receive.authenticated_peer == 0) { return result; }
@@ -361,7 +362,7 @@ public:
 			if (auto request = std::get_if<AppendRequest>(&receive.message)) { result.done = lease_append(receive.authenticated_peer, *request, result.actions); }
 			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
 				// While it persists, the whole answer but its sends; otherwise its lease part.
-				if (busy()) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }
+				if (busy() && funded) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }
 				else { result.done = credit_answer(receive.authenticated_peer, *response); }
 			}
 		}

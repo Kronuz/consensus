@@ -153,13 +153,16 @@ Receive&)`, which the Worker calls for a Receive it refuses (with an empty outpu
 | Frame | Lease part, stepped at arrival | Done (Accepted) when |
 | --- | --- | --- |
 | Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, a witness's truncation bound kept (only a witness reads it), the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
-| Leader persisting: an answer in its term | the whole answer but its sends: CheckQuorum's contact, `echo`, the anchor credit, `matched`, its flights, pacing, a read probe's acknowledgement, a failure's rewind | always |
+| Leader persisting, its commit funded: an answer in its term | the whole answer but its sends: CheckQuorum's contact, `echo`, the anchor credit, `matched`, its flights, pacing, a read probe's acknowledgement, a failure's rewind | always |
 | Leader idle, its Worker waiting (an application or maintenance): an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
 
 A persisting leader sends nothing for an answer: the next flight, a probe and a TimeoutNow wait for
 the drive after its persist (`Persisted` steps `deliver`, `ready_reads`, `drive`, then
 `advance_commit`, so the flight leaves before the commit those answers allow persists, not a persist
-later), and the commit itself waits, as before, for a Core that persists nothing.
+later), and the commit itself waits, as before, for a Core that persists nothing. That commit's
+storage is held first: the Worker steps an answer whole only with a commit append funded (`fund_commit`:
+the pack's next permit, which the batch's event left, or one it reserves, as a Receive's plan does);
+refused one, it steps the lease part alone, as for an idle leader.
 
 A follower's frame that is not done would hold its link (and every keepalive behind it) until the
 persist ends, so the Worker keeps one: without follower batching, a leased follower's Worker holds

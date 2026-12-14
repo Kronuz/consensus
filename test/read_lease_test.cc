@@ -307,7 +307,7 @@ struct Cluster {
 	void deliver(NodeId id, NodeId from, Message message, std::uint64_t at) {
 		auto& h = host(id);
 		if (!retain || !h.core->busy()) { step(id, Receive{from, std::move(message), {}, at}); return; }
-		auto lease = h.core->lease_step(Receive{from, message, {}, at});
+		auto lease = h.core->lease_step(Receive{from, message, {}, at}, true);
 		consume(id, std::move(lease.actions));
 		observe();
 		if (!lease.done) { h.retained.emplace_back(from, std::move(message)); h.received.push_back(at); }
@@ -784,16 +784,16 @@ void overlap() {
 	const Token token = persist ? persist->token : 0;
 	// A heartbeat through 3 with a grant echoing rpc 2, while the batch persists.
 	const Receive beat{2, AppendRequest{1, 3, 3, 1, 3, 0, {}, 0, 22, LeaseGrant{2, 900, 0}}, {}, 150};
-	auto step = core.lease_step(beat);
+	auto step = core.lease_step(beat, true);
 	r = find<AppendResponse>(step.actions);
 	check(r && r->rpc == 3 && r->success && r->matched == 0 && sends<AppendResponse>(step.actions) == 1,
 		"the heartbeat is answered at once, acknowledging the durable 0, not the stepped 3: " + std::to_string(r ? r->matched : 99));
 	check(!step.done, "the heartbeat still has a commit and an answer for its step");
 	check(core.lease_until(0) == 100 + 900 - d, "its grant is taken at once, at rpc 2's answer: " + std::to_string(core.lease_until(0)));
-	auto again = core.lease_step(beat);
+	auto again = core.lease_step(beat, true);
 	check(sends<AppendResponse>(again.actions) == 0 && !again.done && core.lease_until(0) == 100 + 900 - d, "stepping it again answers nothing and changes nothing");
 	const Receive keepalive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 950, 0}}, {}, 160};
-	auto kept = core.lease_step(keepalive);
+	auto kept = core.lease_step(keepalive, true);
 	r = find<AppendResponse>(kept.actions);
 	check(kept.done && r && r->rpc == 4 && r->success && r->matched == 0, "a keepalive is answered and done");
 	check(core.lease_until(0) == 150 + 950 - d, "its grant runs from the heartbeat's answer at 150: " + std::to_string(core.lease_until(0)));
@@ -820,7 +820,7 @@ void keepalive() {
 	check(!core.busy() && core.last_index() == 3, "1..3 are durable");
 	auto out = core.step(Receive{2, AppendRequest{1, 3, 3, 1, 3, 0, {entry(4, "d")}, 3, 22, {}}, {}, 200});
 	check(core.busy() && core.witness_bound() == 3, "entry 4 and commit 3 persist; the append reported data_matched 3: " + std::to_string(core.witness_bound()));
-	auto kept = core.lease_step(Receive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 900, 0}}, {}, 250});
+	auto kept = core.lease_step(Receive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 900, 0}}, {}, 250}, true);
 	auto* r = find<AppendResponse>(kept.actions);
 	check(r && r->rpc == 4 && r->success && r->matched == 0 && sends<AppendResponse>(kept.actions) == 1, "the keepalive is answered at once");
 	check(kept.done, "and done: nothing of it is left for its step");

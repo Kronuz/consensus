@@ -345,6 +345,27 @@ public:
 		auto it = std::upper_bound(entries.begin(), entries.end(), applied, [](Index a, const LeaseEntry& e) { return a < e.index; });
 		return it == entries.begin() || std::prev(it)->until <= now_ ? 0 : std::prev(it)->until;
 	}
+	// Read leases: the part of a frame the lease reads, stepped when the host cannot hand the frame
+	// over yet (the Worker is Busy: a persistence outstanding): at a follower its leader's append
+	// (contact, grant, an answer for what its durable log holds), at a leader an answer (CheckQuorum,
+	// echo, anchor). `done`: nothing of the frame is left for its step (docs/mechanisms/read-lease.md,
+	// "The lease step"). The frame is not moved; stepping it again changes nothing.
+	struct LeaseStep { Actions actions; bool done = false; };
+	LeaseStep lease_step(const Receive& receive) {
+		LeaseStep result;
+		if (!held_ || !started_ || retiring_ || role_ == Role::Fenced || install_ || !receive.more.empty() ||
+			receive.authenticated_peer == configuration_.local || receive.authenticated_peer == 0) { return result; }
+		if (!retained_detail::receive_usage(receive, retained_) || !std::visit([&](const auto& message) { return valid(message); }, receive.message)) { return result; }
+		try {
+			now_ = std::max(now_, receive.at);
+			if (auto request = std::get_if<AppendRequest>(&receive.message)) { result.done = lease_append(receive.authenticated_peer, *request, result.actions); }
+			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
+				result.done = credit_answer(receive.authenticated_peer, *response);
+			}
+		}
+		catch (const std::exception& error) { fence(error.what(), result.actions); }
+		return result;
+	}
 	// The closed state, when this replica can close now: started, not fenced or retiring,
 	// nothing persisting or out for application, applied at the commit index and a checkpoint
 	// there (docs/mechanisms/quiescence.md). Rest is not required: closing an awake group is
@@ -378,12 +399,14 @@ public:
 	}
 	// The earliest Tick time (as Tick::now) at which a Tick changes Core's state beyond its clock
 	// (docs/mechanisms/deadlines.md); `maximum` when none would: before Start, while a persistence
-	// is outstanding (its Persisted is the next event), fenced, retiring, at rest, or a member
-	// that never campaigns. A host that ticks by then delays nothing; an earlier Tick is harmless.
+	// is outstanding (its Persisted is the next event; a leased leader's heartbeat still falls due,
+	// for its keepalives), fenced, retiring, at rest, or a member that never campaigns. A host that
+	// ticks by then delays nothing; an earlier Tick is harmless.
 	// Retirement, a D3 removal and a witness's hand-off are due at once; a follower's deadlines and
 	// a leader's heartbeat may be past; a leader's others count only while ahead of the clock.
 	std::uint64_t next_deadline() const {
-		if (!started_ || retiring_ || role_ == Role::Fenced || busy()) { return maximum; }
+		if (!started_ || retiring_ || role_ == Role::Fenced) { return maximum; }
+		if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }
 		if (entries_.retired_entries() || !staged_.empty()) { return now_; }  // a step retires a slice of erased entries; a Tick persists staged proposals
 		if (resting_) { return maximum; }
 		if (role_ != Role::Leader) { return std::min({is_voter(configuration_.local) && hard_.term != maximum ? election_deadline_ : maximum, acknowledge_at_, install_deadline(), forwarded_deadline()}); }
@@ -477,7 +500,8 @@ public:
 	}
 
 private:
-	struct Pending { Token token; HardState hard; Actions deferred; bool elected = false; std::optional<std::pair<Index, Term>> checkpoint; std::size_t proposals = 0; };
+	// `log_from`: the first index its log mutation replaces, 0 for none.
+	struct Pending { Token token; HardState hard; Actions deferred; bool elected = false; std::optional<std::pair<Index, Term>> checkpoint; std::size_t proposals = 0; Index log_from = 0; };
 	struct PendingInstall {
 		Token token, prepared; RequestId request; LogBoundary boundary; HardState hard;
 		Actions deferred; bool retain_suffix, published = false;
@@ -774,7 +798,7 @@ private:
 		if (!batch.hard && !batch.log) { return; }  // a flush whose proposals were all refused
 		if (std::exchange(term_record_, false) && !batch.hard) { batch.hard = hard_; }
 		auto id = token();
-		pending_.emplace(Pending{id, hard_, std::move(deferred), elected, std::nullopt, proposals});
+		pending_.emplace(Pending{id, hard_, std::move(deferred), elected, std::nullopt, proposals, batch.log ? batch.log->replace_from : 0});
 		output.emplace_back(Persist{id, std::move(batch)});
 	}
 	// Places the staged proposals at the log's end, in order, each checked as a lone proposal
@@ -836,6 +860,7 @@ private:
 		// With read leases a Tick earlier than a frame stepped since still drives, at the Core's clock.
 		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay;
 		if (started_ && !busy()) { drive(output, true); }
+		else if (busy()) { lease_heartbeat(output); }
 		if (!busy() && !staged_.empty()) { persist(StorageBatch{}, {}, output); }  // after drive's sends
 	}
 	void handle(Persisted completion, Actions& output) {
@@ -1309,19 +1334,60 @@ private:
 		entries.insert(entries.erase(first, last), LeaseEntry{g.index, until});
 	}
 	// Each first answer to an rpc of the current leader goes into the ring, with the time of its
-	// step. A duplicate or reordered append, at or below the newest rpc answered of its start,
-	// answers later than the answer its leader may have counted: it joins nothing.
-	void respond(NodeId leader, const AppendRequest& request, AppendResponse response, Actions& output) {
+	// step; true for it. A duplicate or reordered append, at or below the newest rpc answered of its
+	// start, answers later than the answer its leader may have counted: it joins nothing.
+	bool record_answer(const AppendRequest& request) {
+		if (!held_) { return false; }
+		auto& lease = follower_lease();
+		auto seen = std::find_if(lease.newest.begin(), lease.newest.end(), [&](const auto& n) { return n.first == request.start; });
+		if (seen != lease.newest.end() && request.rpc <= seen->second) { return false; }
+		if (seen == lease.newest.end()) { lease.newest.emplace_back(request.start, request.rpc); } else { seen->second = request.rpc; }
+		lease.ring[lease.next++ % lease_ring] = LeaseAnswer{request.start, request.rpc, now_};
+		return true;
+	}
+	// An answer that acknowledges only the durable log (a refusal acknowledges nothing) goes at once
+	// when `now` takes it; one past it waits in `output` for the batch's persistence, and the rpc's
+	// first answer also goes at once for the durable prefix. The durable log ends below the batch's
+	// mutation: nothing else persists during a step.
+	void respond(NodeId leader, const AppendRequest& request, AppendResponse response, const StorageBatch& batch, Actions& output, Actions* now) {
 		response.start = request.start;
-		if (held_) {
-			auto& lease = follower_lease();
-			auto seen = std::find_if(lease.newest.begin(), lease.newest.end(), [&](const auto& n) { return n.first == request.start; });
-			if (seen == lease.newest.end() || request.rpc > seen->second) {
-				if (seen == lease.newest.end()) { lease.newest.emplace_back(request.start, request.rpc); } else { seen->second = request.rpc; }
-				lease.ring[lease.next++ % lease_ring] = LeaseAnswer{request.start, request.rpc, now_};
-			}
+		const bool first = record_answer(request);
+		if (now) {
+			const Index durable = batch.log ? batch.log->replace_from - 1 : last_index();
+			if (!response.success || response.matched <= durable) { now->emplace_back(Send{leader, std::move(response)}); return; }
+			if (first) { now->emplace_back(Send{leader, AppendResponse{response.term, response.rpc, true, durable, durable + 1, response.read_probe, std::nullopt, response.start}}); }
 		}
 		output.emplace_back(Send{leader, std::move(response)});
+	}
+	// The durable log's last index this log shares: below an outstanding mutation's first index.
+	Index durable_last() const noexcept { return pending_ && pending_->log_from ? pending_->log_from - 1 : last_index(); }
+	// Read leases: a follower's lease step of its leader's append in a durable term (read-lease.md,
+	// "The lease step"): the contact and the grant, and the rpc's first answer capped at the durable
+	// log. A refusal answers only an append without entries: an earlier one still waiting for its
+	// step may extend the log it checks. True when its step would add nothing: every entry present,
+	// no commit to learn, the witness bound kept, and the answer whole.
+	bool lease_append(NodeId source, const AppendRequest& request, Actions& output) {
+		if (role_ != Role::Follower || source != leader_ || request.term != hard_.term || hard_.term != durable_.term) { return false; }
+		follower(source, output); leader_contact_ = now_;
+		take_grant(request);
+		auto answer = [&](AppendResponse response) {
+			response.start = request.start;
+			if (record_answer(request)) { output.emplace_back(Send{source, std::move(response)}); }
+		};
+		if (base_index_ && (request.previous < base_index_ || (request.previous == base_index_ && request.previous_term != base_term_))) {
+			if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}); }
+			return false;
+		}
+		if (request.previous > last_index() || log_term(request.previous) != request.previous_term) {
+			if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, request.previous > last_index() ? last_index() + 1 : request.previous, request.read_probe}); }
+			return false;
+		}
+		std::size_t present = 0;
+		while (present < request.entries.size() && request.entries[present].index <= last_index() && log_entry(request.entries[present].index) == request.entries[present]) { ++present; }
+		const Index verified = request.previous + present, matched = std::min(verified, durable_last());
+		answer(AppendResponse{hard_.term, request.rpc, true, matched, matched + 1, request.read_probe});
+		return present == request.entries.size() && matched == verified && std::min(request.commit, verified) <= hard_.commit_index &&
+			std::min({request.data_matched, verified, request.commit}) == witness_bound_;
 	}
 	// The host's request for the deferred NoOp (lazy-noop.md): placed like a proposal; Current
 	// once the term has its entry.
@@ -1386,16 +1452,23 @@ private:
 		}
 		StorageBatch batch;
 		const bool append = std::holds_alternative<AppendRequest>(receive.message);
-		std::visit([&](auto&& message) { receive_message(receive.authenticated_peer, std::move(message), batch, deferred); }, std::move(receive.message));
+		// Read leases: in a durable term an append's answer goes at once for what the durable log
+		// holds; the rest of it after the persistence (read-lease.md, "The lease step").
+		Actions answers, *now = held_ && !changed && hard_.term == durable_.term ? &answers : nullptr;
+		if (append) { receive_append(receive.authenticated_peer, std::move(std::get<AppendRequest>(receive.message)), batch, deferred, now); }
+		else { std::visit([&](auto&& message) { receive_message(receive.authenticated_peer, std::move(message), batch, deferred); }, std::move(receive.message)); }
 		// D15: merged appends from the same leader, staged into the same batch.
 		for (auto& more : receive.more) {
 			if (!append || !valid(more) || more.term != hard_.term) { break; }
-			receive_message(receive.authenticated_peer, std::move(more), batch, deferred);
+			receive_append(receive.authenticated_peer, std::move(more), batch, deferred, now);
 		}
 		if (changed || hard_ != durable_) { batch.hard = hard_; }
-		if (batch.hard || batch.log) { persist(std::move(batch), std::move(deferred), output); }
-		else {
-			output = std::move(deferred); advance_commit(output);
+		const bool persists = batch.hard || batch.log;
+		if (persists) { persist(std::move(batch), std::move(deferred), output); }
+		else { output = std::move(deferred); }
+		for (auto& answer : answers) { output.push_back(std::move(answer)); }
+		if (!persists) {
+			advance_commit(output);
 			if (!pending_) { deliver(output); ready_reads(output); }
 		}
 		if (prevote_ && prevotes_.size() >= quorum() && role_ != Role::Leader && !busy()) { campaign(output); }
@@ -1523,7 +1596,9 @@ private:
 		grants_.insert(source);
 		if (grants_.size() >= quorum()) { become_leader(output); }
 	}
-	void receive_message(NodeId source, AppendRequest request, StorageBatch& batch, Actions& output) {
+	void receive_message(NodeId source, AppendRequest request, StorageBatch& batch, Actions& output) { receive_append(source, std::move(request), batch, output, nullptr); }
+	// `now`: where an answer for what the durable log holds goes at once; null defers every answer.
+	void receive_append(NodeId source, AppendRequest request, StorageBatch& batch, Actions& output, Actions* now) {
 		if (request.term < hard_.term) {
 			output.emplace_back(Send{source, AppendResponse{hard_.term, request.rpc, false, 0, last_index() + 1, request.read_probe, std::nullopt, request.start}}); return;
 		}
@@ -1531,11 +1606,11 @@ private:
 		if (held_) { take_grant(request); }  // before this frame's own answer joins the ring
 		acknowledge_at_ = std::max(acknowledge_at_, deadline(timing_.heartbeat));  // re-acknowledged after a silent interval
 		if (base_index_ && (request.previous < base_index_ || (request.previous == base_index_ && request.previous_term != base_term_))) {
-			respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}, output); return;
+			respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}, batch, output, now); return;
 		}
 		if (request.previous > last_index() || log_term(request.previous) != request.previous_term) {
 			auto hint = request.previous < base_index_ ? base_index_ + 1 : (request.previous > last_index() ? last_index() + 1 : request.previous);
-			respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, hint, request.read_probe}, output); return;
+			respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, hint, request.read_probe}, batch, output, now); return;
 		}
 		for (const auto& entry : request.entries) {
 			if (entry.index <= last_index() && log_entry(entry.index).term == entry.term && log_entry(entry.index) != entry) {
@@ -1559,7 +1634,7 @@ private:
 			for (std::size_t i = first; i < request.entries.size(); ++i) {
 				const auto& entry = request.entries[i];
 				if (!fits(entry, running)) {
-					respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, output); return;
+					respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, batch, output, now); return;
 				}
 				if (entry.kind == EntryKind::Configuration) {
 					if (auto m = decode_membership(entry.payload); m.limits) { running = *m.limits; }
@@ -1569,11 +1644,11 @@ private:
 			widest.log_entries = std::min(widest.log_entries, retained_.log_entries);
 			widest.log_bytes = std::min(widest.log_bytes, retained_.log_bytes);
 			if (replace_from - base_index_ - 1 > widest.log_entries || additional > widest.log_entries - (replace_from - base_index_ - 1)) {
-				respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, output); return;
+				respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, batch, output, now); return;
 			}
 			for (std::size_t i = first; i < request.entries.size(); ++i) {
 				if (retained_bytes > widest.log_bytes || request.entries[i].payload.size() > widest.log_bytes - retained_bytes) {
-					respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, output); return;
+					respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, batch, output, now); return;
 				}
 				retained_bytes += request.entries[i].payload.size();
 			}
@@ -1582,7 +1657,7 @@ private:
 			// Overflow-free charged bounds include one reserved replacement RPC.
 			if (entries_.charged_entries() > retained_.log_entries || additional > retained_.batch_entries ||
 				entries_.charged_bytes() > retained_.log_bytes || incoming_bytes > retained_.batch_bytes) {
-				respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, output); return;
+				respond(source, request, AppendResponse{hard_.term, request.rpc, false, 0, replace_from, request.read_probe}, batch, output, now); return;
 			}
 			std::vector<Entry> suffix(request.entries.begin() + static_cast<std::ptrdiff_t>(first), request.entries.end());
 			entries_.resize(static_cast<std::size_t>(replace_from - base_index_ - 1)); note_truncate(replace_from);
@@ -1599,7 +1674,7 @@ private:
 		const auto& committed = committed_membership();
 		resting_ = timing_.quiesce && request.commit >= verified && verified == last_index() && committed == membership() &&
 			votes_in(committed, source) && committed.leaving != source && !reinstall_ && forwarded_.empty();
-		respond(source, request, AppendResponse{hard_.term, request.rpc, true, verified, verified + 1, request.read_probe}, output);
+		respond(source, request, AppendResponse{hard_.term, request.rpc, true, verified, verified + 1, request.read_probe}, batch, output, now);
 	}
 	// Adds a log mutation to a step's batch: a later one starts within or right after the
 	// entries already staged (the log in memory includes them), and replaces from there.
@@ -1614,34 +1689,42 @@ private:
 		log.entries.resize(keep);
 		for (auto& e : suffix) { log.entries.push_back(std::move(e)); }
 	}
-	void receive_message(NodeId source, AppendResponse response, StorageBatch&, Actions& output) {
-		if (role_ != Role::Leader || response.term != hard_.term) { return; }
+	// A leader's answer in its term, the part the lease reads: CheckQuorum, the echo and the anchor
+	// credit (read-lease.md, "The lease step"). True when nothing else of it is left for its step:
+	// no such peer, a keepalive's, a flight's that matches nothing more (another probe, or
+	// `matched != through`), or a superseded flight's failure. With a lease, also a superseded
+	// success that acks no probe and nothing past `matched`: the told/woke marks it skips are
+	// quiescence's, which a lease rules out.
+	bool credit_answer(NodeId source, const AppendResponse& response) {
 		answered_[source] = now_;
 		auto found = peers_.find(source);
-		if (found == peers_.end()) { return; }
+		if (found == peers_.end()) { return true; }
 		auto& peer = found->second;
 		// Read leases: an rpc of this start, answered in this term (docs/mechanisms/read-lease.md).
 		const bool ours = held_ && start_ && response.start == start_;
 		if (ours) { peer.echo = std::max(peer.echo, response.rpc); }
 		// Preserve a keepalive's send time across replies so fixed-time callbacks cannot
 		// turn independent snapshot contact into an immediate request loop.
-		if (peer.keepalive && peer.keepalive->rpc == response.rpc) { if (ours) { credit(peer, *peer.keepalive); } return; }
+		if (peer.keepalive && peer.keepalive->rpc == response.rpc) { if (ours) { credit(peer, *peer.keepalive); } return true; }
 		auto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });
-		if (ours && at != peer.flights.end()) { credit(peer, *at); }
+		// A superseded flight's success in this term still proves the follower holds this
+		// log through `matched` (log matching); a late failure is stale.
+		if (at == peer.flights.end()) { return !response.success || peer.snapshot || response.matched > last_index() || (held_ && !response.read_probe && response.matched <= peer.matched); }
+		if (ours) { credit(peer, *at); }
+		return response.read_probe != at->read_probe || (response.success && response.matched != at->through);
+	}
+	void receive_message(NodeId source, AppendResponse response, StorageBatch&, Actions& output) {
+		if (role_ != Role::Leader || response.term != hard_.term || credit_answer(source, response)) { return; }
+		auto& peer = peers_.find(source)->second;
+		auto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });
 		if (at == peer.flights.end()) {
-			// A superseded flight's success in this term still proves the follower holds this
-			// log through `matched` (log matching); a late failure is stale.
-			if (!response.success || peer.snapshot || response.matched > last_index()) { return; }
 			// Quiescence: unprompted, it may be a woken follower's, whose timer now runs; the
 			// leader rests again only on its answer to a frame sent after this one arrived.
 			peer.told = 0; peer.woke = next_token_;
 			acknowledge_read(source, response.read_probe);
 			if (response.matched <= peer.matched) { return; }
 			acknowledge(source, peer, response.matched, output);
-		} else if (response.read_probe != at->read_probe) {
-			return;
 		} else if (response.success) {
-			if (response.matched != at->through) { return; }
 			pace(peer, *at);
 			if (at->rpc > peer.woke) { peer.told = std::max(peer.told, at->commit); }
 			acknowledge_read(source, response.read_probe);
@@ -1781,6 +1864,7 @@ private:
 				auto probe = needed_probe(id);
 				replicate(id, peer, output, probe);
 			}
+			if (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }
 		}
 		timeout_now(output);
 		if (heartbeat) { heartbeat_deadline_ = deadline(timing_.heartbeat); }
@@ -1832,14 +1916,28 @@ private:
 	// The index the membership in force is known from: its Configuration entry while the
 	// retained log holds it, else the base index.
 	Index membership_index() const noexcept { return configs_.empty() ? base_index_ : configs_.rbegin()->first; }
-	void snapshot_keepalive(NodeId id, Peer& peer, Actions& output) {
+	// A keepalive: contact and a grant, no log; one per heartbeat. A snapshot in progress sends it,
+	// and with a lease a peer whose newest append left a heartbeat ago, its flight still out or this
+	// leader persisting, hears one (read-lease.md, "The lease step").
+	void lease_keepalive(NodeId id, Peer& peer, Actions& output) {
+		if (!held_ || (!peer.snapshot && !peer.flights.empty() && now_ - peer.flights.back().sent < timing_.heartbeat)) { return; }
+		keepalive(id, peer, output);
+	}
+	// A leased leader's Tick while it persists: keepalives once its heartbeat is due; nothing else of
+	// drive runs (no entries, no CheckQuorum, no commit).
+	void lease_heartbeat(Actions& output) {
+		if (!held_ || !started_ || role_ != Role::Leader || install_ || now_ < heartbeat_deadline_) { return; }
+		for (auto& [id, peer] : peers_) { lease_keepalive(id, peer, output); }
+		heartbeat_deadline_ = deadline(timing_.heartbeat);
+	}
+	void keepalive(NodeId id, Peer& peer, Actions& output) {
 		if (peer.keepalive && now_ - peer.keepalive->sent < timing_.heartbeat) { return; }
 		auto rpc = token(); peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};
 		output.emplace_back(Send{id, AppendRequest{hard_.term, rpc, 0, 0, 0, 0, {}, 0, start_, grant(peer)}});
 	}
 
 	void replicate(NodeId id, Peer& peer, Actions& output, Token probe) {
-		if (peer.snapshot) { snapshot_keepalive(id, peer, output); return; }
+		if (peer.snapshot) { keepalive(id, peer, output); return; }
 		if (now_ < peer.retry_after || (peer.snapshot_retry_clock && now_ <= *peer.snapshot_retry_clock)) { return; }
 		// D15: more flights only past verified progress, within the pipeline and the window;
 		// with flights out, only to send entries (heartbeats go when none is).
@@ -1852,7 +1950,7 @@ private:
 			} else {
 				SnapshotKey key{durable_.term, token(), {base_index_, base_term_}};
 				peer.snapshot.emplace(SnapshotFlight{key, SnapshotPhase::AwaitSource, now_}); peer.snapshot_retry_clock.reset();
-				output.emplace_back(SnapshotNeeded{id, key}); snapshot_keepalive(id, peer, output); return;
+				output.emplace_back(SnapshotNeeded{id, key}); keepalive(id, peer, output); return;
 			}
 		}
 		Index previous = peer.next - 1;

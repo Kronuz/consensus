@@ -50,7 +50,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# completion target declared above.
 	FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG b3f13880c6a5e9c5a1d14d49683563dd0b4e90e8)
 	FetchContent_MakeAvailable(faultlab)
-	foreach(t consensus checkpoint_encoder retained_log retirement simulation membership pipeline retained_state follower_read core_deadline lazy_noop read_lease)
+	foreach(t consensus checkpoint_encoder retained_log retirement simulation membership pipeline retained_state follower_read core_deadline lazy_noop read_lease append_overlap)
 		add_executable(consensus_${t}_test test/${t}_test.cc)
 		target_link_libraries(consensus_${t}_test PRIVATE consensus::consensus)
 		add_test(NAME consensus_${t} COMMAND consensus_${t}_test)
@@ -345,7 +345,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endif()
 
 	# The tests that build a journal run it on faultfs.
-	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight)
+	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight append_overlap)
 		target_link_libraries(consensus_${t}_test PRIVATE faultlab::faultlab)
 	endforeach()
 

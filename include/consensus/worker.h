@@ -601,7 +601,7 @@ private:
 		try {
 			if (maintenance_io_) {
 				if (!maintenance_io_->done()) {
-					if (core_ && core_->busy()) { ingest(core_->step(current_time)); }
+					if (core_ && core_->busy()) { if (output_.empty()) { ingest(core_->step(current_time)); } }
 					else if (core_ && !persist_ && !completion_ && !application_ && output_.empty() && !cutover_debt_) { submit(current_time, true); }
 					return TurnResult::IOPending;
 				}
@@ -609,7 +609,8 @@ private:
 			}
 			if (io_job_) {
 				if (!io_job_->done()) {
-					if (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }
+					// A leased leader's keepalives go while it persists: into an empty output batch only.
+					if (io_persist_token_ && core_->busy() && output_.empty()) { ingest(core_->step(current_time)); }
 					return TurnResult::IOPending;
 				}
 				io_job_->result();
@@ -657,14 +658,16 @@ private:
 			}
 			if (completion_) {
 				// Advance time while persistence still owns the Core slot. This
-				// cannot campaign and consumes no additional reservation.
-				ingest(core_->step(current_time));
+				// cannot campaign and consumes no additional reservation; a leased
+				// leader's keepalives join the completion's one output batch.
+				auto actions = core_->step(current_time);
 				auto value = *completion_; completion_.reset();
 				if (checkpoint_ && checkpoint_->phase == Phase::Completion && checkpoint_->persistence_token == value.token && std::holds_alternative<Local>(checkpoint_->mode)) {
 					pending_publication_ = Publication{LogBoundary{std::get<Local>(checkpoint_->mode).capture->through, std::get<Local>(checkpoint_->mode).capture->term}, snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt, store_.frontier().generation};
 					checkpoint_.reset(); cutover_debt_ = false;
 				}
-				ingest(core_->step(value));
+				for (auto& action : core_->step(value)) { actions.push_back(std::move(action)); }
+				ingest(std::move(actions));
 				if (pending_publication_ && !fenced()) { published_ = pending_publication_; pending_publication_.reset(); }
 				++foreground_; return TurnResult::Completed;
 			}
@@ -872,7 +875,8 @@ private:
 		// persistence and checkpoint actions. No unbounded output queue exists.
 		// A leader sends to every member, learners included; a group's limits stay within the
 		// node's (R16).
-		output_count_ = checked_add(checked_multiply(limits_.reads, 2), checked_add(checked_multiply(ceilings.members, 4), checked_add(16, scheduling_.retained.batch_entries)));
+		// A leased leader's keepalives may join a completion's batch: one more send per member.
+		output_count_ = checked_add(checked_multiply(limits_.reads, 2), checked_add(checked_multiply(ceilings.members, 5), checked_add(16, scheduling_.retained.batch_entries)));
 		output_payload_ = checked_add(scheduling_.retained.log_bytes, checked_multiply(checked_add(checked_multiply(ceilings.members, 2), 2), limits_.rpc_bytes));
 		output_entries_ = checked_add(scheduling_.retained.log_entries, checked_multiply(checked_add(checked_multiply(ceilings.members, 2), 2), limits_.rpc_entries));
 	}
@@ -890,12 +894,23 @@ private:
 		}
 		if (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }
 		if (fenced()) { return SubmitResult::Fenced; }
-		if (!maintenance_tick && hold(event)) { return SubmitResult::Accepted; }
 		// A proposal joins Core's staged batch, even while a persistence is out, when the batch takes
 		// it (docs/DRIVER.md, Pipelined proposals); otherwise it waits with the caller.
 		auto* proposal = std::get_if<Propose>(&event);
-		if (!ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || completion_ || application_ ||
-			(proposal ? !core_->takes(proposal->command.size()) : core_->busy())) { return SubmitResult::Busy; }
+		const bool waits = !ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || completion_ || application_ ||
+			(proposal ? !core_->takes(proposal->command.size()) : core_->busy());
+		// Read leases: a frame that waits has its lease part stepped now; one with nothing else left
+		// is done (docs/mechanisms/read-lease.md, "The lease step").
+		if (auto* receive = std::get_if<Receive>(&event); receive && waits && !maintenance_tick && ready() && output_.empty()) {
+			try {
+				auto step = core_->lease_step(*receive);
+				ingest(std::move(step.actions));
+				if (fenced()) { return SubmitResult::Fenced; }
+				if (step.done) { return SubmitResult::Accepted; }
+			} catch (const std::exception& error) { fail(error.what()); return SubmitResult::Fenced; }
+		}
+		if (!maintenance_tick && hold(event)) { return SubmitResult::Accepted; }
+		if (waits) { return SubmitResult::Busy; }
 		// A repair or an install request waits for a checkpoint or image in flight, and for a
 		// delivered range: the capture predates it, and the request stops delivery.
 		if ((std::holds_alternative<Repair>(event) || std::holds_alternative<RequestInstall>(event)) && (checkpoint_ || delivered_)) { return SubmitResult::Busy; }

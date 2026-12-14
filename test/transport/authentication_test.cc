@@ -107,7 +107,8 @@ int key_pins(const std::filesystem::path &directory, Options options,
 	for (const char *name : {"one-renewed", "one-rekeyed"}) {
 		const bool same_key = name == std::string_view("one-renewed");
 		asio::ssl::context server_context(asio::ssl::context::tls), client_context(asio::ssl::context::tls);
-		reactor::tls::configure(server_context, options(name), reactor::tls::Role::Peer);
+		// one-renewed is a certificate for one's key: it serves with one.key.
+		reactor::tls::configure(server_context, options(name, "ca", same_key ? "one" : name), reactor::tls::Role::Peer);
 		reactor::tls::configure(client_context, options("two"), reactor::tls::Role::Peer);
 		Ssl server(SSL_new(server_context.native_handle()), SSL_free);
 		Ssl client(SSL_new(client_context.native_handle()), SSL_free);
@@ -130,8 +131,10 @@ int key_pins(const std::filesystem::path &directory, Options options,
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	const std::filesystem::path directory(argv[1]);
-	auto options = [&](std::string node, std::string ca = "ca") {
-		return reactor::tls::Options{(directory / (node + ".pem")).string(), (directory / (node + ".key")).string(),
+	// A node's certificate and CA; its key is the node's own unless `key` names another's.
+	auto options = [&](std::string node, std::string ca = "ca", std::string key = {}) {
+		return reactor::tls::Options{(directory / (node + ".pem")).string(),
+						  (directory / ((key.empty() ? node : key) + ".key")).string(),
 						  (directory / (ca + ".pem")).string()};
 	};
 	std::map<kronuz::consensus::NodeId, Fingerprint> pins{{1, certificate_pin(directory / "one.pem")},

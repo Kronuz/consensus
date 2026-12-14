@@ -153,19 +153,32 @@ Receive&)`, which the Worker calls for a Receive it refuses (with an empty outpu
 | Frame | Lease part, stepped at arrival | Done (Accepted) when |
 | --- | --- | --- |
 | Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, a witness's truncation bound kept (only a witness reads it), the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
-| Leader: an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
+| Leader persisting: an answer in its term | the whole answer but its sends: CheckQuorum's contact, `echo`, the anchor credit, `matched`, its flights, pacing, a read probe's acknowledgement, a failure's rewind | always |
+| Leader idle, its Worker waiting (an application or maintenance): an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
 
-A frame that is not done would hold its link (and every keepalive behind it) until the persist
-ends, so the Worker keeps one: without follower batching, a leased follower's Worker holds the first
-Append it cannot step whole in the D15 slot (`hold`), Accepted, and the frames behind it are read.
-Any other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.
+A persisting leader sends nothing for an answer: the next flight, a probe and a TimeoutNow wait for
+the drive after its persist (`Persisted` steps `deliver`, `ready_reads`, `drive`, then
+`advance_commit`, so the flight leaves before the commit those answers allow persists, not a persist
+later), and the commit itself waits, as before, for a Core that persists nothing.
+
+A follower's frame that is not done would hold its link (and every keepalive behind it) until the
+persist ends, so the Worker keeps one: without follower batching, a leased follower's Worker holds
+the first Append it cannot step whole in the D15 slot (`hold`), Accepted, and the frames behind it
+are read. A later Append that covers the held one takes its place: from the same sender in the same
+term, its `previous` at or below the held one's (log matching: a match there is a match below), its
+entries through the held one's last, a commit as high, and the held one's read probe if it had one.
+Its step then does everything the held one's would; the held one's lease part (contact, grant,
+first answer) was stepped at its arrival. With one flight per peer this is the slot's whole
+traffic: a heartbeat that teaches a commit, then the leader's next append (the heartbeat's whole
+answer went early, so its flight is done), or an append, then its resend after `rpc_timeout`. Any
+other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.
 Stepping a frame again changes nothing: the ring answers an rpc once, a grant already taken is
 dominated.
 
-| Held slot (no follower batching) | A refused Append, not done | Any other refused frame | A turn with the Core idle |
+| Held slot (no follower batching) | A refused Append, not done, covering the held one | Any other refused frame | A turn with the Core idle |
 | --- | --- | --- | --- |
 | Empty | held, Accepted: its link reads on | Busy | nothing |
-| One Append | Busy | Busy | stepped whole at its receipt; refused there, dropped (its leader resends) |
+| One Append | replaces it, Accepted | Busy | stepped whole at its receipt; refused there, dropped (its leader resends) |
 
 With follower batching the slot is D15's chain of entry-bearing appends, as before; without
 `lease_drift` it holds nothing. A refusal is answered early only for an append without entries: an earlier append still
@@ -212,9 +225,13 @@ The control frame bound grows from 76 to 108 bytes.
   once; oracles fail a lease held after a later term's election, and a leased member missing a
   write acknowledged before its anchor.
 - `driver_test lease_refused`: `Driver::open` refuses `lease_drift` and leaves no row.
-- `test/read_lease_test.cc` `overlap`, `overlap-leader`, `overlap-crash`: the lease step by value
-  (an answer during a persist acknowledges the durable log only, grants taken at once; a leader
-  persisting 1.5 s keeps every lease; a follower crashing mid-persist acknowledged none of it).
+- `test/read_lease_test.cc` `overlap`, `overlap-leader`, `overlap-crash`, `overlap-answer`,
+  `keepalive`: the lease step by value (an answer during a persist acknowledges the durable log
+  only, grants taken at once; a leader persisting 1.5 s keeps every lease; a follower crashing
+  mid-persist acknowledged none of it; a persisting leader steps every answer whole and sends the
+  next flight as the commit persists; a steady-state keepalive is done).
+- `worker_test --lease-cover`: the held append gives way to one that covers it, not to one that
+  does not.
 - `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
   faultfs, storage held 300-600 ms, steady writes: every append without entries answered on
   arrival, the leader's lease never lapsing, a follower's lease left after every grant.

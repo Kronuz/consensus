@@ -360,7 +360,9 @@ public:
 			now_ = std::max(now_, receive.at);
 			if (auto request = std::get_if<AppendRequest>(&receive.message)) { result.done = lease_append(receive.authenticated_peer, *request, result.actions); }
 			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
-				result.done = credit_answer(receive.authenticated_peer, *response);
+				// While it persists, the whole answer but its sends; otherwise its lease part.
+				if (busy()) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }
+				else { result.done = credit_answer(receive.authenticated_peer, *response); }
 			}
 		}
 		catch (const std::exception& error) { fence(error.what(), result.actions); }
@@ -895,10 +897,8 @@ private:
 		}
 		output = std::move(completed.deferred);
 		if (completed.elected) { become_leader(output); }
-		if (!pending_) {
-			advance_commit(output);
-			if (!pending_) { deliver(output); ready_reads(output); drive(output, false); }
-		}
+		// The drive sends what answers stepped during the persist owe before a commit persists.
+		if (!pending_) { deliver(output); ready_reads(output); drive(output, false); advance_commit(output); }
 	}
 	void handle(StorageFault failure, Actions& output) { fence(std::move(failure.error), output); }
 	std::optional<InstallRejectReason> install_rejection(const InstallPrepared& request) const {
@@ -1713,7 +1713,10 @@ private:
 		if (ours) { credit(peer, *at); }
 		return response.read_probe != at->read_probe || (response.success && response.matched != at->through);
 	}
-	void receive_message(NodeId source, AppendResponse response, StorageBatch&, Actions& output) {
+	void receive_message(NodeId source, AppendResponse response, StorageBatch&, Actions& output) { receive_answer(source, response, output); }
+	// A leader that persists sends nothing for it: the drive after its persist sends what it owes
+	// (read-lease.md, "The lease step").
+	void receive_answer(NodeId source, const AppendResponse& response, Actions& output) {
 		if (role_ != Role::Leader || response.term != hard_.term || credit_answer(source, response)) { return; }
 		auto& peer = peers_.find(source)->second;
 		auto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });
@@ -1751,6 +1754,7 @@ private:
 			peer.retry_after = peer.next < previous_next ? 0 : deadline(timing_.rpc_timeout);
 			peer.reset_flights(peer.next);  // later flights carry a failed prefix
 		}
+		if (busy()) { return; }
 		auto needed = needed_probe(source);
 		if (peer.next <= last_index() || needed || peer.requested) {
 			replicate(source, peer, output, needed);
@@ -1764,7 +1768,7 @@ private:
 		peer.next = std::max(peer.next, peer.matched + 1);
 		if (peer.flights.empty() || peer.flights.front().previous <= peer.matched) { peer.verified = true; }
 		if (!peer.blocked) { peer.retry_after = 0; }
-		if (transfer_ && transfer_->target == source) { timeout_now(output); }
+		if (transfer_ && transfer_->target == source && !busy()) { timeout_now(output); }
 	}
 	void acknowledge_read(NodeId source, Token probe) {
 		if (!probe) { return; }

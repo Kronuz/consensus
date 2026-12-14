@@ -2519,8 +2519,50 @@ void follower_batch_lease_guard(bool batch) {
 	check(granted && !*granted, mode + ": the append stamped 500 guards a pre-vote stamped 550: " + (granted ? (*granted ? "granted" : "refused") : "unanswered"));
 }
 
+// Read leases without follower batching: a held append gives way to a later one from its leader that
+// covers it (log check at or below its previous, its entries, a commit as high), so the link reads on;
+// one that does not cover it waits with the host (docs/mechanisms/read-lease.md, "The lease step").
+void lease_cover() {
+	SnapshotFixture::Directory directory("lease-cover");
+	auto io = std::make_shared<FaultIO>(directory.path);
+	const Timing lease{20, 40, 100, 200, 60000, false, 10000};
+	Worker worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), lease, WorkerLimits{4, 1, false, false});
+	kronuz::journal::Identity identity{}; identity[0] = 'C'; worker.create(identity);
+	for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); } }
+	worker.try_submit(Start{});
+	std::map<Token, Index> answered;  // rpc -> the highest index a success acknowledged
+	auto drain = [&] {
+		for (const auto& action : worker.take_actions()) {
+			if (auto send = std::get_if<Send>(&action)) {
+				if (auto r = std::get_if<AppendResponse>(&send->message); r && r->success) { answered[r->rpc] = std::max(answered[r->rpc], r->matched); }
+			}
+			if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); }
+		}
+	};
+	auto settle = [&] { for (unsigned turn = 0; turn < 100; ++turn) { worker.run_one({100, 100}); drain(); } };
+	auto submit = [&](Receive receive) { Event event = std::move(receive); const auto result = worker.try_submit_retained(event); drain(); return result; };
+	auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
+	drain();
+	check(submit(Receive{2, AppendRequest{1, 41, 0, 0, 0, 0, {entry(1, "a")}}, {}, 100}) == SubmitResult::Accepted, "cover: entry 1 is taken");
+	settle();
+	check(!worker.busy() && answered[41] == 1, "cover: entry 1 and term 1 are durable");
+	check(submit(Receive{2, AppendRequest{1, 42, 1, 1, 1, 0, {entry(2, "b")}}, {}, 200}) == SubmitResult::Accepted && worker.busy(), "cover: entry 2 persists");
+	Receive beat{2, AppendRequest{1, 43, 2, 1, 2, 0, {}}, {}, 210};  // commit 2 to learn
+	check(submit(beat) == SubmitResult::Accepted, "cover: a heartbeat with a commit to learn is held");
+	Receive next{2, AppendRequest{1, 44, 2, 1, 2, 0, {entry(3, "c")}}, {}, 220};
+	check(submit(next) == SubmitResult::Accepted, "cover: the next append, which covers it, takes its place");
+	Receive gap{2, AppendRequest{1, 45, 3, 1, 2, 0, {entry(4, "d")}}, {}, 230};
+	check(submit(gap) == SubmitResult::Busy, "cover: one past it, which does not cover it, waits with the host");
+	check(answered[43] == 1 && answered[44] == 1, "cover: both were answered at arrival for the durable 1: " + std::to_string(answered[43]) + ", " + std::to_string(answered[44]));
+	settle();
+	check(!worker.busy() && worker.last_index() == 3 && answered[44] == 3 && answered[43] == 1,
+		"cover: the covering append steps whole, the heartbeat it replaced never: last " + std::to_string(worker.last_index()) + ", answers " + std::to_string(answered[44]) + ", " + std::to_string(answered[43]));
+	check(worker.committed() == 2, "cover: the commit the heartbeat taught is learned from its cover: " + std::to_string(worker.committed()));
+}
+
 int main(int argc, char** argv) {
 	try {
+		if (argc == 2 && std::string_view(argv[1]) == "--lease-cover") { lease_cover(); std::cout << checks << " lease-cover checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-held") { follower_batch_lease_guard(false); follower_batch_lease_guard(true); std::cout << checks << " lease-held checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--committed-membership") { committed_membership_install(); std::cout << checks << " committed membership checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }

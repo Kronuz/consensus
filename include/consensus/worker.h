@@ -734,14 +734,16 @@ private:
 	// D15: while a batch persists, holds a follower's next Append request when it continues
 	// the held chain from the same leader within the bounds; plan_event validated it.
 	// Read leases without follower batching: holds one Append of any kind, its lease part already
-	// stepped, so its link reads on (docs/mechanisms/read-lease.md, "The lease step").
+	// stepped, so its link reads on; a later one that covers it takes its place
+	// (docs/mechanisms/read-lease.md, "The lease step").
 	bool hold(Event& event) {
 		if (!ready() || !core_->busy()) { return false; }
 		auto receive = std::get_if<Receive>(&event);
 		auto append = receive && receive->more.empty() ? std::get_if<AppendRequest>(&receive->message) : nullptr;
 		if (!append) { return false; }
 		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries) {
-			if (!timing_.lease_drift || !held_.empty()) { return false; }
+			if (!timing_.lease_drift || (!held_.empty() && !covers(receive->authenticated_peer, *append))) { return false; }
+			held_.clear();
 			held_peer_ = receive->authenticated_peer; held_at_ = receive->at;
 			held_.push_back(std::move(*append));
 			return true;
@@ -757,6 +759,16 @@ private:
 		held_peer_ = receive->authenticated_peer; held_bytes_ += bytes; held_entries_ += append->entries.size(); held_at_ = std::max(held_at_, receive->at);
 		held_.push_back(std::move(*append));
 		return true;
+	}
+	// The held Append's step does nothing `append` from the same sender in its term does not: it
+	// checks the log at or below the held one's `previous` (log matching: a match there is a match
+	// below), carries its entries, a commit as high, and its read probe, if any. The held one's lease
+	// part (contact, grant, first answer) was stepped at its arrival.
+	bool covers(NodeId peer, const AppendRequest& append) const {
+		const auto& held = held_.front();
+		return peer == held_peer_ && append.term == held.term && append.previous <= held.previous &&
+			append.previous + append.entries.size() >= held.previous + held.entries.size() && append.commit >= held.commit &&
+			(!held.read_probe || held.read_probe == append.read_probe);
 	}
 	// Steps the held appends as one Receive, at the newest receipt among them (the vote guard runs
 	// from it). Refused, they are dropped: the leader resends what it hears nothing about.

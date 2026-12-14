@@ -77,7 +77,12 @@ CASES = {
     # A persisting leader sends no keepalive.
     "busy-no-keepalive": ("overlap-leader", (C, "\t\tfor (auto& [id, peer] : peers_) { lease_keepalive(id, peer, output); }\n", "")),
     # A persisting leader credits no answer until its batch persists.
-    "busy-no-credit": ("overlap-leader", (C, "result.done = credit_answer(receive.authenticated_peer, *response);", "result.done = false;")),
+    "busy-no-credit": ("overlap-leader", (C, "if (busy()) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }", "if (busy()) { result.done = false; }")),
+    # A persisting leader steps only an answer's lease part: the rest waits for the persist, and holds its link.
+    "busy-answer-held": ("overlap-answer", (C, "if (busy()) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }", "if (false) {}")),
+    # The commit a persist allows persists before the drive sends what the answers stepped during it owe.
+    "persisted-commit-first": ("overlap-answer", (C, "if (!pending_) { deliver(output); ready_reads(output); drive(output, false); advance_commit(output); }",
+                                                  "if (!pending_) { advance_commit(output); if (!pending_) { deliver(output); ready_reads(output); drive(output, false); } }")),
     # A persisting leader asks for no Tick.
     "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
     # A peer whose flight is out hears no keepalive.
@@ -85,7 +90,11 @@ CASES = {
     # The Worker steps no lease part of a frame it refuses.
     "worker-no-lease-step": ("append-overlap", (W, "receive && waits && !maintenance_tick && ready() && output_.empty()) {", "receive && false) {")),
     # A leased follower's Worker holds no append it cannot step whole: the frame holds its link.
-    "lease-hold-off": ("append-overlap", (W, "\t\t\tif (!timing_.lease_drift || !held_.empty()) { return false; }\n", "\t\t\treturn false;\n")),
+    "lease-hold-off": ("append-overlap", (W, "\t\t\tif (!timing_.lease_drift || (!held_.empty() && !covers(receive->authenticated_peer, *append))) { return false; }\n", "\t\t\treturn false;\n")),
+    # A held append never gives way: a later one that covers it holds its link.
+    "held-uncovered": ("worker:--lease-cover", (W, "(!held_.empty() && !covers(receive->authenticated_peer, *append))", "!held_.empty()")),
+    # Any later append replaces the held one, covering it or not.
+    "held-any": ("worker:--lease-cover", (W, "(!held_.empty() && !covers(receive->authenticated_peer, *append))", "false")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

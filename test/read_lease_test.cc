@@ -857,6 +857,36 @@ void overlap_leader() {
 	check(c.core(1).committed() == c.core(1).last_index() && c.leased(1), "the batch commits once it persists: " + c.state(1));
 }
 
+// Leader: an answer that reaches it while it persists is stepped whole but for its sends, so none
+// waits for the persist (its link reads on); the drive after the persist sends the next flight
+// before the commit the answers allow persists.
+void overlap_answer() {
+	auto c = three();
+	c.retain = true;
+	auto& h = c.host(1);
+	h.hold_disk = true;
+	c.propose(1, "a");
+	const Index a = c.core(1).last_index();
+	c.complete_disk(1);  // a is durable and goes to 2 and 3
+	c.propose(1, "b");
+	const Index b = c.core(1).last_index();
+	check(b == a + 1 && c.core(1).busy(), "1 persists b while a is out");
+	c.run_until(c.now + 100);
+	check(h.retained.empty(), "every answer 1 received while it persists was done: " + std::to_string(h.retained.size()) + " wait");
+	check(c.core(1).busy() && c.core(1).committed() < a, "nothing commits while 1 persists: " + c.state(1));
+	const std::size_t from = c.sent.size();
+	c.complete_disk(1);  // b is durable; a's commit persists, held
+	std::set<NodeId> sent_b;
+	for (std::size_t k = from; k < c.sent.size(); ++k) {
+		auto r = std::get_if<AppendRequest>(&c.sent[k].message);
+		if (c.sent[k].from == 1 && r && !r->entries.empty() && r->entries.back().index == b) { sent_b.insert(c.sent[k].to); }
+	}
+	check(sent_b == std::set<NodeId>{2, 3} && c.core(1).busy(), "b goes to 2 and 3 as a's commit persists: " + std::to_string(sent_b.size()) + " sent, " + c.state(1));
+	h.hold_disk = false;
+	c.complete_disk(1); c.run_until(c.now + 300);
+	check(c.core(1).committed() == b && c.core(2).committed() == b && c.core(3).committed() == b, "a and b commit everywhere: " + c.state(1) + " / " + c.state(2));
+}
+
 // The crash model (A3): 2's disk holds its batch while 3 is cut off; 2's answers acknowledge only
 // what it made durable, so 1 commits nothing on them. 2 crashes and restarts from its disk: every
 // acknowledged write is on a durable quorum, its guard runs from its Start, and the group writes.
@@ -909,6 +939,7 @@ int main(int argc, char** argv) {
 		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
 		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
 		{"overlap", overlap}, {"keepalive", keepalive}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
+		{"overlap-answer", overlap_answer},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

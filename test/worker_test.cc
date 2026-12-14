@@ -2752,12 +2752,19 @@ void lease_slot() {
 		check(m.worker.role() == Role::Leader && m.worker.applied_index() >= 1, "slot, maintenance: 1 leads with its term's entry applied");
 		for (unsigned t = 0; t < 40; ++t) { m.now += 5; m.turn(); }
 		const Index before = m.worker.committed();
-		check(m.worker.try_submit(Propose{1, "x"}) == SubmitResult::Accepted, "slot, maintenance: x is proposed");
+		// Maintenance owed after every completion holds a proposal: retried as a host's writer does.
+		SubmitResult proposed = SubmitResult::Busy;
+		for (unsigned t = 0; t < 100 && proposed != SubmitResult::Accepted; ++t) {
+			if ((proposed = m.worker.try_submit(Propose{1, "x"})) != SubmitResult::Accepted) { m.now += 1; m.turn(); }
+		}
+		check(proposed == SubmitResult::Accepted, "slot, maintenance: x is proposed between maintenance operations: " + std::to_string(int(proposed)));
 		for (unsigned t = 0; t < 100 && !(m.worker.committed() > before && m.worker.applied_index() < m.worker.committed()); ++t) { m.now += 1; m.turn(); }
 		const Index x = m.worker.committed();
-		check(x > before && m.worker.applied_index() < x && !m.job, "slot, maintenance: x commits, its application owed: committed " + std::to_string(x) + ", applied " + std::to_string(m.worker.applied_index()));
+		check(x > before && m.worker.applied_index() < x && !m.job, "slot, maintenance: x commits, its application owed: committed " + std::to_string(x) + ", applied " +
+			std::to_string(m.worker.applied_index()) + ", operation " + std::to_string(bool(m.job)));
 		m.hold = true; m.now += 1; m.turn();
-		check(m.job && !m.worker.busy() && m.worker.applied_index() < x, "slot, maintenance: a maintenance operation starts first, the Core idle, x's application owed");
+		check(m.job && !m.worker.busy() && m.worker.applied_index() < x, "slot, maintenance: a maintenance operation starts first, the Core idle, x's application owed: operation " +
+			std::to_string(bool(m.job)) + ", busy " + std::to_string(m.worker.busy()) + ", applied " + std::to_string(m.worker.applied_index()));
 		check(m.worker.runnable(), "slot, maintenance: the owed application is the Worker's work");
 		m.now += 1; m.turn();
 		check(m.job && m.worker.applied_index() == x, "slot, maintenance: the Worker steps it while the operation is out: applied " + std::to_string(m.worker.applied_index()));

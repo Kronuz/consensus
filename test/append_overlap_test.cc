@@ -119,7 +119,8 @@ struct Cluster {
 			}
 		}
 	}
-	// Runs the Worker until it waits: a storage operation completes once its latency has passed.
+	// Runs the Worker until it waits, its inputs admitted before each turn as the Driver's step
+	// delivers them: a storage operation completes once its latency has passed.
 	void pump(Node& n) {
 		for (int i = 0; i < 256; ++i) {
 			if (!n.io && (n.io = n.worker->take_io_operation())) {
@@ -127,6 +128,7 @@ struct Cluster {
 			}
 			bool completed = false;
 			if (n.io && now >= n.io_due) { j::drive_synchronously(*n.io); n.io.reset(); completed = true; }
+			if (n.worker->ready()) { admit(n); }
 			const auto result = n.worker->run_one(Tick{now, delay(n.id)});
 			drain(n);
 			if (!completed && (result == TurnResult::Idle || result == TurnResult::Blocked || result == TurnResult::IOPending)) { return; }

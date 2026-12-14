@@ -2,7 +2,8 @@
 """Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
 change drops one rule. The plain test at it, `build/consensus_read_lease_test CASE` with the case
 named below, `build/consensus_simulation_test` for "simulation", `build/consensus_driver_test CASE` for
-"driver:CASE", or `build/consensus_worker_test MODE` for "worker:MODE" (`campaign job submit
+"driver:CASE", `build/consensus_worker_test MODE` for "worker:MODE", or
+`build/consensus_append_overlap_test` for "append-overlap" (`campaign job submit
 --fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
 
     test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
@@ -65,6 +66,22 @@ CASES = {
     "held-unstamped": ("worker:--lease-held", (W, "Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};", "Receive merged{held_peer_, std::move(held_.front()), {}};")),
     # Without leases a frame's time still moves the clock.
     "stamped-without-lease": ("at-zero", (C, "if (held_) { now_ = std::max(now_, receive.at); }", "now_ = std::max(now_, receive.at);")),
+    # The lease step (A2): a follower acknowledges the appended, not the durable, log while it persists.
+    "ack-stepped": ("overlap", (C, "matched = std::min(verified, durable_last());", "matched = verified;")),
+    # The lease step (A2): a step's answer at once acknowledges the batch it persists.
+    "ack-batch": ("overlap", (C, "const Index durable = batch.log ? batch.log->replace_from - 1 : last_index();", "const Index durable = last_index();")),
+    # The lease step: a follower takes no grant while it persists.
+    "grant-unstepped": ("overlap", (C, "\t\tfollower(source, output); leader_contact_ = now_;\n\t\ttake_grant(request);\n", "\t\tfollower(source, output); leader_contact_ = now_;\n")),
+    # A persisting leader sends no keepalive.
+    "busy-no-keepalive": ("overlap-leader", (C, "\t\tfor (auto& [id, peer] : peers_) { lease_keepalive(id, peer, output); }\n", "")),
+    # A persisting leader credits no answer until its batch persists.
+    "busy-no-credit": ("overlap-leader", (C, "result.done = credit_answer(receive.authenticated_peer, *response);", "result.done = false;")),
+    # A persisting leader asks for no Tick.
+    "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
+    # A peer whose flight is out hears no keepalive.
+    "flight-no-keepalive": ("append-overlap", (C, "\t\t\tif (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }\n", "")),
+    # The Worker steps no lease part of a frame it refuses.
+    "worker-no-lease-step": ("append-overlap", (W, "receive && waits && !maintenance_tick && ready() && output_.empty()) {", "receive && false) {")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

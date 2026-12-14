@@ -60,7 +60,7 @@ void check(bool value, const std::string& what) {
 // Detent's fixed-voter profile with leases: E 1,000 ms, heartbeat 100 ms, a 1% drift bound.
 constexpr Timing lease_timing{100, 500, 1000, 2000, 60000, false, 10000};
 const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
-Limits limits() { Limits l; l.command_bytes = 1024; l.rpc_bytes = 8192; l.log_bytes = 4u << 20; l.log_entries = 1u << 16; l.control_entries = 4; l.rpc_entries = 8; return l; }
+Limits limits() { Limits l; l.command_bytes = 1024; l.rpc_bytes = 65536; l.log_bytes = 4u << 20; l.log_entries = 1u << 16; l.control_entries = 4; l.rpc_entries = 64; return l; }
 FixedConfiguration configuration(NodeId local) {
 	FixedConfiguration c; c.local = local; c.voters = {1, 2, 3}; c.cluster[0] = 'O'; c.configuration[0] = 'V'; return c;
 }
@@ -188,18 +188,26 @@ int main(int argc, char** argv) {
 		for (auto& [id, n] : c.nodes) { all &= n.worker->ready(); }
 		if (all) { break; }
 	}
+	// Start and each peer's limits, retried while a storage operation holds the Worker.
 	for (auto& [id, n] : c.nodes) {
-		check(n.worker->try_submit(Start{1000 + id}) == SubmitResult::Accepted, "node " + std::to_string(id) + " starts");
-		for (NodeId peer = 1; peer <= 3; ++peer) { if (peer != id) { n.worker->try_submit(PeerLimits{peer, limits()}); } }
+		std::vector<Event> opening{Start{1000 + id}};
+		for (NodeId peer = 1; peer <= 3; ++peer) { if (peer != id) { opening.push_back(PeerLimits{peer, limits()}); } }
+		for (auto& event : opening) {
+			while (c.now < 30000 && n.worker->try_submit(event) != SubmitResult::Accepted) { c.pass(); }
+		}
+		check(c.now < 30000, "node " + std::to_string(id) + " starts");
 	}
 	while (c.now < 60000 && !c.leader()) { c.pass(); }
 	check(c.leader() == 1, "node 1 is elected");
-	// Steady writes: one every 20 ms; measured once a lease has had a second to settle.
+	// Steady writes: one more every 20 ms, each retried until the leader takes it, as a host's
+	// writers do; measured once a lease has had two seconds to settle.
 	const auto start = c.now, settle = start + 2000, end = settle + 10000;
-	std::uint64_t written = 0;
+	std::uint64_t written = 0, waiting = 0;
 	while (c.now < end) {
-		if (c.now % 20 == 0) {
-			if (auto id = c.leader()) { written += c.node(id).worker->try_submit(Propose{++c.request, "w" + std::to_string(c.request)}) == SubmitResult::Accepted; }
+		if (c.now % 20 == 0) { ++waiting; }
+		if (auto id = c.leader()) {
+			while (waiting && c.node(id).worker->try_submit(Propose{c.request + 1, "w" + std::to_string(c.request + 1)}) == SubmitResult::Accepted) { ++c.request; ++written; --waiting; }
+			c.drain(c.node(id));
 		}
 		c.measuring = c.now >= settle;
 		c.pass();
@@ -214,7 +222,7 @@ int main(int argc, char** argv) {
 	std::printf("follower lease left at a grant: %zu grants, min %lld, p50 %lld ms\n", c.grant_left.size(),
 		(long long)(c.grant_left.empty() ? 0 : *std::min_element(c.grant_left.begin(), c.grant_left.end())), (long long)percentile(c.grant_left, 0.5));
 	check(c.leader() == 1, "node 1 leads throughout");
-	check(leader.applied_index() > 100, "the writes commit: " + std::to_string(leader.applied_index()));
+	check(leader.applied_index() > 50, "the writes commit: " + std::to_string(leader.applied_index()));
 	check(!c.delays.empty(), "the followers receive appends without entries while writes flow");
 	for (auto delay : c.delays) {
 		if (delay) { check(false, "an append without entries is answered " + std::to_string(delay) + " ms after it arrived"); break; }

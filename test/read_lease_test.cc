@@ -226,6 +226,8 @@ struct Host {
 	HardState hard; std::vector<Entry> log;  // its durable state
 	bool hold_disk = false;
 	std::optional<Persist> pending;
+	std::vector<std::pair<NodeId, Message>> retained;  // frames waiting for the persist, with their receipt
+	std::vector<std::uint64_t> received;
 };
 struct Frame { double at; std::uint64_t seq; NodeId from, to; Message message; std::uint64_t sent; };
 
@@ -238,6 +240,9 @@ struct Cluster {
 	std::uint64_t seq = 0;
 	std::set<NodeId> isolated;
 	std::set<std::pair<NodeId, NodeId>> cut;
+	// As a Worker does: a frame reaching a busy Core has its lease part stepped (Core::lease_step)
+	// and, unless that was all of it, waits for the persist; off, a busy Core drops it.
+	bool retain = false;
 	std::function<bool(const Frame&)> lose;
 	std::function<void(const Frame&)> delivered;  // after each delivery
 	std::function<void()> stepped;  // after each step
@@ -290,6 +295,22 @@ struct Cluster {
 			for (const auto& e : p.batch.log->entries) { h.log.push_back(e); }
 		}
 		step(id, Persisted{p.token});
+		// The frames that waited, in order, while nothing persists.
+		while (!h.retained.empty() && !h.core->busy()) {
+			auto [from, message] = std::move(h.retained.front()); const auto at = h.received.front();
+			h.retained.erase(h.retained.begin()); h.received.erase(h.received.begin());
+			deliver(id, from, std::move(message), at);
+		}
+	}
+	// A frame to `id` received at its clock `at`: stepped, or, at a busy Core with `retain`, its
+	// lease part stepped and the rest kept for the persist.
+	void deliver(NodeId id, NodeId from, Message message, std::uint64_t at) {
+		auto& h = host(id);
+		if (!retain || !h.core->busy()) { step(id, Receive{from, std::move(message), {}, at}); return; }
+		auto lease = h.core->lease_step(Receive{from, message, {}, at});
+		consume(id, std::move(lease.actions));
+		observe();
+		if (!lease.done) { h.retained.emplace_back(from, std::move(message)); h.received.push_back(at); }
 	}
 	void consume(NodeId id, Actions actions) {
 		auto& h = host(id);
@@ -365,7 +386,7 @@ struct Cluster {
 			}
 			auto f = std::move(wire[frame]); wire.erase(wire.begin() + std::ptrdiff_t(frame));
 			if (blocked(f)) { continue; }
-			step(f.to, Receive{f.from, f.message, {}, clock(host(f.to))});
+			deliver(f.to, f.from, f.message, clock(host(f.to)));
 			if (delivered) { delivered(f); }
 		}
 		check(false, "the run ends within its bound");
@@ -745,12 +766,122 @@ void at_zero() {
 
 } // namespace
 
+// The lease step (read-lease.md): a follower whose batch persists answers its leader's appends at
+// once for its durable log only, takes their grants then, and answers each rpc once (A2).
+void overlap() {
+	Solo s;
+	s.step(Tick{0, 1500}); s.step(Start{11});
+	s.append(2, 1, 1, 50);  // term 1 is durable
+	auto& core = *s.core;
+	const std::vector<Entry> written{{1, 1, EntryKind::Command, "a"}, {2, 1, EntryKind::Command, "b"}, {3, 1, EntryKind::Command, "c"}};
+	auto out = core.step(Receive{2, AppendRequest{1, 2, 0, 0, 0, 0, written, 0, 22, {}}, {}, 100});
+	const Persist* persist = nullptr;
+	for (const auto& a : out) { if (auto p = std::get_if<Persist>(&a)) { persist = p; } }
+	check(persist && core.busy(), "the entries persist");
+	auto* r = find<AppendResponse>(out);
+	check(r && r->rpc == 2 && r->success && r->matched == 0 && sends<AppendResponse>(out) == 1,
+		"its answer goes at once for the durable log only: matched " + std::to_string(r ? r->matched : 99));
+	const Token token = persist ? persist->token : 0;
+	// A heartbeat through 3 with a grant echoing rpc 2, while the batch persists.
+	const Receive beat{2, AppendRequest{1, 3, 3, 1, 3, 0, {}, 0, 22, LeaseGrant{2, 900, 0}}, {}, 150};
+	auto step = core.lease_step(beat);
+	r = find<AppendResponse>(step.actions);
+	check(r && r->rpc == 3 && r->success && r->matched == 0 && sends<AppendResponse>(step.actions) == 1,
+		"the heartbeat is answered at once, acknowledging the durable 0, not the stepped 3: " + std::to_string(r ? r->matched : 99));
+	check(!step.done, "the heartbeat still has a commit and an answer for its step");
+	check(core.lease_until(0) == 100 + 900 - d, "its grant is taken at once, at rpc 2's answer: " + std::to_string(core.lease_until(0)));
+	auto again = core.lease_step(beat);
+	check(sends<AppendResponse>(again.actions) == 0 && !again.done && core.lease_until(0) == 100 + 900 - d, "stepping it again answers nothing and changes nothing");
+	const Receive keepalive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 950, 0}}, {}, 160};
+	auto kept = core.lease_step(keepalive);
+	r = find<AppendResponse>(kept.actions);
+	check(kept.done && r && r->rpc == 4 && r->success && r->matched == 0, "a keepalive is answered and done");
+	check(core.lease_until(0) == 150 + 950 - d, "its grant runs from the heartbeat's answer at 150: " + std::to_string(core.lease_until(0)));
+	auto persisted = core.step(Persisted{token});
+	r = find<AppendResponse>(persisted);
+	check(r && r->rpc == 2 && r->matched == 3 && !core.busy(), "the persist sends rpc 2's whole answer");
+	Receive full = beat; full.at = 400;
+	auto stepped = core.step(std::move(full));
+	r = find<AppendResponse>(stepped);
+	check(r && r->rpc == 3 && r->matched == 3 && sends<AppendResponse>(stepped) == 1, "the heartbeat's step answers it whole, once, at once");
+	check(core.committed() == 0 && core.busy(), "and persists its commit");
+}
+
+// Leader: one whose batch persists 1.5 s keeps its lease and its followers': a keepalive every
+// heartbeat, each answer credited while it persists.
+void overlap_leader() {
+	auto c = three();
+	c.retain = true;
+	c.host(1).hold_disk = true;
+	c.propose(1, "held");
+	check(c.core(1).busy(), "1's batch persists");
+	const std::size_t from = c.sent.size();
+	std::uint64_t leader_lapsed = 0, follower_lapsed = 0;
+	c.stepped = [&] {
+		leader_lapsed += c.core(1).role() == Role::Leader && !c.leased(1);
+		follower_lapsed += !c.leased(2) || !c.leased(3);
+	};
+	c.run_until(c.now + 1500);
+	c.stepped = nullptr;
+	std::size_t keepalives = 0;
+	for (std::size_t k = from; k < c.sent.size(); ++k) {
+		auto a = std::get_if<AppendRequest>(&c.sent[k].message);
+		keepalives += c.sent[k].from == 1 && a && a->previous == 0 && a->entries.empty() && a->lease.remaining > 0;
+	}
+	check(c.core(1).busy() && keepalives >= 2 * 14, "1 sends a granting keepalive each heartbeat while it persists: " + std::to_string(keepalives));
+	check(leader_lapsed == 0, "1 holds its lease throughout: " + std::to_string(leader_lapsed) + " steps without");
+	check(follower_lapsed == 0, "2 and 3 hold theirs: " + std::to_string(follower_lapsed) + " steps without");
+	c.complete_disk(1); c.run_until(c.now + 50);
+	check(c.core(1).committed() == c.core(1).last_index() && c.leased(1), "the batch commits once it persists: " + c.state(1));
+}
+
+// The crash model (A3): 2's disk holds its batch while 3 is cut off; 2's answers acknowledge only
+// what it made durable, so 1 commits nothing on them. 2 crashes and restarts from its disk: every
+// acknowledged write is on a durable quorum, its guard runs from its Start, and the group writes.
+void overlap_crash() {
+	auto c = three();
+	c.retain = true;
+	const Index acked = c.core(1).committed();
+	c.isolated.insert(3);
+	c.host(2).hold_disk = true;
+	for (int i = 0; i < 5; ++i) { c.propose(1, "w" + std::to_string(i)); c.run_until(c.now + 40); }
+	check(c.host(2).pending && c.core(2).last_index() > c.host(2).log.size(), "2 holds entries it has not made durable: " + c.state(2));
+	check(c.core(1).committed() == acked, "1 commits nothing on 2's answers: " + std::to_string(c.core(1).committed()) + " after " + std::to_string(acked));
+	for (const auto& f : c.sent) {
+		auto r = std::get_if<AppendResponse>(&f.message);
+		if (f.from == 2 && r && r->success && r->matched > c.host(2).log.size()) {
+			check(false, "2 acknowledged " + std::to_string(r->matched) + " with " + std::to_string(c.host(2).log.size()) + " durable"); break;
+		}
+	}
+	check(c.leased(1), "1 is leased on 2's answers");
+	// 2 crashes: its pending batch is lost.
+	auto& h = c.host(2);
+	std::erase_if(c.wire, [](const Frame& w) { return w.from == 2 || w.to == 2; });
+	RecoveredState state; state.configuration = config(2, 3); state.hard = h.hard; state.entries = h.log;
+	h.core = std::make_unique<Core>(config(2, 3), std::move(state), Limits{}, lease_timing);
+	h.pending.reset(); h.hold_disk = false; h.retained.clear(); h.received.clear();
+	const auto restarted = c.clock(h);
+	c.step(2, Tick{restarted, h.delay}); c.step(2, Start{h.nonce + 100});
+	check(c.lease(2) == 0, "2 restarts unleased");
+	auto* r = find<PreVoteResponse>(c.core(2).step(Receive{3, PreVoteRequest{c.core(2).term() + 1, 100, c.core(2).term()}, {}, restarted + 500}));
+	check(r && !r->granted, "2 refuses a pre-vote within E of its restart");
+	for (const auto& [at, index] : c.acked) {
+		std::size_t holders = 0;  // durable copies, 1's own the reference
+		for (auto& [id, host] : c.hosts) { holders += host.log.size() >= index && c.host(1).log.size() >= index && host.log[index - 1] == c.host(1).log[index - 1]; }
+		check(holders >= 2, "write " + std::to_string(index) + " is durable on a quorum: " + std::to_string(holders));
+	}
+	c.isolated.clear();
+	c.run_until(c.now + 2000);
+	check(c.leader() == 1 && c.core(1).committed() == c.core(1).last_index() && c.core(2).last_index() == c.core(1).last_index(), "the group writes on: " + c.state(1) + " / " + c.state(2));
+}
+
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::pair<const char*, std::function<void()>> cases[] = {
 		{"grants", grants}, {"drops", drops}, {"staircase", staircase}, {"trailing", trailing}, {"lone", lone},
 		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
 		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
+		{"overlap", overlap}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

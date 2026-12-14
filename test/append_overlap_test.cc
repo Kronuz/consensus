@@ -221,6 +221,11 @@ int main(int argc, char** argv) {
 		(long long)percentile(c.leader_left, 0.5), (unsigned long long)c.lapses, c.leader_left.size());
 	std::printf("follower lease left at a grant: %zu grants, min %lld, p50 %lld ms\n", c.grant_left.size(),
 		(long long)(c.grant_left.empty() ? 0 : *std::min_element(c.grant_left.begin(), c.grant_left.end())), (long long)percentile(c.grant_left, 0.5));
+	for (auto& [id, n] : c.nodes) {
+		const auto& w = *n.worker;
+		std::printf("node %llu: role %d, term %llu, leader %llu, last %llu, committed %llu, applied %llu, busy %d\n", (unsigned long long)id, int(w.role()),
+			(unsigned long long)w.term(), (unsigned long long)w.leader(), (unsigned long long)w.last_index(), (unsigned long long)w.committed(), (unsigned long long)w.applied_index(), int(w.busy()));
+	}
 	check(c.leader() == 1, "node 1 leads throughout");
 	check(leader.applied_index() > 50, "the writes commit: " + std::to_string(leader.applied_index()));
 	check(!c.delays.empty(), "the followers receive appends without entries while writes flow");

@@ -863,7 +863,8 @@ void overlap_crash() {
 	const auto restarted = c.clock(h);
 	c.step(2, Tick{restarted, h.delay}); c.step(2, Start{h.nonce + 100});
 	check(c.lease(2) == 0, "2 restarts unleased");
-	auto* r = find<PreVoteResponse>(c.core(2).step(Receive{3, PreVoteRequest{c.core(2).term() + 1, 100, c.core(2).term()}, {}, restarted + 500}));
+	const auto prevote = c.core(2).step(Receive{3, PreVoteRequest{c.core(2).term() + 1, 100, c.core(2).term()}, {}, restarted + 500});
+	auto* r = find<PreVoteResponse>(prevote);
 	check(r && !r->granted, "2 refuses a pre-vote within E of its restart");
 	for (const auto& [at, index] : c.acked) {
 		std::size_t holders = 0;  // durable copies, 1's own the reference

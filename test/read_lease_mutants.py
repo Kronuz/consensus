@@ -22,7 +22,7 @@ CASES = {
     # A follower anchors a grant at its arrival, not at the answer it echoes.
     "anchor-at-arrival": ("grants", (C, "answer->at + remaining - lease_rounding;", "now_ + remaining - lease_rounding;")),
     # A follower records a duplicate append's later answer, which a grant may then match.
-    "duplicate-recorded": ("grants", (C, "if (seen == lease.newest.end() || request.rpc > seen->second) {", "if (true) {")),
+    "duplicate-recorded": ("grants", (C, "if (seen != lease.newest.end() && request.rpc <= seen->second) { return false; }", "")),
     # A snapshot keepalive anchors with commit 0: its lease covers state below writes it acknowledged.
     "keepalive-commit-zero": ("simulation", (C, "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};", "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording()};")),
     # A deadline a frame's time passed waits for the next one: a transfer aborts late.

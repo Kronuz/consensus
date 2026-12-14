@@ -88,6 +88,10 @@ CASES = {
     "entries-done": ("lease-table", (C, "return present == request.entries.size() && matched == verified && ", "return matched == verified && ")),
     # The lease step (follower): a frame answered only for the durable part of what it verifies is done.
     "partial-done": ("lease-table", (C, "return present == request.entries.size() && matched == verified && ", "return present == request.entries.size() && ")),
+    # The lease step (follower): a heartbeat below the base gets no refusal at arrival.
+    "base-refusal-late": ("lease-table", (C, "if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}); }", "")),
+    # The lease step (follower): a heartbeat past the log or of another previous term gets no refusal at arrival.
+    "refusal-late": ("lease-table", (C, "if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, request.previous > last_index() ? last_index() + 1 : request.previous, request.read_probe}); }", "")),
     # Covers: a later append with a lower commit replaces the held one's.
     "cover-commit": ("lease-table", (C, "\t\t\t\tl->commit >= h->commit && (!h->read_probe", "\t\t\t\t(!h->read_probe")),
     # Covers: a later append without the held one's read probe replaces it.

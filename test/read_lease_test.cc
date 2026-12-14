@@ -953,6 +953,18 @@ void lease_table() {
 		check(!v.done && !v.answer, "own batch: an append whose previous term differs is not answered, and held: " + acked(v));
 	}
 	{
+		// Below the base: 1..2 are compacted into it.
+		RecoveredState state; state.hard = HardState{1, std::nullopt, 2}; state.base_index = state.applied_index = 2; state.base_term = 1;
+		Solo s(1, 3, std::move(state));
+		s.step(Tick{0, 1500}); s.step(Start{11});
+		s.core->step(Receive{2, append(1, 2, 2, {entry(3, "c")}), {}, 100});
+		check(s.core->busy() && s.core->last_index() == 3, "own batch, base 2: entry 3 persists (f 3, D 2)");
+		auto v = lease(s, append(2, 1, 1), 110);
+		check(!v.done && acked(v) == "a refusal" && v.answer->compacted, "own batch: a heartbeat below the base is refused at once with the base, and held: " + acked(v));
+		v = lease(s, append(3, 1, 1, {entry(2, "b")}), 120);
+		check(!v.done && !v.answer, "own batch: an append below the base is not answered, and held: " + acked(v));
+	}
+	{
 		auto s = durable();
 		s.core->step(Receive{2, append(2, 2, 2), {}, 200});
 		check(s.core->busy() && s.core->last_index() == 2, "commit: commit 2 persists, the log unchanged (D 2)");

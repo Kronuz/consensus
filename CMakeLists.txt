@@ -56,6 +56,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_${t} COMMAND consensus_${t}_test)
 		set_tests_properties(consensus_${t} PROPERTIES TIMEOUT 30)
 	endforeach()
+	# Both followers take checkpoints while the writes flow (read-lease.md, "The lease step").
+	add_test(NAME consensus_append_overlap_checkpoint COMMAND consensus_append_overlap_test 300 600 checkpoint)
+	set_tests_properties(consensus_append_overlap_checkpoint PROPERTIES TIMEOUT 120)
 	# Sanitized and beside the shared-journal tests on two CPUs, the simulation needs more.
 	set_tests_properties(consensus_simulation PROPERTIES TIMEOUT 300)
 	target_sources(consensus_simulation_test PRIVATE test/driver_simulation.cc)  # the same oracles through the Driver

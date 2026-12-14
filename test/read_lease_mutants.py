@@ -29,8 +29,10 @@ CASES = {
     "deadline-after-frame": ("abort", (C, "const auto driven = held_ ? driven_ : now_;", "const auto driven = now_;")),
     # A restarted voter's guard does not run from its Start.
     "start-guard-dropped": ("guards", (C, "\t\tif (held_) { leader_contact_ = now_; }\n", "")),
-    # A frame steps at the clock of the last Tick, not at its receipt.
-    "frame-at-stale-tick": ("guards", (C, "\t\tnow_ = std::max(now_, receive.at);\n", "")),
+    # A frame's lease step runs at the clock of the last Tick, not at its receipt.
+    "frame-at-stale-tick": ("guards", (C, "\t\t\tnow_ = std::max(now_, receive.at);\n", "")),
+    # A frame's full step runs at the clock of the last Tick, not at its receipt.
+    "step-at-stale-tick": ("guards", (C, "\t\tif (held_) { now_ = std::max(now_, receive.at); }", "\t\t")),
     # A Tick earlier than a frame stepped since is dropped: the leader stops heartbeating.
     "earlier-tick-dropped": ("guards", (C, "if ((!held_ && tick.now < now_) ||", "if ((tick.now < now_) ||")),
     # A leader that leaves leadership keeps no guard.
@@ -62,8 +64,6 @@ CASES = {
     "void-credits-early": ("unconfirmed", (C, "\t\tif (!flight.recorded) { return; }\n", "\t\tif (!flight.recorded && !transfer_) { return; }\n")),
     # A restarted lone voter elects itself at once (X5), inside its start guard.
     "lone-unguarded": ("lone-restart", (C, "\t\t\t\tif (held_ && hard_.term && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }\n", "")),
-    # The Worker steps its held appends at the Core's last clock, not at their receipt.
-    "held-unstamped": ("worker:--lease-held", (W, "Event event = std::move(held_.front()); held_.erase(held_.begin());", "held_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
     # Without leases a frame's time still moves the clock.
     "stamped-without-lease": ("at-zero", (C, "if (held_) { now_ = std::max(now_, receive.at); }", "now_ = std::max(now_, receive.at);")),
     # The lease step (A2): a follower acknowledges the appended, not the durable, log while it persists.
@@ -92,13 +92,18 @@ CASES = {
     "base-refusal-late": ("lease-table", (C, "if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}); }", "")),
     # The lease step (follower): a heartbeat past the log or of another previous term gets no refusal at arrival.
     "refusal-late": ("lease-table", (C, "if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, request.previous > last_index() ? last_index() + 1 : request.previous, request.read_probe}); }", "")),
-    # Covers: a later append with a lower commit replaces the held one's.
-    "cover-commit": ("lease-table", (C, "\t\t\t\tl->commit >= h->commit && (!h->read_probe", "\t\t\t\t(!h->read_probe")),
-    # Covers: a later append without the held one's read probe replaces it.
-    "cover-probe": ("lease-table", (C, "\t\t\t\tl->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);", "\t\t\t\tl->commit >= h->commit;")),
-    # Covers: no answer replaces a held one: a resend's answer holds its link.
+    # The lease step (follower): a frame below the base without entries is held, not done: at a
+    # compacted follower a keepalive holds its link, or displaces a held flight.
+    "compacted-keepalive-held": ("lease-table", (C, "\t\t\treturn request.entries.empty();\n", "\t\t\treturn false;\n")),
+    # Replaces: only a covering append replaces a held one: the next flight waits out a checkpoint.
+    "append-replaces-covering": ("worker:--lease-slot", (C, "\t\t\treturn l && l->term == h->term;\n",
+        "\t\t\treturn l && l->term == h->term && l->previous <= h->previous && l->previous + l->entries.size() >= h->previous + h->entries.size() &&\n"
+        "\t\t\t\tl->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);\n")),
+    # Replaces: an append of another term replaces the held one.
+    "append-replaces-any-term": ("lease-table", (C, "\t\t\treturn l && l->term == h->term;\n", "\t\t\treturn l;\n")),
+    # Replaces: no answer replaces a held one: a resend's answer holds its link.
     "answer-cover-off": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return false;")),
-    # Covers: any answer replaces a held one, acknowledging less or failing.
+    # Replaces: any answer replaces a held one, acknowledging less or failing.
     "answer-cover-any": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return h && l;")),
     # A persisting leader asks for no Tick.
     "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
@@ -121,10 +126,10 @@ CASES = {
     # An application owed while a maintenance operation is out waits for it: no Tick, no send.
     "application-waits-maintenance": ("worker:--lease-slot", (W, "bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }",
                                                               "bool steps_application() const noexcept { return false; }")),
-    # A held frame never gives way: a later one that covers it holds its link.
-    "held-uncovered": ("worker:--lease-cover", (W, "else if (Core::covers(receive.message, slot->message))", "else if (false)")),
-    # Any later frame replaces the held one, covering it or not.
-    "held-any": ("worker:--lease-cover", (W, "else if (Core::covers(receive.message, slot->message))", "else if (true)")),
+    # A held frame never gives way: a later append of its term holds its link.
+    "held-uncovered": ("worker:--lease-cover", (W, "else if (Core::replaces(receive.message, slot->message))", "else if (false)")),
+    # Any later frame replaces the held one, of another term or kind.
+    "held-any": ("worker:--lease-cover", (W, "else if (Core::replaces(receive.message, slot->message))", "else if (true)")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

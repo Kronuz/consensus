@@ -367,16 +367,14 @@ public:
 		catch (const std::exception& error) { fence(error.what(), result.actions); }
 		return result;
 	}
-	// Read leases: `later`, from the sender of a frame the host holds, does everything the held one's
-	// step would, so it takes the held one's place (read-lease.md, "The lease step"). An append in the
-	// held one's term checking the log at or below its `previous` (log matching: a match there is a
-	// match below), with its entries, a commit as high, and its read probe; or, both successes in one
-	// term, an answer acknowledging as much and the held one's read probe.
-	static bool covers(const Message& later, const Message& held) {
+	// Read leases: `later`, from the sender of a frame the host holds, takes the held one's place
+	// (read-lease.md, "The lease step"): an append of the held append's term, covering it or not (the
+	// held one, never stepped whole, is a message lost, resent after rpc_timeout); or, both successes
+	// in one term, an answer acknowledging as much and the held one's read probe.
+	static bool replaces(const Message& later, const Message& held) {
 		if (auto h = std::get_if<AppendRequest>(&held)) {
 			auto l = std::get_if<AppendRequest>(&later);
-			return l && l->term == h->term && l->previous <= h->previous && l->previous + l->entries.size() >= h->previous + h->entries.size() &&
-				l->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);
+			return l && l->term == h->term;
 		}
 		auto h = std::get_if<AppendResponse>(&held), l = std::get_if<AppendResponse>(&later);
 		return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);
@@ -1379,9 +1377,9 @@ private:
 	// Read leases: a follower's lease step of its leader's append in a durable term (read-lease.md,
 	// "The lease step"): the contact and the grant, and the rpc's first answer capped at the durable
 	// log. A refusal answers only an append without entries: an earlier one still waiting for its
-	// step may extend the log it checks. True when its step would add nothing: every entry present,
-	// no commit to learn, a witness's truncation bound kept (only a witness reads it), and the answer
-	// whole.
+	// step may extend the log it checks. True when its step would add nothing: below the base, the
+	// refusal alone (the base only rises); else every entry present, no commit to learn, a witness's
+	// truncation bound kept (only a witness reads it), and the answer whole.
 	bool lease_append(NodeId source, const AppendRequest& request, Actions& output) {
 		if (role_ != Role::Follower || source != leader_ || request.term != hard_.term || hard_.term != durable_.term) { return false; }
 		follower(source, output); leader_contact_ = now_;
@@ -1392,7 +1390,7 @@ private:
 		};
 		if (base_index_ && (request.previous < base_index_ || (request.previous == base_index_ && request.previous_term != base_term_))) {
 			if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, base_index_ + 1, request.read_probe, LogBoundary{base_index_, base_term_}}); }
-			return false;
+			return request.entries.empty();
 		}
 		if (request.previous > last_index() || log_term(request.previous) != request.previous_term) {
 			if (request.entries.empty()) { answer(AppendResponse{hard_.term, request.rpc, false, 0, request.previous > last_index() ? last_index() + 1 : request.previous, request.read_probe}); }

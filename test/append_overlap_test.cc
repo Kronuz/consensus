@@ -32,10 +32,13 @@
 //   - a follower's lease left after every grant it steps > 0;
 //   - one leader leads throughout, holds its lease within a bound of its election, takes writes
 //     steadily, and every write it takes commits and applies at every node once the writes stop.
+// With `checkpoint`, each follower also takes two local checkpoints while the writes flow, the
+// first from a log based at 0, the second from a compacted one, and the window runs on 10 s past
+// the last: a checkpoint's seconds age no lease either, and neither does a compacted log.
 // It prints the answer delays, the leader's and the followers' lease left, the frames a follower
 // refused, and the persist count; with `trace`, the first `trace` ms measured event by event (sends,
 // refusals and when their frame is taken, storage operations, applications, the leader's lapses).
-//   usage: append_overlap_test [min max [trace]]   (ms; default 300 600, no trace)
+//   usage: append_overlap_test [min max [trace]] [checkpoint]   (ms; default 300 600, no trace)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
 
@@ -46,9 +49,11 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -229,6 +234,8 @@ template <class T> T percentile(std::vector<T> values, double p) {
 }  // namespace
 
 int main(int argc, char** argv) {
+	const bool checkpointing = argc > 1 && std::string_view(argv[argc - 1]) == "checkpoint";
+	if (checkpointing) { --argc; }
 	const std::uint64_t persist_min = argc > 2 ? std::strtoull(argv[1], nullptr, 10) : 300, persist_max = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 600;
 	const std::uint64_t trace = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 0;
 	Cluster c(persist_min, persist_max);
@@ -258,7 +265,38 @@ int main(int argc, char** argv) {
 	// a maintenance operation as slow as a persist: eight of the slowest and a second bound the wait.
 	const auto start = c.now, earliest = start + 2000, latest = earliest + 8 * persist_max + 1000;
 	std::uint64_t settle = 0, written = 0, waiting = 0, changes = 0;
-	while (!settle || c.now < settle + 10000) {
+	// With `checkpoint`: each follower's checkpoints, one at a time, each through its applied index
+	// once it applied two past its base. A checkpoint's dozen storage operations may each wait out a
+	// persist: twenty of the slowest bound each.
+	struct Checkpoints { unsigned taken = 0; std::optional<CheckpointId> id; Index base = 0; std::uint64_t from = 0; };
+	std::map<NodeId, Checkpoints> checkpoints;
+	std::uint64_t compacted = 0;  // when every follower took both
+	const auto checkpoint_bound = 2 * 20 * persist_max;
+	const auto window_end = [&] { return !checkpointing ? settle + 10000 : compacted ? std::max(settle, compacted) + 10000 : settle + checkpoint_bound; };
+	const auto checkpoint = [&] {
+		for (auto& [id, n] : c.nodes) {
+			auto& w = *n.worker;
+			auto& k = checkpoints[id];
+			if (id == elected || k.taken == 2 || !w.ready()) { continue; }
+			if (k.id) {
+				if (w.checkpoint_active(*k.id)) { continue; }
+				check(w.base_index() > k.base, "node " + std::to_string(id) + "'s checkpoint " + std::to_string(k.taken + 1) + " compacts its log: base " + std::to_string(w.base_index()));
+				std::printf("node %llu checkpoint %u: base %llu, %llu-%llu ms into the window\n", (unsigned long long)id, k.taken + 1, (unsigned long long)w.base_index(),
+					(unsigned long long)(k.from - settle), (unsigned long long)(c.now - settle));
+				k.id.reset(); ++k.taken;
+				if (k.taken == 2 && std::all_of(c.nodes.begin(), c.nodes.end(), [&](const auto& m) { return m.first == elected || checkpoints[m.first].taken == 2; })) { compacted = c.now; }
+				continue;
+			}
+			const auto through = w.applied_index();
+			if (through < w.base_index() + 2 || !w.term_at(through)) { continue; }
+			if (auto reserved = w.reserve_checkpoint(1024)) {
+				w.attach_capture(*reserved, {900000 + 10 * id + k.taken, through, *w.term_at(through), w.epoch()});
+				w.offer_application_chunk(*reserved, "", true);
+				k.id = reserved; k.base = w.base_index(); k.from = c.now;
+			}
+		}
+	};
+	while (!settle || c.now < window_end()) {
 		if (c.now % 20 == 0) { ++waiting; }
 		if (auto id = c.leader()) {
 			while (waiting && c.node(id).worker->try_submit(Propose{c.request + 1, "w" + std::to_string(c.request + 1)}) == SubmitResult::Accepted) { ++c.request; ++written; --waiting; }
@@ -267,10 +305,11 @@ int main(int argc, char** argv) {
 		if (const auto& w = *c.node(elected).worker; !settle && c.now >= earliest && (w.lease_until(w.applied_index()) > c.now || c.now >= latest)) { settle = c.now; }
 		c.measuring = settle != 0;
 		c.tracing = c.measuring && c.now < settle + trace;
+		if (checkpointing && c.measuring) { checkpoint(); }
 		c.pass();
 		changes += c.leader() != elected;
 	}
-	const auto end = settle + 10000;
+	const auto end = c.now;
 	// The writes taken drain: every one commits and applies everywhere. Each of a write's four
 	// storage stages (the leader's entry, a follower's, the leader's commit, a follower's) may first
 	// wait out a maintenance operation as slow as a persist: eight of the slowest and a second.
@@ -295,6 +334,9 @@ int main(int argc, char** argv) {
 		const auto& w = *n.worker;
 		std::printf("node %llu: role %d, term %llu, leader %llu, last %llu, committed %llu, applied %llu, busy %d\n", (unsigned long long)id, int(w.role()),
 			(unsigned long long)w.term(), (unsigned long long)w.leader(), (unsigned long long)w.last_index(), (unsigned long long)w.committed(), (unsigned long long)w.applied_index(), int(w.busy()));
+	}
+	if (checkpointing) {
+		check(compacted != 0, "each follower takes two checkpoints within " + std::to_string(checkpoint_bound) + " ms of the window's start");
 	}
 	check(changes == 0 && c.leader() == elected, "node " + std::to_string(elected) + " leads throughout: " + std::to_string(changes) + " passes under another");
 	check(settle < latest, "node " + std::to_string(elected) + " holds its lease within eight of the slowest storage operations and 3 s of its election: at " + std::to_string(settle - start) + " ms");

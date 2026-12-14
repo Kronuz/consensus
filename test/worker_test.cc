@@ -1020,8 +1020,8 @@ struct SnapshotFixture {
 	static FixedConfiguration fixed() { auto result = configuration(); result.voters = {1, 2, 3}; return result; }
 	static kronuz::journal::AdmissionLimits quota() { return {{512 * 1024, 4096}, {16 * 1024, 3}, {128 * 1024, 4}, 8, 3}; }
 	Directory directory; std::shared_ptr<FaultIO> owned_io; FaultIO& io; Worker worker; bool unexpected_install = false; std::string application_state;
-	explicit SnapshotFixture(std::string name, std::optional<SnapshotLimits> snapshots = SnapshotLimits{7, 100000}, kronuz::journal::AdmissionLimits capacity = quota(), bool start = true, bool async = false)
-		: directory(std::move(name)), owned_io(std::make_shared<FaultIO>(directory.path)), io(*owned_io), worker(owned_io, fixed(), capacity, limits(), compact, {4, 1, false, async}, snapshots) {
+	explicit SnapshotFixture(std::string name, std::optional<SnapshotLimits> snapshots = SnapshotLimits{7, 100000}, kronuz::journal::AdmissionLimits capacity = quota(), bool start = true, bool async = false, const Timing& timing = compact)
+		: directory(std::move(name)), owned_io(std::make_shared<FaultIO>(directory.path)), io(*owned_io), worker(owned_io, fixed(), capacity, limits(), timing, {4, 1, false, async}, snapshots) {
 		kronuz::journal::Identity identity{}; identity[0] = 'S'; worker.create(identity);
 		for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); } }
 		if (start) { worker.try_submit(Start{}); drain(); }
@@ -2519,9 +2519,10 @@ void follower_batch_lease_guard(bool batch) {
 	check(granted && !*granted, mode + ": the append stamped 500 guards a pre-vote stamped 550: " + (granted ? (*granted ? "granted" : "refused") : "unanswered"));
 }
 
-// Read leases without follower batching: a held append gives way to a later one from its leader that
-// covers it (log check at or below its previous, its entries, a commit as high), so the link reads on;
-// one that does not cover it waits with the host (docs/mechanisms/read-lease.md, "The lease step").
+// Read leases without follower batching: a held append gives way to any later append of its term
+// from its leader, covering it or not (the held one, never stepped whole, is a message lost, resent
+// after rpc_timeout), so the link reads on; a frame of another term or kind waits with the host
+// (docs/mechanisms/read-lease.md, "The lease step").
 void lease_cover() {
 	SnapshotFixture::Directory directory("lease-cover");
 	auto io = std::make_shared<FaultIO>(directory.path);
@@ -2531,10 +2532,13 @@ void lease_cover() {
 	for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); } }
 	worker.try_submit(Start{});
 	std::map<Token, Index> answered;  // rpc -> the highest index a success acknowledged
+	std::set<Token> refused;  // rpcs answered with a refusal
 	auto drain = [&] {
 		for (const auto& action : worker.take_actions()) {
 			if (auto send = std::get_if<Send>(&action)) {
-				if (auto r = std::get_if<AppendResponse>(&send->message); r && r->success) { answered[r->rpc] = std::max(answered[r->rpc], r->matched); }
+				if (auto r = std::get_if<AppendResponse>(&send->message)) {
+					if (r->success) { answered[r->rpc] = std::max(answered[r->rpc], r->matched); } else { refused.insert(r->rpc); }
+				}
 			}
 			if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); }
 		}
@@ -2547,17 +2551,28 @@ void lease_cover() {
 	settle();
 	check(!worker.busy() && answered[41] == 1, "cover: entry 1 and term 1 are durable");
 	check(submit(Receive{2, AppendRequest{1, 42, 1, 1, 1, 0, {entry(2, "b")}}, {}, 200}) == SubmitResult::Accepted && worker.busy(), "cover: entry 2 persists");
-	Receive beat{2, AppendRequest{1, 43, 2, 1, 2, 0, {}}, {}, 210};  // commit 2 to learn
-	check(submit(beat) == SubmitResult::Accepted, "cover: a heartbeat with a commit to learn is held");
-	Receive next{2, AppendRequest{1, 44, 2, 1, 2, 0, {entry(3, "c")}}, {}, 220};
-	check(submit(next) == SubmitResult::Accepted, "cover: the next append, which covers it, takes its place");
-	Receive gap{2, AppendRequest{1, 45, 3, 1, 2, 0, {entry(4, "d")}}, {}, 230};
-	check(submit(gap) == SubmitResult::Busy, "cover: one past it, which does not cover it, waits with the host");
+	check(submit(Receive{2, AppendRequest{1, 43, 2, 1, 2, 0, {}}, {}, 210}) == SubmitResult::Accepted, "cover: a heartbeat with commit 2 to learn is held");
+	check(submit(Receive{2, AppendRequest{1, 44, 2, 1, 2, 0, {entry(3, "c")}}, {}, 220}) == SubmitResult::Accepted, "cover: the next append, which covers it, takes its place");
+	check(submit(Receive{2, AppendRequest{2, 45, 2, 1, 2, 0, {}}, {}, 225}) == SubmitResult::Busy, "cover: an append of another term from its sender waits with the host");
+	check(submit(Receive{2, TimeoutNow{1, 2, 7}, {}, 226}) == SubmitResult::Busy, "cover: a TimeoutNow from its sender waits with the host");
 	check(answered[43] == 1 && answered[44] == 1, "cover: both were answered at arrival for the durable 1: " + std::to_string(answered[43]) + ", " + std::to_string(answered[44]));
 	settle();
 	check(!worker.busy() && worker.last_index() == 3 && answered[44] == 3 && answered[43] == 1,
 		"cover: the covering append steps whole, the heartbeat it replaced never: last " + std::to_string(worker.last_index()) + ", answers " + std::to_string(answered[44]) + ", " + std::to_string(answered[43]));
-	check(worker.committed() == 2, "cover: the commit the heartbeat taught is learned from its cover: " + std::to_string(worker.committed()));
+	check(worker.committed() == 2, "cover: the commit the heartbeat taught is learned from its replacement: " + std::to_string(worker.committed()));
+	// A later append that does not cover the held one replaces it too: the held one is lost.
+	check(submit(Receive{2, AppendRequest{1, 46, 3, 1, 2, 0, {entry(4, "d")}}, {}, 300}) == SubmitResult::Accepted && worker.busy(), "replace: entry 4 persists");
+	check(submit(Receive{2, AppendRequest{1, 47, 4, 1, 3, 0, {}}, {}, 310}) == SubmitResult::Accepted && answered[47] == 3, "replace: a heartbeat with commit 3 to learn is answered 3 and held: " + std::to_string(answered[47]));
+	check(submit(Receive{2, AppendRequest{1, 48, 5, 1, 2, 0, {entry(6, "f")}}, {}, 320}) == SubmitResult::Accepted && !answered.count(48) && !refused.count(48),
+		"replace: an append past it, covering nothing and teaching less, takes its place unanswered");
+	check(submit(Receive{2, AppendRequest{2, 49, 4, 1, 3, 0, {}}, {}, 325}) == SubmitResult::Busy, "replace: an append of another term still waits with the host");
+	settle();
+	check(!worker.busy() && worker.last_index() == 4 && answered[46] == 4 && refused.count(48) && answered[47] == 3 && worker.committed() == 2,
+		"replace: entry 4 is durable, the replacement steps whole and is refused past the log, the heartbeat it replaced never steps: last " + std::to_string(worker.last_index()) +
+		", committed " + std::to_string(worker.committed()));
+	check(submit(Receive{2, AppendRequest{1, 50, 4, 1, 3, 0, {}}, {}, 330}) == SubmitResult::Accepted, "replace: the leader's resend is taken");
+	settle();
+	check(worker.committed() == 3 && answered[50] == 4, "replace: the resend teaches commit 3: " + std::to_string(worker.committed()));
 }
 
 // A Worker on faultfs whose storage operations the test finishes, or holds while `hold`.
@@ -2633,10 +2648,12 @@ struct SlotNode {
 
 // Read leases: the Worker's one rule by value (docs/mechanisms/read-lease.md, "The lease step").
 // A frame it cannot step now has its lease part stepped at once; a done one is Accepted; any other
-// takes its sender's slot, replaces the frame it covers there, or waits with the host. The slot
-// holds while the Worker waits on its own storage with the Core idle, not only while the Core
-// persists; a later frame of a held one's link waits behind it; a held frame waits while the
-// Worker's output does, and steps whole once the Worker can; a leader holds answers the same way.
+// takes its sender's slot, replaces the frame there (an append of its term, an answer covering it),
+// or waits with the host. The slot holds while the Worker waits on its own storage with the Core
+// idle, while a checkpoint prepares or holds the Core with its capture, not only while the Core
+// persists; only a done frame passes a held one on its link; a held frame waits while the Worker's
+// output does, and steps whole once the Worker can; a leader holds answers the same way; a
+// compacted follower's keepalive is done.
 void lease_slot() {
 	const Timing lease{20, 40, 100, 200, 60000, false, 10000};
 	const auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
@@ -2652,15 +2669,20 @@ void lease_slot() {
 		check(a.submit(2, AppendRequest{1, 51, 1, 1, 1, 0, {entry(2, "b")}}, 210) == SubmitResult::Accepted && a.last(51) == "1", "slot, storage: an append adding 2 is answered 1 and held: " + a.last(51));
 		check(!a.worker.busy() && a.worker.last_index() == 1, "slot, storage: the held append waits while the Worker does");
 		check(a.submit(2, AppendRequest{1, 52, 0, 0, 0, 0, {}}, 220) == SubmitResult::Accepted && a.last(52) == "0", "slot, storage: a keepalive behind it is answered and done: " + a.last(52));
-		check(a.submit(2, AppendRequest{1, 53, 2, 1, 1, 0, {entry(3, "c")}}, 230) == SubmitResult::Busy && a.last(53) == "none", "slot, storage: an append past it, covering nothing, waits with the host unanswered: " + a.last(53));
+		check(a.submit(2, AppendRequest{1, 53, 2, 1, 1, 0, {entry(3, "c")}}, 230) == SubmitResult::Accepted && a.last(53) == "none",
+			"slot, storage: an append past it, covering nothing, takes its place unanswered (past the log): " + a.last(53));
+		check(a.submit(2, TimeoutNow{1, 1, 9}, 235) == SubmitResult::Busy, "slot, storage: a TimeoutNow from the held one's sender waits with the host");
 		check(a.submit(3, PreVoteRequest{2, 5, 1}, 240) == SubmitResult::Accepted && !a.granted, "slot, storage: another sender's pre-vote takes its own slot");
 		a.hold = false;
-		for (unsigned t = 0; t < 200 && (a.last(51) != "2" || !a.granted); ++t) { a.turn(); }
-		check(a.last(51) == "2" && a.worker.last_index() == 2, "slot, storage: the held append steps whole once the operation ends: " + a.last(51));
+		for (unsigned t = 0; t < 200 && (a.last(53) == "none" || !a.granted); ++t) { a.turn(); }
+		check(a.last(53) == "a refusal" && a.last(51) == "1" && a.answered[51].size() == 1 && a.worker.last_index() == 1,
+			"slot, storage: once the operation ends the replacement steps whole, refused past the log; the append it replaced never steps: " + a.last(53) + ", " + a.last(51));
 		check(a.granted && !*a.granted, "slot, storage: the held pre-vote steps, refused by the vote guard");
-		check(a.submit(2, AppendRequest{1, 53, 2, 1, 1, 0, {entry(3, "c")}}, 250) == SubmitResult::Accepted, "slot, storage: the append that waited is taken then");
+		check(a.submit(2, AppendRequest{1, 54, 1, 1, 1, 0, {entry(2, "b")}}, 250) == SubmitResult::Accepted, "slot, storage: the leader's resend of 2 is taken");
 		a.settle();
-		check(a.last(53) == "3" && a.worker.last_index() == 3, "slot, storage: entry 3 is durable: " + a.last(53));
+		check(a.submit(2, AppendRequest{1, 55, 2, 1, 1, 0, {entry(3, "c")}}, 260) == SubmitResult::Accepted, "slot, storage: and its resend of 3");
+		a.settle();
+		check(a.last(54) == "2" && a.last(55) == "3" && a.worker.last_index() == 3, "slot, storage: entries 2 and 3 are durable: " + a.last(54) + ", " + a.last(55));
 	}
 	{
 		SlotNode b("lease-slot-batch", 1048576, lease);
@@ -2673,18 +2695,18 @@ void lease_slot() {
 		check(b.submit(2, AppendRequest{1, 43, 2, 1, 1, 0, {}}, 210) == SubmitResult::Accepted && b.last(43) == "1", "slot, own batch: a heartbeat verifying 2, past D, is answered 1 and held: " + b.last(43));
 		check(b.submit(2, AppendRequest{1, 44, 1, 1, 2, 0, {entry(2, "b")}}, 220) == SubmitResult::Accepted && b.last(44) == "1", "slot, own batch: a resend of 2 with commit 2 covers it, answered 1: " + b.last(44));
 		check(b.submit(2, AppendRequest{1, 45, 0, 0, 0, 0, {}}, 230) == SubmitResult::Accepted && b.last(45) == "0", "slot, own batch: a keepalive is answered and done: " + b.last(45));
-		check(b.submit(2, AppendRequest{1, 46, 2, 1, 2, 0, {entry(3, "c")}}, 240) == SubmitResult::Busy && b.last(46) == "1", "slot, own batch: an append adding 3, covering nothing, is answered 1 and waits with the host: " + b.last(46));
+		check(b.submit(2, AppendRequest{1, 46, 2, 1, 2, 0, {entry(3, "c")}}, 240) == SubmitResult::Accepted && b.last(46) == "1",
+			"slot, own batch: an append adding 3, covering nothing, is answered 1 and takes the resend's place: " + b.last(46));
 		kronuz::journal::drive_synchronously(*b.job); b.job.reset();
 		b.worker.run_one({100, 100}); b.worker.run_one({100, 100});  // the persist's end, then its completion: output the host has not taken
-		check(!b.worker.runnable(), "slot, own batch: the held resend waits while the Worker's output waits for its host");
+		check(!b.worker.runnable(), "slot, own batch: the held append waits while the Worker's output waits for its host");
 		b.drain();
 		check(b.worker.runnable(), "slot, own batch: then it is the Worker's work");
 		b.settle();
-		check(b.last(42) == "2" && b.last(44) == "2" && b.answered[43].size() == 1, "slot, own batch: 2's whole answer after its persist, the resend stepped whole, the heartbeat it replaced never: " + b.last(42) + ", " + b.last(44) + ", " + std::to_string(b.answered[43].size()));
-		check(b.worker.committed() == 2, "slot, own batch: the resend's commit is learned: " + std::to_string(b.worker.committed()));
-		check(b.submit(2, AppendRequest{1, 46, 2, 1, 2, 0, {entry(3, "c")}}, 250) == SubmitResult::Accepted, "slot, own batch: the append that waited is taken then");
-		b.settle();
-		check(b.last(46) == "3", "slot: entry 3 is durable: " + b.last(46));
+		check(b.last(42) == "2" && b.last(46) == "3" && b.answered[44].size() == 1 && b.answered[43].size() == 1,
+			"slot, own batch: 2's whole answer after its persist, the append holding the slot stepped whole, the resend and heartbeat it replaced never: " + b.last(42) + ", " +
+			b.last(46) + ", " + std::to_string(b.answered[44].size()) + ", " + std::to_string(b.answered[43].size()));
+		check(b.worker.committed() == 2 && b.worker.last_index() == 3, "slot, own batch: entry 3 is durable and commit 2 learned: " + std::to_string(b.worker.committed()));
 		b.hold = true;
 		check(b.submit(2, AppendRequest{1, 47, 3, 1, 3, 0, {}}, 300) == SubmitResult::Accepted && b.last(47) == "3", "slot, commit: a heartbeat teaching commit 3 is stepped, answered 3: " + b.last(47));
 		b.turn();
@@ -2695,13 +2717,16 @@ void lease_slot() {
 		b.worker.run_one({100, 100}); b.worker.run_one({100, 100}); b.drain();
 		b.worker.run_one({100, 100}); b.drain();  // the application the commit allowed
 		check(!b.worker.busy() && b.worker.last_index() == 3 && b.worker.runnable(), "slot, link: the Worker is idle, 4 still held");
-		check(b.submit(2, AppendRequest{1, 50, 4, 1, 3, 0, {entry(5, "e")}}, 330) == SubmitResult::Busy && b.last(50) == "none", "slot, link: an append past the held one waits behind it, unanswered: " + b.last(50));
+		check(b.submit(2, TimeoutNow{1, 3, 9}, 325) == SubmitResult::Busy, "slot, link: a TimeoutNow waits behind the held append with the host");
+		check(b.submit(2, AppendRequest{1, 50, 3, 1, 3, 0, {entry(4, "d")}}, 330) == SubmitResult::Accepted && b.last(50) == "3",
+			"slot, link: a resend of 4 does not pass the held one: it takes its place, answered 3 at arrival: " + b.last(50));
 		check(b.submit(2, AppendRequest{1, 51, 0, 0, 0, 0, {}}, 340) == SubmitResult::Accepted && b.last(51) == "0", "slot, link: a keepalive passes it, answered and done: " + b.last(51));
 		b.settle();
-		check(b.last(49) == "4" && b.answered[48].size() == 1, "slot, commit: the held append steps whole, the done one never again: " + b.last(49) + ", " + std::to_string(b.answered[48].size()));
-		check(b.submit(2, AppendRequest{1, 50, 4, 1, 3, 0, {entry(5, "e")}}, 350) == SubmitResult::Accepted, "slot, link: the append that waited is taken then");
+		check(b.last(50) == "4" && b.answered[49].size() == 1 && b.answered[48].size() == 1, "slot, commit: the held resend steps whole, the append it replaced and the done one never again: " +
+			b.last(50) + ", " + std::to_string(b.answered[49].size()) + ", " + std::to_string(b.answered[48].size()));
+		check(b.submit(2, AppendRequest{1, 52, 4, 1, 3, 0, {entry(5, "e")}}, 350) == SubmitResult::Accepted, "slot, link: the next append is taken");
 		b.settle();
-		check(b.last(50) == "5", "slot: entry 5 is durable: " + b.last(50));
+		check(b.last(52) == "5", "slot: entry 5 is durable: " + b.last(52));
 	}
 	{
 		SlotNode l("lease-slot-leader", 1048576, lease);
@@ -2777,12 +2802,133 @@ void lease_slot() {
 		m.settle();
 		check(!m.job && m.worker.applied_index() == m.worker.committed(), "slot, maintenance: the operation ends and nothing is owed");
 	}
+	{
+		// A checkpoint preparing, its operations between turns and the Core idle: a resend held while
+		// its original persisted is redundant once the original completes, and stays held. The next
+		// flight takes its place and a keepalive behind it is answered, both at once.
+		SlotNode p("lease-slot-checkpoint", 16, lease);
+		check(p.submit(2, AppendRequest{1, 41, 0, 0, 1, 0, {entry(1, "a")}}, 100) == SubmitResult::Accepted, "slot, checkpoint: entry 1 and commit 1 are taken");
+		p.settle();
+		check(!p.worker.busy() && p.worker.committed() == 1 && p.worker.applied_index() == 1, "slot, checkpoint: entry 1 is durable, committed and applied");
+		p.hold = true;
+		check(p.submit(2, AppendRequest{1, 42, 1, 1, 1, 0, {entry(2, "b")}}, 200) == SubmitResult::Accepted && p.last(42) == "1", "slot, checkpoint: entry 2 is stepped, answered 1 at once: " + p.last(42));
+		p.turn();
+		check(p.worker.busy() && p.job, "slot, checkpoint: entry 2 persists (D 1)");
+		check(p.submit(2, AppendRequest{1, 43, 1, 1, 1, 0, {entry(2, "b")}}, 210) == SubmitResult::Accepted && p.last(43) == "1", "slot, checkpoint: a resend of 2 is answered 1 and held: " + p.last(43));
+		auto id = p.worker.reserve_checkpoint(16);
+		check(bool(id), "slot, checkpoint: a checkpoint through 1 reserves its replacement");
+		if (!id) { return; }
+		p.worker.attach_capture(*id, {9001, 1, 1, p.worker.epoch()}); p.worker.offer_application_chunk(*id, "image", true);
+		kronuz::journal::drive_synchronously(*p.job); p.job.reset();  // entry 2's persist ends
+		for (unsigned t = 0; t < 16 && !(p.job && p.last(42) == "2"); ++t) { p.turn(); }
+		check(p.job && !p.worker.busy() && p.worker.checkpoint_active(*id) && p.last(42) == "2" && p.answered[43].size() == 1,
+			"slot, checkpoint: entry 2's whole answer went, a checkpoint operation is outstanding with the Core idle, the redundant resend still held: " + p.last(42));
+		const bool flight = p.submit(2, AppendRequest{1, 44, 2, 1, 1, 0, {entry(3, "c")}}, 300) == SubmitResult::Accepted;
+		check(flight && p.last(44) == "2", "slot, checkpoint: the next flight is answered 2 at once and takes the resend's place: " + p.last(44));
+		const bool keepalive = flight && p.submit(2, AppendRequest{1, 45, 0, 0, 0, 0, {}}, 310) == SubmitResult::Accepted;
+		check(keepalive && p.last(45) == "0", "slot, checkpoint: a keepalive behind it is answered at once: " + p.last(45));
+		p.settle();
+		check(!p.worker.checkpoint_active(*id) && p.worker.base_index() == 1, "slot, checkpoint: the checkpoint completes: base " + std::to_string(p.worker.base_index()));
+		check(p.last(44) == "3" && p.worker.last_index() == 3 && p.answered[43].size() == 1, "slot, checkpoint: the flight steps whole, the resend it replaced never: " + p.last(44));
+	}
+	{
+		// A checkpoint's capture holds the Core from its cutover to its publication: the same.
+		SlotNode q("lease-slot-capture", 16, lease);
+		check(q.submit(2, AppendRequest{1, 41, 0, 0, 1, 0, {entry(1, "a")}}, 100) == SubmitResult::Accepted, "slot, capture: entry 1 and commit 1 are taken");
+		q.settle();
+		check(q.submit(2, AppendRequest{1, 42, 1, 1, 1, 0, {entry(2, "b")}}, 150) == SubmitResult::Accepted, "slot, capture: entry 2 is taken");
+		q.settle();
+		check(!q.worker.busy() && q.worker.last_index() == 2 && q.worker.committed() == 1, "slot, capture: 1..2 durable, commit 1");
+		auto id = q.worker.reserve_checkpoint(16);
+		check(bool(id), "slot, capture: a checkpoint through 1 reserves its replacement");
+		if (!id) { return; }
+		q.worker.attach_capture(*id, {9002, 1, 1, q.worker.epoch()}); q.worker.offer_application_chunk(*id, "image", true);
+		for (unsigned t = 0; t < 64 && !q.worker.busy(); ++t) { q.turn(); }
+		q.hold = true;
+		check(q.worker.busy() && q.worker.checkpoint_active(*id) && q.worker.base_index() == 0, "slot, capture: the capture holds the Core, the checkpoint not yet published");
+		check(q.submit(2, AppendRequest{1, 43, 1, 1, 2, 0, {entry(2, "b")}}, 200) == SubmitResult::Accepted && q.last(43) == "2",
+			"slot, capture: a resend of 2 teaching commit 2 is answered 2 at once and held: " + q.last(43));
+		const bool flight = q.submit(2, AppendRequest{1, 44, 2, 1, 2, 0, {entry(3, "c")}}, 210) == SubmitResult::Accepted;
+		check(flight && q.last(44) == "2", "slot, capture: the next flight, not covering it, is answered 2 at once and takes its place: " + q.last(44));
+		const bool keepalive = flight && q.submit(2, AppendRequest{1, 45, 0, 0, 0, 0, {}}, 220) == SubmitResult::Accepted;
+		check(keepalive && q.last(45) == "0", "slot, capture: a keepalive behind it is answered at once: " + q.last(45));
+		check(q.worker.busy() && q.worker.last_index() == 2, "slot, capture: nothing was stepped whole");
+		q.settle();
+		check(!q.worker.checkpoint_active(*id) && q.worker.base_index() == 1, "slot, capture: the checkpoint completes: base " + std::to_string(q.worker.base_index()));
+		check(q.last(44) == "3" && q.worker.last_index() == 3 && q.worker.committed() == 2 && q.answered[43].size() == 1,
+			"slot, capture: the flight steps whole and teaches commit 2, the resend it replaced never: " + q.last(44) + ", committed " + std::to_string(q.worker.committed()));
+		// Compacted (base 1): a keepalive's `previous` 0 lies below the base. It is refused with the
+		// base at once and done, in front of a held flight or behind one.
+		q.hold = true;
+		check(q.submit(2, AppendRequest{1, 46, 3, 1, 2, 0, {entry(4, "d")}}, 300) == SubmitResult::Accepted, "slot, compacted: entry 4 is stepped");
+		q.turn();
+		check(q.job && q.worker.base_index() == 1, "slot, compacted: an operation is outstanding (entry 4's persist, or maintenance with 4 held), base 1");
+		check(q.submit(2, AppendRequest{1, 47, 0, 0, 0, 0, {}}, 310) == SubmitResult::Accepted && q.last(47) == "a refusal" && q.answered[47].back().compacted,
+			"slot, compacted: a keepalive is refused with the base at once and done: " + q.last(47));
+		check(q.submit(2, AppendRequest{1, 48, 3, 1, 2, 0, {entry(4, "d")}}, 320) == SubmitResult::Accepted && q.last(48) == "3", "slot, compacted: a resend of 4 is answered 3 and held: " + q.last(48));
+		check(q.submit(2, AppendRequest{1, 49, 0, 0, 0, 0, {}}, 330) == SubmitResult::Accepted && q.last(49) == "a refusal", "slot, compacted: a keepalive behind it is refused at once: " + q.last(49));
+		q.settle();
+		check(q.last(48) == "4" && q.worker.last_index() == 4, "slot, compacted: the held resend steps whole, the keepalive done in front of it: " + q.last(48));
+	}
+}
+
+// Read leases during an install: the Core installs, so a frame has no lease part. A leader's append
+// is held unanswered, a later one of its term takes its place, and the held one steps whole once the
+// image is active: the vote guard runs from its receipt (docs/mechanisms/read-lease.md).
+void lease_install() {
+	const Timing lease{20, 40, 100, 200, 60000, false, 10000};
+	SnapshotFixture fixture("lease-install", SnapshotLimits{7, 100000}, SnapshotFixture::quota(), true, false, lease);
+	auto& worker = fixture.worker;
+	auto id = worker.reserve_snapshot(fixture.context("image"));
+	check(bool(id), "install: the image is reserved");
+	if (!id) { return; }
+	validate_incoming(fixture, *id, "image");
+	check(worker.request_install(*id) == SubmitResult::Accepted, "install: the install is requested");
+	std::optional<SnapshotActivation> activation;
+	for (unsigned turn = 0; turn < 200 && !activation && !worker.fenced(); ++turn) { worker.run_one({0, 100}); activation = worker.snapshot_activation(); }
+	check(activation && worker.busy() && worker.base_index() == 1 && worker.role() == Role::Follower && worker.leader() == 2, "install: the image is published, the Core busy until its activation");
+	if (!activation) { return; }
+	std::map<Token, std::vector<AppendResponse>> answered;
+	std::optional<bool> granted;
+	const auto drain = [&] {
+		for (const auto& action : worker.take_actions()) {
+			if (auto range = std::get_if<Committed>(&action)) { worker.applied({range->entries.back().index}); }
+			auto send = std::get_if<Send>(&action);
+			if (!send) { continue; }
+			if (auto r = std::get_if<AppendResponse>(&send->message)) { answered[r->rpc].push_back(*r); }
+			if (auto r = std::get_if<PreVoteResponse>(&send->message)) { granted = r->granted; }
+		}
+	};
+	const auto submit = [&](NodeId from, Message message, std::uint64_t at) {
+		Event event = Receive{from, std::move(message), {}, at};
+		const auto result = worker.try_submit_retained(event); drain(); return result;
+	};
+	drain();
+	const Entry x{2, 1, EntryKind::Command, "x"};
+	check(submit(2, AppendRequest{1, 60, 1, 1, 1, 0, {x}}, 1000) == SubmitResult::Accepted && answered[60].empty(), "install: a leader's append is held unanswered");
+	check(submit(2, AppendRequest{1, 61, 1, 1, 1, 0, {}}, 1010) == SubmitResult::Accepted && answered[61].empty(), "install: a later append of its term takes its place, unanswered");
+	check(submit(2, AppendRequest{1, 62, 1, 1, 1, 0, {x}}, 1020) == SubmitResult::Accepted && answered[62].empty(), "install: and the next");
+	check(submit(2, TimeoutNow{1, 1, 9}, 1020) == SubmitResult::Busy, "install: a TimeoutNow waits with the host");
+	fixture.application_state = "image";
+	check(worker.snapshot_activated(*id, activation->token) == ValidationAck::Accepted, "install: the image is activated");
+	for (unsigned turn = 0; turn < 20 && (answered[62].empty() || !answered[62].back().success || answered[62].back().matched < 2); ++turn) { worker.run_one({1020, 100}); drain(); }
+	check(!worker.busy() && worker.last_index() == 2 && !answered[62].empty() && answered[62].back().success && answered[62].back().matched == 2 && answered[60].empty() && answered[61].empty(),
+		"install: once the image is active the held append steps whole, the ones it replaced never: last " + std::to_string(worker.last_index()));
+	// Its receipt (1020) is the leader's last contact: E (100) from it the guard opens.
+	check(submit(3, PreVoteRequest{2, 5, 1}, 1119) == SubmitResult::Accepted, "install: a pre-vote at 1119 is stepped");
+	for (unsigned turn = 0; turn < 4 && !granted; ++turn) { worker.run_one({1119, 100}); drain(); }
+	check(granted && !*granted, "install: the guard runs from the held append's receipt: a pre-vote at 1119 is refused");
+	granted.reset();
+	check(submit(3, PreVoteRequest{2, 5, 1}, 1120) == SubmitResult::Accepted, "install: a pre-vote at 1120 is stepped");
+	for (unsigned turn = 0; turn < 4 && !granted; ++turn) { worker.run_one({1120, 100}); drain(); }
+	check(granted && *granted, "install: and at 1120, E after it, granted");
 }
 
 int main(int argc, char** argv) {
 	try {
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-cover") { lease_cover(); std::cout << checks << " lease-cover checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-slot") { lease_slot(); std::cout << checks << " lease-slot checks, " << failures << " failures\n"; return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--lease-install") { lease_install(); std::cout << checks << " lease-install checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-held") { follower_batch_lease_guard(false); follower_batch_lease_guard(true); std::cout << checks << " lease-held checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--committed-membership") { committed_membership_install(); std::cout << checks << " committed membership checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }
@@ -2795,7 +2941,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--transfer-benchmark") { std::ofstream(std::filesystem::current_path() / ".scratch" / "snapshot-transfer-benchmark.csv") << "image_bytes,wall_s,cpu_s,wire_bytes,retained_frame_bytes,payload_buffer_capacity,process_maxrss_native,sender_payload_reads,receiver_payload_reads\n"; binary_transfer_integration(1048576, 0, true); binary_transfer_integration(67108864, 0, true); std::cout << checks << " benchmark checks, " << failures << " failures\n"; return failures ? 1 : 0; }
-		batch_turn_room(); follower_batching(); follower_batch_lease_guard(false); follower_batch_lease_guard(true); lease_cover(); lease_slot();
+		batch_turn_room(); follower_batching(); follower_batch_lease_guard(false); follower_batch_lease_guard(true); lease_cover(); lease_slot(); lease_install();
 		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); continuation_pack_size(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
 		for (unsigned mode : {1u, 2u, 3u, 5u}) { binary_transfer_integration(65553, mode); }
 		windowed_snapshot_transfer();

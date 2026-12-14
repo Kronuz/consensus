@@ -611,6 +611,17 @@ void guards() {
 		check(r && !r->granted, "the guard runs from the frame's receipt, not the stale Tick");
 	}
 	{
+		// The lease step moves the clock too: a keepalive lease-stepped at 900, the Core's clock at 400.
+		Solo s;
+		s.step(Tick{100, 1500}); s.step(Start{11});
+		s.append(2, 1, 1, 400);
+		const auto step = s.core->lease_step(Receive{2, AppendRequest{1, 2, 0, 0, 0, 0, {}, 0, 22, {}}, {}, 900});
+		check(step.done, "a keepalive's lease step is done");
+		s.step(Tick{1450, 1500});
+		auto* r = find<PreVoteResponse>(s.receive(3, PreVoteRequest{2, 0, 0}, 0));
+		check(r && !r->granted, "the guard runs from a lease-stepped frame's receipt (900), not the stale Tick (400): a pre-vote at 1450 is refused");
+	}
+	{
 		Cluster c(3);
 		c.start(); c.run_until(1500);
 		check(c.leader() == 1, "node 1 is elected");
@@ -953,16 +964,44 @@ void lease_table() {
 		check(!v.done && !v.answer, "own batch: an append whose previous term differs is not answered, and held: " + acked(v));
 	}
 	{
-		// Below the base: 1..2 are compacted into it.
-		RecoveredState state; state.hard = HardState{1, std::nullopt, 2}; state.base_index = state.applied_index = 2; state.base_term = 1;
-		Solo s(1, 3, std::move(state));
-		s.step(Tick{0, 1500}); s.step(Start{11});
-		s.core->step(Receive{2, append(1, 2, 2, {entry(3, "c")}), {}, 100});
-		check(s.core->busy() && s.core->last_index() == 3, "own batch, base 2: entry 3 persists (f 3, D 2)");
-		auto v = lease(s, append(2, 1, 1), 110);
-		check(!v.done && acked(v) == "a refusal" && v.answer->compacted, "own batch: a heartbeat below the base is refused at once with the base, and held: " + acked(v));
-		v = lease(s, append(3, 1, 1, {entry(2, "b")}), 120);
-		check(!v.done && !v.answer, "own batch: an append below the base is not answered, and held: " + acked(v));
+		// Below the base: 1..2 are compacted into it, in each persist state. A frame below it is
+		// refused with the base by its full step too, and the base only rises: without entries the
+		// refusal is all of it, so it is done; a keepalive's `previous` 0 lies below any base.
+		const auto compacted = [&] {
+			RecoveredState state; state.hard = HardState{1, std::nullopt, 2}; state.base_index = state.applied_index = 2; state.base_term = 1;
+			Solo s(1, 3, std::move(state));
+			s.step(Tick{0, 1500}); s.step(Start{11});
+			s.receive(2, append(1, 2, 2), 50);
+			check(!s.core->busy() && s.core->base_index() == 2 && s.core->last_index() == 2 && s.core->leader() == 2, "base 2: 1..2 compacted, leader 2");
+			return s;
+		};
+		const auto below = [&](Solo& s, const std::string& state, Token rpc) {
+			auto v = lease(s, append(rpc, 0, 0), 110);
+			check(v.done && acked(v) == "a refusal" && v.answer->compacted, state + ", base 2: a keepalive is refused at once with the base, and done: " + acked(v));
+			v = lease(s, append(rpc + 1, 1, 1), 120);
+			check(v.done && acked(v) == "a refusal" && v.answer->compacted, state + ", base 2: a heartbeat below the base is refused at once with the base, and done: " + acked(v));
+			v = lease(s, append(rpc + 2, 1, 1, {entry(2, "b")}), 130);
+			check(!v.done && !v.answer, state + ", base 2: an append below the base is not answered, and held: " + acked(v));
+		};
+		{
+			auto s = compacted();
+			s.core->step(Receive{2, append(2, 2, 2, {entry(3, "c")}), {}, 100});
+			check(s.core->busy() && s.core->last_index() == 3, "own batch, base 2: entry 3 persists (f 3, D 2)");
+			below(s, "own batch", 3);
+		}
+		{
+			auto s = compacted();
+			s.receive(2, append(2, 2, 2, {entry(3, "c")}), 80);
+			s.core->step(Receive{2, append(3, 3, 3), {}, 100});
+			check(s.core->busy() && s.core->last_index() == 3 && s.core->base_index() == 2, "commit, base 2: commit 3 persists, the log unchanged (D 3)");
+			below(s, "commit", 4);
+		}
+		{
+			auto s = compacted();
+			check(!s.core->busy(), "storage, base 2: the Core is idle, only its Worker waits (D 2)");
+			below(s, "storage", 3);
+			check(s.core->base_index() == 2 && s.core->last_index() == 2, "storage, base 2: no lease step changed the log");
+		}
 	}
 	{
 		auto s = durable();
@@ -1000,27 +1039,29 @@ void lease_table() {
 		check(!v.done && acked(v) == "0", "witness: a keepalive, which would drop the bound to 0, is answered 0 and held: " + acked(v));
 	}
 	{
+		// Any later append of the held one's term replaces it, covering it or not.
 		const AppendRequest held{1, 10, 2, 1, 2, 0, {entry(3, "c")}, 0, 22, {}};
 		const auto later = [&](auto change) { AppendRequest r = held; r.rpc = 11; change(r); return r; };
-		check(Core::covers(later([](AppendRequest&) {}), held), "covers: a resend covers the held append");
-		check(Core::covers(later([&](AppendRequest& r) { r.previous = 1; r.entries = {entry(2, "b"), entry(3, "c"), entry(4, "d")}; }), held), "covers: one from below through past it covers it");
-		check(Core::covers(later([](AppendRequest& r) { r.commit = 3; }), held), "covers: one with a higher commit covers it");
-		check(!Core::covers(later([&](AppendRequest& r) { r.previous = 3; r.entries = {entry(4, "d")}; }), held), "covers: one past it does not");
-		check(!Core::covers(later([](AppendRequest& r) { r.entries.clear(); }), held), "covers: a heartbeat at its previous does not (its entry)");
-		check(!Core::covers(later([](AppendRequest& r) { r.commit = 1; }), held), "covers: one with a lower commit does not");
-		check(!Core::covers(later([](AppendRequest& r) { r.term = 2; }), held), "covers: one of another term does not");
+		check(Core::replaces(later([](AppendRequest&) {}), held), "replaces: a resend replaces the held append");
+		check(Core::replaces(later([&](AppendRequest& r) { r.previous = 1; r.entries = {entry(2, "b"), entry(3, "c"), entry(4, "d")}; }), held), "replaces: one from below through past it replaces it");
+		check(Core::replaces(later([&](AppendRequest& r) { r.previous = 3; r.entries = {entry(4, "d")}; }), held), "replaces: the next flight, past it, replaces it");
+		check(Core::replaces(later([](AppendRequest& r) { r.entries.clear(); }), held), "replaces: a heartbeat at its previous replaces it");
+		check(Core::replaces(later([](AppendRequest& r) { r.commit = 1; }), held), "replaces: one with a lower commit replaces it");
+		check(Core::replaces(later([](AppendRequest& r) { r.previous = 0; r.previous_term = 0; r.commit = 0; r.entries.clear(); }), held), "replaces: a keepalive replaces it");
 		AppendRequest probed = held; probed.read_probe = 5;
-		check(!Core::covers(later([](AppendRequest&) {}), probed) && Core::covers(later([](AppendRequest& r) { r.read_probe = 5; }), probed), "covers: a held read probe must ride on");
+		check(Core::replaces(later([](AppendRequest&) {}), probed), "replaces: one without the held read probe replaces it");
+		check(!Core::replaces(later([](AppendRequest& r) { r.term = 2; }), held), "replaces: one of another term does not");
 		const AppendResponse answer{1, 20, true, 3, 4, 0, std::nullopt, 22};
-		check(Core::covers(AppendResponse{1, 21, true, 3, 4, 0, std::nullopt, 22}, answer) && Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, answer),
-			"covers: a later success acknowledging as much covers a held answer");
-		check(!Core::covers(AppendResponse{1, 21, true, 2, 3, 0, std::nullopt, 22}, answer), "covers: one acknowledging less does not");
-		check(!Core::covers(AppendResponse{1, 21, false, 0, 3, 0, std::nullopt, 22}, answer), "covers: a failure does not");
-		check(!Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, AppendResponse{1, 19, false, 0, 3, 0, std::nullopt, 22}), "covers: nothing covers a held failure");
-		check(!Core::covers(AppendResponse{2, 21, true, 4, 5, 0, std::nullopt, 22}, answer), "covers: an answer of another term does not");
+		check(Core::replaces(AppendResponse{1, 21, true, 3, 4, 0, std::nullopt, 22}, answer) && Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, answer),
+			"replaces: a later success acknowledging as much replaces a held answer");
+		check(!Core::replaces(AppendResponse{1, 21, true, 2, 3, 0, std::nullopt, 22}, answer), "replaces: one acknowledging less does not");
+		check(!Core::replaces(AppendResponse{1, 21, false, 0, 3, 0, std::nullopt, 22}, answer), "replaces: a failure does not");
+		check(!Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, AppendResponse{1, 19, false, 0, 3, 0, std::nullopt, 22}), "replaces: nothing replaces a held failure");
+		check(!Core::replaces(AppendResponse{2, 21, true, 4, 5, 0, std::nullopt, 22}, answer), "replaces: an answer of another term does not");
 		AppendResponse probed_answer = answer; probed_answer.read_probe = 7;
-		check(!Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, probed_answer), "covers: a held answer's read probe must ride on");
-		check(!Core::covers(PreVoteRequest{2, 2, 1}, PreVoteRequest{2, 2, 1}) && !Core::covers(held, AppendResponse{1, 20, true, 3, 4, 0, std::nullopt, 22}), "covers: no other frame covers one");
+		check(!Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, probed_answer), "replaces: a held answer's read probe must ride on");
+		check(!Core::replaces(PreVoteRequest{2, 2, 1}, PreVoteRequest{2, 2, 1}) && !Core::replaces(held, answer) && !Core::replaces(answer, held) &&
+			!Core::replaces(TimeoutNow{1, 2, 3}, held) && !Core::replaces(VoteRequest{2, 3, 1}, held), "replaces: no other frame replaces one");
 	}
 }
 

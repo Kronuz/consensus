@@ -734,16 +734,16 @@ private:
 	}
 	// Holds a frame the Worker cannot step yet, one Receive per sender (docs/mechanisms/read-lease.md,
 	// "The lease step"). Read leases without follower batching: any frame, its lease part stepped, so
-	// its link reads on; a later one that covers it takes its place. D15, while a batch persists: a
-	// leader's appends that continue the held chain within the bounds, stepped as one Receive;
-	// plan_event validated them.
+	// its link reads on; a later one that replaces it (Core::replaces) takes its place. D15, while a
+	// batch persists: a leader's appends that continue the held chain within the bounds, stepped as
+	// one Receive; plan_event validated them.
 	bool hold(Receive& receive) {
 		if (!ready() || !receive.more.empty()) { return false; }
 		auto slot = std::find_if(held_.begin(), held_.end(), [&](const Receive& held) { return held.authenticated_peer == receive.authenticated_peer; });
 		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries) {
 			if (!timing_.lease_drift) { return false; }
 			if (slot == held_.end()) { held_.push_back(std::move(receive)); }
-			else if (Core::covers(receive.message, slot->message)) { *slot = std::move(receive); }
+			else if (Core::replaces(receive.message, slot->message)) { *slot = std::move(receive); }
 			else { return false; }
 			return true;
 		}

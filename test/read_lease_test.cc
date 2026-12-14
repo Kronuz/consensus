@@ -831,6 +831,7 @@ void overlap_leader() {
 	check(c.core(1).busy() && keepalives >= 2 * 14, "1 sends a granting keepalive each heartbeat while it persists: " + std::to_string(keepalives));
 	check(leader_lapsed == 0, "1 holds its lease throughout: " + std::to_string(leader_lapsed) + " steps without");
 	check(follower_lapsed == 0, "2 and 3 hold theirs: " + std::to_string(follower_lapsed) + " steps without");
+	c.host(1).hold_disk = false;  // the batch's commit persists at once
 	c.complete_disk(1); c.run_until(c.now + 50);
 	check(c.core(1).committed() == c.core(1).last_index() && c.leased(1), "the batch commits once it persists: " + c.state(1));
 }
@@ -863,7 +864,11 @@ void overlap_crash() {
 	const auto restarted = c.clock(h);
 	c.step(2, Tick{restarted, h.delay}); c.step(2, Start{h.nonce + 100});
 	check(c.lease(2) == 0, "2 restarts unleased");
-	const auto prevote = c.core(2).step(Receive{3, PreVoteRequest{c.core(2).term() + 1, 100, c.core(2).term()}, {}, restarted + 500});
+	// 500 ms on, unheard by any leader: only its start guard refuses. A frame's time is its host's
+	// clock, never ahead of it.
+	c.isolated.insert(2); c.run_until(c.now + 500); c.isolated.erase(2);
+	const auto prevote = c.core(2).step(Receive{3, PreVoteRequest{c.core(2).term() + 1, 100, c.core(2).term()}, {}, c.clock(h)});
+	check(c.clock(h) == restarted + 500, "2's clock is 500 ms past its restart: " + std::to_string(c.clock(h) - restarted));
 	auto* r = find<PreVoteResponse>(prevote);
 	check(r && !r->granted, "2 refuses a pre-vote within E of its restart");
 	for (const auto& [at, index] : c.acked) {

@@ -140,76 +140,111 @@ abort after one steps the leader down.
 
 ## The lease step
 
-A persist takes hundreds of milliseconds on a slow disk, and a Core steps nothing while one is
-outstanding (`busy()`): the Worker refuses the frame (`Busy`) and the host keeps it, behind it every
-later frame of its connection (Peers::admit holds one input each). Under steady writes a follower
-would then answer, and take grants, only between persists, and a leader would credit answers and
-send grants only between its own: with one flight at a time (pipeline 1) an anchor ages by a flight's
-whole cycle, two follower persists and a leader's, past `l_L` at 300-600 ms persists.
+A persist takes hundreds of milliseconds on a slow disk. While one is outstanding a Core steps
+nothing (`busy()`), and the Worker also waits on its own storage (maintenance, a checkpoint) and on
+completions it has not stepped. A frame it cannot step is refused (`Busy`): the host keeps it, and
+with it every later frame of its connection (Peers::admit holds one input each). Under steady writes
+a follower would then answer, and take grants, only between persists, and a leader would credit
+answers only between its own: with one flight at a time (pipeline 1) an anchor ages by a flight's
+whole cycle, past `l_L` at 300-600 ms persists.
 
-So with a lease the lease part of a frame is stepped when it arrives, `Core::lease_step(const
-Receive&)`, which the Worker calls for a Receive it refuses (with an empty output batch):
+So with a lease one rule, in `Worker::submit_retained`, decides every frame the Worker cannot step
+now, because it waits or because its sender's held frame is ahead of it:
 
-| Frame | Lease part, stepped at arrival | Done (Accepted) when |
+1. Its lease part is stepped at once (`Core::lease_step`, with an empty output batch).
+2. A frame with nothing else left is done: Accepted, and it holds nothing.
+3. Any other is held: Accepted into its sender's slot, one frame per connection, when the slot is
+   empty or holds a frame it covers, which it replaces. Its connection reads on.
+4. Otherwise it is refused: `Busy`, the host keeps it, and its connection waits.
+5. The Worker steps a held frame whole at its first turn that can step a frame (`submit_held`).
+   Refused there for storage (`Pressure`), it is dropped, as if lost on the wire.
+
+A frame that arrives while the Worker's output still waits for the host is refused: the host takes
+the output first, and the lease step's answer joins an empty batch.
+
+A frame covers the held one when its step does everything the held one's would (`Core::covers`):
+from the same sender in the same term, an append whose `previous` is at or below the held one's
+(log matching: a match there is a match below), whose entries reach the held one's last, with a
+commit as high and the held one's read probe if it had one; or, both successes, an answer that
+acknowledges as much and the held one's read probe if it had one (it retires every flight the held
+one would). The held one's lease part was stepped at its arrival.
+
+`D` is the durable log's last index this log shares. No answer acknowledges past it: an answer at
+arrival acknowledges `min(v, D)`, where `v` is what the frame verifies (its `previous` plus the
+entries it carries that the log holds), and a refusal acknowledges nothing. A full step answers at
+once what its batch leaves durable (the rpc's first answer, `success`, `matched = f - 1` for a
+batch replacing the log from `f`) and the whole answer after the batch persists.
+
+| Persist state | The Worker waits on | `D` |
 | --- | --- | --- |
-| Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, a witness's truncation bound kept (only a witness reads it), the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
-| Leader persisting, its commit funded: an answer in its term | the whole answer but its sends: CheckQuorum's contact, `echo`, the anchor credit, `matched`, its flights, pacing, a read probe's acknowledgement, a failure's rewind | always |
-| Leader idle, its Worker waiting (an application or maintenance): an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
+| Idle | nothing: a frame is stepped whole | the last index |
+| Own batch persisting | the Core's batch, replacing the log from `f` | `f - 1` |
+| Commit persisting | the Core's hard state alone: a commit, a term, a vote | the last index |
+| Worker storage | maintenance or checkpoint IO, a completion or application to step, maintenance or a timer owed, the Core idle | the last index |
+| Install persisting | the Core's install | none: no lease part, so every frame is held or refused and answered after |
 
-A persisting leader sends nothing for an answer: the next flight, a probe and a TimeoutNow wait for
-the drive after its persist (`Persisted` steps `deliver`, `ready_reads`, `drive`, then
-`advance_commit`, so the flight leaves before the commit those answers allow persists, not a persist
-later), and the commit itself waits, as before, for a Core that persists nothing. That commit's
-storage is held first: the Worker steps an answer whole only with a commit append funded (`fund_commit`:
-the pack's next permit, which the batch's event left, or one it reserves, as a Receive's plan does);
-refused one, it steps the lease part alone, as for an idle leader.
+A follower's frames from its leader, in a term already durable:
 
-A follower's frame that is not done would hold its link (and every keepalive behind it) until the
-persist ends, so the Worker keeps one: without follower batching, a leased follower's Worker holds
-the first Append it cannot step whole in the D15 slot (`hold`), Accepted, and the frames behind it
-are read. A later Append that covers the held one takes its place: from the same sender in the same
-term, its `previous` at or below the held one's (log matching: a match there is a match below), its
-entries through the held one's last, a commit as high, and the held one's read probe if it had one.
-Its step then does everything the held one's would; the held one's lease part (contact, grant,
-first answer) was stepped at its arrival. With one flight per peer this is the slot's whole
-traffic: a heartbeat that teaches a commit, then the leader's next append (the heartbeat's whole
-answer went early, so its flight is done), or an append, then its resend after `rpc_timeout`. Any
-other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.
-Stepping a frame again changes nothing: the ring answers an rpc once, a grant already taken is
-dominated.
+| Frame | Idle | Own batch persisting | Commit persisting, Worker storage | Why safe |
+| --- | --- | --- | --- | --- |
+| Keepalive: `previous` 0, no entries, commit 0, a grant | stepped: answered at once, `matched` 0 | answered at once, `matched` 0; done | the same | acknowledges nothing |
+| Heartbeat, no commit to learn | stepped: answered `v` at once | answered `min(v, D)`; done when `v <= D`, else held | answered `v`; done | capped at `D` |
+| Heartbeat with a commit to learn | stepped: answered `v` at once; the commit persists | answered `min(v, D)`; held, the commit persists after | answered `v`; held | capped at `D`; a commit is not acknowledged |
+| Append with entries to add | stepped: answered `f - 1` at once, whole after its batch | answered `min(v, D)`; held | answered `v`; held | capped at `D`; the whole answer after its batch |
+| Append, every entry present | stepped: answered `v` at once | answered `min(v, D)`; done when `v <= D` and nothing to learn, else held | answered `v`; done when nothing to learn, else held | capped at `D` |
+| Resend after `rpc_timeout`, its first held | (nothing held) | as its kind, and it covers the first: replaces it | the same | the first's lease part was stepped; the cover's step does all of its |
+| Append failing the log check: past the log, a term mismatch, below the base | stepped: the refusal answered at once | without entries the refusal answered at once, with entries nothing (a held frame may extend the log); held | the same | a refusal acknowledges nothing |
+| A later frame of a connection whose frame is held | the Worker idle otherwise: as if it waited, so done, covering, or refused until the held frame steps at the next turn | as its kind | the same | link order: only a done frame passes the held one, and its whole step is its lease part |
+| Any other: a vote, pre-vote, TimeoutNow, InstallRequest, ReadIndexResponse, Gone, a frame of a term not yet durable or from another sender | stepped | no lease part; held, or refused when its slot holds another | the same | answered by its full step only |
 
-| Held slot (no follower batching) | A refused Append, not done, covering the held one | Any other refused frame | A turn with the Core idle |
-| --- | --- | --- | --- |
-| Empty | held, Accepted: its link reads on | Busy | nothing |
-| One Append | replaces it, Accepted | Busy | stepped whole at its receipt; refused there, dropped (its leader resends) |
+The grant rides on every append and is taken at the lease step, whatever the frame's verdict, as is
+the vote guard's contact. A witness steps the same frames, but one that changes its truncation
+bound is not done (a keepalive drops it to 0 until the next append reports it): it is held, and the
+next keepalive covers it.
 
-With follower batching the slot is D15's chain of entry-bearing appends, as before; without
-`lease_drift` it holds nothing. A refusal is answered early only for an append without entries: an earlier append still
-waiting for its step may extend the log a later one checks. Without `lease_drift` nothing here
-runs.
+A leader's frames, the same in each persist state (it acknowledges nothing, so `D` does not enter;
+a credit anchors at the send of a frame the peer answered):
 
-What an answer acknowledges: `D` is the durable log's last index this log shares, below an
-outstanding mutation's first index, else the last index. Every answer in a durable term goes at
-once when its `matched <= D` (a refusal acknowledges nothing), in a full step too; one past `D` is
-sent after its batch persists, and the rpc's first answer also goes at once for the durable prefix
-(`success`, `matched = D`). The leader credits that answer's anchor and, its flight still out
-(`matched != through`), nothing else; the whole answer then counts toward the commit. An answer in
-a term not yet durable waits for its persist, as before.
+| Frame | Idle | Own batch or commit persisting, Worker storage |
+| --- | --- | --- |
+| A keepalive's answer | stepped: credited | credited (CheckQuorum's contact, `echo`, the anchor); done |
+| An early answer (`matched != through`), or another probe's | stepped: credited | credited; done |
+| The answer completing a flight (`matched == through`) | stepped: credited, `matched`, the commit it allows, the next flight | credited; held, stepped whole after |
+| A failure for a flight in flight | stepped: credited, rewound, resent | credited; held |
+| A superseded success acking no probe and nothing new, a superseded failure, an answer from a peer it no longer replicates to | stepped | credited; done |
+| Another superseded success | stepped: acknowledged | credited; held |
+| A later success covering the held answer | (nothing held) | credited; replaces it |
+| Any other: a vote, pre-vote, ReadIndexRequest, SnapshotResponse, InstallRequestResponse, a frame of another term | stepped | no lease part; held, or refused when its slot holds another |
 
-Keepalives: a leader sends a peer the snapshot keepalive's frame (`previous` 0, no entries, commit
-0, its grant) each heartbeat while the peer's flight has been out a heartbeat, and to every peer
-while its own batch persists; `next_deadline()` reports the heartbeat then. Nothing else of `drive`
-runs while it persists (no entries, CheckQuorum or commit). Its answer anchors at its send.
+What a leader sends while it waits. With its own batch or a commit persisting: a keepalive to every
+peer each heartbeat (`lease_heartbeat`; `next_deadline()` reports the heartbeat), the snapshot
+keepalive's frame (`previous` 0, no entries, commit 0, its grant) carrying its durable commit, and
+nothing else of `drive` (no entries, CheckQuorum or commit). On Worker storage the Core is idle and
+the maintenance Tick drives as usual. In every state a peer whose flight has been out a heartbeat
+hears a keepalive each heartbeat. Its answer anchors at its send.
 
 So anchors and grants age by a heartbeat and a round trip, not by a persist:
 `test/append_overlap_test.cc` holds every storage operation 300-600 ms under a write every 20 ms.
 
+The slot, per connection:
+
+| Slot \ event | A done frame | A frame not done, the slot empty or the held frame covered | A frame not done, not covering | A turn that can step a frame | Crash |
+| --- | --- | --- | --- | --- | --- |
+| Empty | Accepted | held, Accepted | (none) | nothing | nothing |
+| Holding F | Accepted; F stays | replaces F, Accepted | refused (`Busy`) | F stepped whole; refused for storage, dropped | F lost, as on the wire |
+
+With follower batching (D15) the leader's slot is D15's chain: appends with entries that continue
+it, while the Core persists and within the batch bounds, stepped as one Receive; a frame not done
+that does not chain is refused. Without `lease_drift` nothing here runs: the Worker refuses what it
+cannot step, and D15 holds its chain, as before.
+
 Crashes. A follower that crashes with a batch outstanding acknowledged at most `D`, durable before
 the batch, so its restart from disk holds every entry it acknowledged, and nothing committed on an
-answer it could not keep. Its vote guard runs from its Start, after every answer it sent, so it
-grants no pre-vote or untransferred vote before a lease anchored on those answers ends; its own
-lease state starts empty. A leader's keepalive carries its durable commit and nothing it has not
-persisted; its restart waits `E - d` before a TimeoutNow, as for any reopen.
+answer it could not keep. Its held frames are lost, as frames on the wire. Its vote guard runs from
+its Start, after every answer it sent, so it grants no pre-vote or untransferred vote before a lease
+anchored on those answers ends; its own lease state starts empty. A leader's keepalive carries its
+durable commit and nothing it has not persisted; a leader that crashes loses only anchors in memory,
+and its restart waits `E - d` before a TimeoutNow, as for any reopen.
 
 ## Wire cost
 

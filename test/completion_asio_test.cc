@@ -32,6 +32,21 @@
 using namespace kronuz::journal;
 using Clock = std::chrono::steady_clock;
 namespace {
+// Linux and FreeBSD submit natively; macOS runs every primitive on the queue's worker thread.
+#if defined(__linux__) || defined(__FreeBSD__)
+constexpr bool native_platform = true;
+#else
+constexpr bool native_platform = false;
+#endif
+// The platform's own path: native submissions where native exists, else the worker's.
+std::uint64_t submitted_here(const CompletionStats &stats) {
+	return native_platform ? stats.native_submitted : stats.fallback_submitted;
+}
+std::uint64_t completed_here(const CompletionStats &stats) {
+	return native_platform ? stats.native_completed : stats.fallback_completed;
+}
+} // namespace
+namespace {
 constexpr kronuz::journal::PosixIOOptions full_flush{kronuz::journal::FlushMode::full};
 task::task<void> wait(asio::steady_timer &timer) {
 	auto error = co_await task::await_asio<void(asio::error_code)>(
@@ -218,11 +233,11 @@ task::task<void> worker_exercise(task::asio_scheduler &scheduler, kronuz::consen
 		std::rethrow_exception(io_error);
 	}
 	if (pending_ticks < 20 || published != 1 || worker.base_index() != 1 ||
-		!queue->stats().native_submitted) {
+		!submitted_here(queue->stats())) {
 		std::cerr << "Worker native state: ready=" << worker.ready() << " role=" << int(worker.role())
 				  << " applied=" << worker.applied_index() << " base=" << worker.base_index()
 				  << " capture=" << bool(capture) << " delayed=" << delayed << " ticks=" << pending_ticks
-				  << " published=" << published << " native=" << queue->stats().native_submitted << "\n";
+				  << " published=" << published << " submitted=" << submitted_here(queue->stats()) << "\n";
 		throw std::runtime_error("native Worker checkpoint did not reach exact durable publication");
 	}
 }
@@ -309,7 +324,7 @@ int main() {
 		if (error) {
 			std::rethrow_exception(error);
 		}
-		if (!done || queue->stats().native_completed < 3) {
+		if (!done || completed_here(queue->stats()) < 3) {
 			throw std::runtime_error("native backend did not complete");
 		}
 		auto timings = driver->stats();

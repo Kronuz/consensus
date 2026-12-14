@@ -241,7 +241,7 @@ struct Cluster {
 	std::set<NodeId> isolated;
 	std::set<std::pair<NodeId, NodeId>> cut;
 	// As a Worker does: a frame reaching a busy Core has its lease part stepped (Core::lease_step)
-	// and, unless that was all of it, waits for the persist; off, a busy Core drops it.
+	// and, unless that was all of it, is held for the persist's end; off, a busy Core drops it.
 	bool retain = false;
 	std::function<bool(const Frame&)> lose;
 	std::function<void(const Frame&)> delivered;  // after each delivery
@@ -307,7 +307,7 @@ struct Cluster {
 	void deliver(NodeId id, NodeId from, Message message, std::uint64_t at) {
 		auto& h = host(id);
 		if (!retain || !h.core->busy()) { step(id, Receive{from, std::move(message), {}, at}); return; }
-		auto lease = h.core->lease_step(Receive{from, message, {}, at}, true);
+		auto lease = h.core->lease_step(Receive{from, message, {}, at});
 		consume(id, std::move(lease.actions));
 		observe();
 		if (!lease.done) { h.retained.emplace_back(from, std::move(message)); h.received.push_back(at); }
@@ -784,16 +784,16 @@ void overlap() {
 	const Token token = persist ? persist->token : 0;
 	// A heartbeat through 3 with a grant echoing rpc 2, while the batch persists.
 	const Receive beat{2, AppendRequest{1, 3, 3, 1, 3, 0, {}, 0, 22, LeaseGrant{2, 900, 0}}, {}, 150};
-	auto step = core.lease_step(beat, true);
+	auto step = core.lease_step(beat);
 	r = find<AppendResponse>(step.actions);
 	check(r && r->rpc == 3 && r->success && r->matched == 0 && sends<AppendResponse>(step.actions) == 1,
 		"the heartbeat is answered at once, acknowledging the durable 0, not the stepped 3: " + std::to_string(r ? r->matched : 99));
 	check(!step.done, "the heartbeat still has a commit and an answer for its step");
 	check(core.lease_until(0) == 100 + 900 - d, "its grant is taken at once, at rpc 2's answer: " + std::to_string(core.lease_until(0)));
-	auto again = core.lease_step(beat, true);
+	auto again = core.lease_step(beat);
 	check(sends<AppendResponse>(again.actions) == 0 && !again.done && core.lease_until(0) == 100 + 900 - d, "stepping it again answers nothing and changes nothing");
 	const Receive keepalive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 950, 0}}, {}, 160};
-	auto kept = core.lease_step(keepalive, true);
+	auto kept = core.lease_step(keepalive);
 	r = find<AppendResponse>(kept.actions);
 	check(kept.done && r && r->rpc == 4 && r->success && r->matched == 0, "a keepalive is answered and done");
 	check(core.lease_until(0) == 150 + 950 - d, "its grant runs from the heartbeat's answer at 150: " + std::to_string(core.lease_until(0)));
@@ -820,7 +820,7 @@ void keepalive() {
 	check(!core.busy() && core.last_index() == 3, "1..3 are durable");
 	auto out = core.step(Receive{2, AppendRequest{1, 3, 3, 1, 3, 0, {entry(4, "d")}, 3, 22, {}}, {}, 200});
 	check(core.busy() && core.witness_bound() == 3, "entry 4 and commit 3 persist; the append reported data_matched 3: " + std::to_string(core.witness_bound()));
-	auto kept = core.lease_step(Receive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 900, 0}}, {}, 250}, true);
+	auto kept = core.lease_step(Receive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 900, 0}}, {}, 250});
 	auto* r = find<AppendResponse>(kept.actions);
 	check(r && r->rpc == 4 && r->success && r->matched == 0 && sends<AppendResponse>(kept.actions) == 1, "the keepalive is answered at once");
 	check(kept.done, "and done: nothing of it is left for its step");
@@ -857,9 +857,9 @@ void overlap_leader() {
 	check(c.core(1).committed() == c.core(1).last_index() && c.leased(1), "the batch commits once it persists: " + c.state(1));
 }
 
-// Leader: an answer that reaches it while it persists is stepped whole but for its sends, so none
-// waits for the persist (its link reads on); the drive after the persist sends the next flight
-// before the commit the answers allow persists.
+// Leader: an answer that reaches it while it persists is credited at once, its anchor so the lease
+// does not age, and held; it steps whole once nothing persists: its commit persists and the next
+// flight goes, and an answer held behind that commit steps after it.
 void overlap_answer() {
 	auto c = three();
 	c.retain = true;
@@ -872,19 +872,174 @@ void overlap_answer() {
 	const Index b = c.core(1).last_index();
 	check(b == a + 1 && c.core(1).busy(), "1 persists b while a is out");
 	c.run_until(c.now + 100);
-	check(h.retained.empty(), "every answer 1 received while it persists was done: " + std::to_string(h.retained.size()) + " wait");
+	check(h.retained.size() == 2, "both answers completing a's flights are held: " + std::to_string(h.retained.size()));
 	check(c.core(1).busy() && c.core(1).committed() < a, "nothing commits while 1 persists: " + c.state(1));
+	check(c.leased(1) && c.leased(2) && c.leased(3), "every member holds its lease meanwhile");
 	const std::size_t from = c.sent.size();
-	c.complete_disk(1);  // b is durable; a's commit persists, held
-	std::set<NodeId> sent_b;
-	for (std::size_t k = from; k < c.sent.size(); ++k) {
-		auto r = std::get_if<AppendRequest>(&c.sent[k].message);
-		if (c.sent[k].from == 1 && r && !r->entries.empty() && r->entries.back().index == b) { sent_b.insert(c.sent[k].to); }
-	}
-	check(sent_b == std::set<NodeId>{2, 3} && c.core(1).busy(), "b goes to 2 and 3 as a's commit persists: " + std::to_string(sent_b.size()) + " sent, " + c.state(1));
+	const auto sent_b = [&] {
+		std::set<NodeId> to;
+		for (std::size_t k = from; k < c.sent.size(); ++k) {
+			auto r = std::get_if<AppendRequest>(&c.sent[k].message);
+			if (c.sent[k].from == 1 && r && !r->entries.empty() && r->entries.back().index == b) { to.insert(c.sent[k].to); }
+		}
+		return to;
+	};
+	c.complete_disk(1);  // b is durable: the first held answer steps whole
+	const auto first = sent_b();
+	check(first.size() == 1 && c.core(1).busy() && c.core(1).committed() < a && h.retained.size() == 1 && !first.contains(h.retained.front().first),
+		"the first answer steps whole: b goes to its sender as a's commit persists, and the other answer waits for it: " + std::to_string(first.size()) + " sent, " + c.state(1));
 	h.hold_disk = false;
-	c.complete_disk(1); c.run_until(c.now + 300);
+	c.complete_disk(1);  // a's commit is durable: the other answer steps whole
+	check(sent_b() == std::set<NodeId>{2, 3} && h.retained.empty() && c.core(1).committed() >= a, "then the other steps: b goes to both: " + c.state(1));
+	c.run_until(c.now + 300);
 	check(c.core(1).committed() == b && c.core(2).committed() == b && c.core(3).committed() == b, "a and b commit everywhere: " + c.state(1) + " / " + c.state(2));
+}
+
+// The lease step's table by value (read-lease.md, "The lease step"): a follower's frames from its
+// leader while its own batch persists (D = f - 1), while a commit persists, and while only its
+// Worker waits (D = the last index), each answered at arrival for min(v, D) and done only when its
+// step would add nothing; a witness's keepalive; and what covers a held frame.
+void lease_table() {
+	const auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
+	const auto append = [](Token rpc, Index previous, Index commit, std::vector<Entry> entries = {}) {
+		return AppendRequest{1, rpc, previous, Term{previous ? 1u : 0u}, commit, 0, std::move(entries), 0, 22, {}};
+	};
+	// 1..2 durable in term 1 with commit 1, from leader 2's start 22.
+	const auto durable = [&](RecoveredState state = {}) {
+		Solo s(1, 3, std::move(state));
+		s.step(Tick{0, 1500}); s.step(Start{11});
+		auto first = append(1, 0, 1, {entry(1, "a"), entry(2, "b")}); first.data_matched = 2;
+		s.receive(2, std::move(first), 100);
+		check(!s.core->busy() && s.core->last_index() == 2 && s.core->committed() == 1, "table: 1..2 durable, commit 1");
+		return s;
+	};
+	struct Verdict { std::optional<AppendResponse> answer; bool done = false; };
+	const auto lease = [](Solo& s, AppendRequest request, std::uint64_t at) {
+		auto step = s.core->lease_step(Receive{2, std::move(request), {}, at});
+		const auto* r = find<AppendResponse>(step.actions);
+		return Verdict{r ? std::optional<AppendResponse>{*r} : std::nullopt, step.done};
+	};
+	const auto acked = [](const Verdict& v) { return v.answer && v.answer->success ? std::to_string(v.answer->matched) : std::string(v.answer ? "a refusal" : "none"); };
+	{
+		auto s = durable();
+		s.core->step(Receive{2, append(2, 2, 1, {entry(3, "c")}), {}, 200});
+		check(s.core->busy() && s.core->last_index() == 3, "own batch: entry 3 persists (f 3, D 2)");
+		auto v = lease(s, append(3, 0, 0), 210);
+		check(v.done && acked(v) == "0", "own batch: a keepalive is answered 0 and done: " + acked(v));
+		v = lease(s, append(4, 2, 1), 220);
+		check(v.done && acked(v) == "2", "own batch: a heartbeat verifying 2, at D, is answered 2 and done: " + acked(v));
+		v = lease(s, append(5, 3, 1), 230);
+		check(!v.done && acked(v) == "2", "own batch: one verifying 3, past D, is answered 2 and held: " + acked(v));
+		v = lease(s, append(6, 2, 2), 240);
+		check(!v.done && acked(v) == "2", "own batch: one with commit 2 to learn is answered 2 and held: " + acked(v));
+		v = lease(s, append(7, 3, 1, {entry(4, "d")}), 250);
+		check(!v.done && acked(v) == "2", "own batch: an append adding 4 is answered min(v 3, D 2) and held: " + acked(v));
+		v = lease(s, append(8, 2, 1, {entry(3, "c")}), 260);
+		check(!v.done && acked(v) == "2", "own batch: entry 3 again, present but persisting, is answered 2 and held: " + acked(v));
+		v = lease(s, append(9, 5, 1, {entry(6, "f")}), 270);
+		check(!v.done && !v.answer, "own batch: an append past the log is not answered, and held: " + acked(v));
+		v = lease(s, append(10, 5, 1), 280);
+		check(!v.done && acked(v) == "a refusal", "own batch: a heartbeat past the log is refused at once, and held: " + acked(v));
+		v = lease(s, AppendRequest{1, 11, 2, 2, 1, 0, {}, 0, 22, {}}, 290);
+		check(!v.done && acked(v) == "a refusal", "own batch: one whose previous term differs is refused at once, and held: " + acked(v));
+	}
+	{
+		auto s = durable();
+		s.core->step(Receive{2, append(2, 2, 2), {}, 200});
+		check(s.core->busy() && s.core->last_index() == 2, "commit: commit 2 persists, the log unchanged (D 2)");
+		auto v = lease(s, append(3, 0, 0), 210);
+		check(v.done && acked(v) == "0", "commit: a keepalive is answered 0 and done: " + acked(v));
+		v = lease(s, append(4, 2, 2), 220);
+		check(v.done && acked(v) == "2", "commit: a heartbeat with nothing to learn is answered 2 and done: " + acked(v));
+		v = lease(s, append(5, 2, 2, {entry(3, "c")}), 230);
+		check(!v.done && acked(v) == "2", "commit: an append adding 3 is answered 2 and held: " + acked(v));
+		v = lease(s, append(6, 1, 2, {entry(2, "b")}), 240);
+		check(v.done && acked(v) == "2", "commit: an append of entries present is answered 2 and done: " + acked(v));
+	}
+	{
+		auto s = durable();
+		check(!s.core->busy(), "storage: the Core is idle, only its Worker waits (D 2)");
+		auto v = lease(s, append(2, 0, 0), 200);
+		check(v.done && acked(v) == "0", "storage: a keepalive is answered 0 and done: " + acked(v));
+		v = lease(s, append(3, 2, 1), 210);
+		check(v.done && acked(v) == "2", "storage: a heartbeat with nothing to learn is answered 2 and done: " + acked(v));
+		v = lease(s, append(4, 2, 2), 220);
+		check(!v.done && acked(v) == "2", "storage: one with commit 2 to learn is answered 2 and held: " + acked(v));
+		v = lease(s, append(5, 2, 1, {entry(3, "c")}), 230);
+		check(!v.done && acked(v) == "2", "storage: an append adding 3 is answered 2 and held: " + acked(v));
+		v = lease(s, append(6, 1, 1, {entry(2, "b")}), 240);
+		check(v.done && acked(v) == "2", "storage: an append of entries present is answered 2 and done: " + acked(v));
+		check(s.core->last_index() == 2 && s.core->committed() == 1 && !s.core->busy(), "storage: no lease step changed the log or the commit");
+	}
+	{
+		RecoveredState state; state.membership = Membership{{{1, 1, MemberRole::Witness}, {2, 2, MemberRole::Voter}, {3, 3, MemberRole::Voter}}, 4, 0};
+		auto s = durable(std::move(state));
+		check(s.core->witness_bound() == 1, "witness: its truncation bound is 1: " + std::to_string(s.core->witness_bound()));
+		auto v = lease(s, append(2, 0, 0), 200);
+		check(!v.done && acked(v) == "0", "witness: a keepalive, which would drop the bound to 0, is answered 0 and held: " + acked(v));
+	}
+	{
+		const AppendRequest held{1, 10, 2, 1, 2, 0, {entry(3, "c")}, 0, 22, {}};
+		const auto later = [&](auto change) { AppendRequest r = held; r.rpc = 11; change(r); return r; };
+		check(Core::covers(later([](AppendRequest&) {}), held), "covers: a resend covers the held append");
+		check(Core::covers(later([&](AppendRequest& r) { r.previous = 1; r.entries = {entry(2, "b"), entry(3, "c"), entry(4, "d")}; }), held), "covers: one from below through past it covers it");
+		check(Core::covers(later([](AppendRequest& r) { r.commit = 3; }), held), "covers: one with a higher commit covers it");
+		check(!Core::covers(later([&](AppendRequest& r) { r.previous = 3; r.entries = {entry(4, "d")}; }), held), "covers: one past it does not");
+		check(!Core::covers(later([](AppendRequest& r) { r.entries.clear(); }), held), "covers: a heartbeat at its previous does not (its entry)");
+		check(!Core::covers(later([](AppendRequest& r) { r.commit = 1; }), held), "covers: one with a lower commit does not");
+		check(!Core::covers(later([](AppendRequest& r) { r.term = 2; }), held), "covers: one of another term does not");
+		AppendRequest probed = held; probed.read_probe = 5;
+		check(!Core::covers(later([](AppendRequest&) {}), probed) && Core::covers(later([](AppendRequest& r) { r.read_probe = 5; }), probed), "covers: a held read probe must ride on");
+		const AppendResponse answer{1, 20, true, 3, 4, 0, std::nullopt, 22};
+		check(Core::covers(AppendResponse{1, 21, true, 3, 4, 0, std::nullopt, 22}, answer) && Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, answer),
+			"covers: a later success acknowledging as much covers a held answer");
+		check(!Core::covers(AppendResponse{1, 21, true, 2, 3, 0, std::nullopt, 22}, answer), "covers: one acknowledging less does not");
+		check(!Core::covers(AppendResponse{1, 21, false, 0, 3, 0, std::nullopt, 22}, answer), "covers: a failure does not");
+		check(!Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, AppendResponse{1, 19, false, 0, 3, 0, std::nullopt, 22}), "covers: nothing covers a held failure");
+		check(!Core::covers(AppendResponse{2, 21, true, 4, 5, 0, std::nullopt, 22}, answer), "covers: an answer of another term does not");
+		AppendResponse probed_answer = answer; probed_answer.read_probe = 7;
+		check(!Core::covers(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, probed_answer), "covers: a held answer's read probe must ride on");
+		check(!Core::covers(PreVoteRequest{2, 2, 1}, PreVoteRequest{2, 2, 1}) && !Core::covers(held, AppendResponse{1, 20, true, 3, 4, 0, std::nullopt, 22}), "covers: no other frame covers one");
+	}
+}
+
+// The lease step at a leader by value: an answer to its flight or keepalive is credited at arrival
+// (CheckQuorum's contact, the echo, the anchor) and done unless its step would do more: retire a
+// flight, rewind one, or acknowledge more than the peer's matched.
+void leader_answers() {
+	auto c = three();
+	auto& core = c.core(1);
+	c.isolated = {2, 3};  // 1's frames are recorded, not delivered
+	c.host(1).hold_disk = true;
+	c.propose(1, "x");
+	const Index x = core.last_index();
+	c.complete_disk(1);  // x is durable: its flights go
+	c.propose(1, "y");
+	check(core.busy(), "leader: 1 persists y with x's flights out");
+	c.run_until(c.now + 150);  // a keepalive each heartbeat
+	std::optional<AppendRequest> flight, keepalive; std::uint64_t flight_sent = 0, keepalive_sent = 0;
+	for (const auto& f : c.sent) {
+		auto r = std::get_if<AppendRequest>(&f.message);
+		if (f.from != 1 || f.to != 2 || !r) { continue; }
+		if (!r->entries.empty() && r->entries.back().index == x) { flight = *r; flight_sent = f.sent; }
+		if (flight && r->previous == 0 && r->entries.empty()) { keepalive = *r; keepalive_sent = f.sent; }
+	}
+	check(flight && keepalive && keepalive_sent > flight_sent, "leader: x's flight to 2 and a keepalive after it went");
+	if (!flight || !keepalive) { return; }
+	const auto term = core.term(); const auto start = flight->start; const auto at = c.clock(1);
+	const auto done = [&](NodeId from, AppendResponse r) { r.term = term; r.start = start; return core.lease_step(Receive{from, r, {}, at}).done; };
+	check(!done(2, AppendResponse{0, flight->rpc, true, x, x + 1, 0, std::nullopt, 0}), "leader: the answer completing its flight is not done");
+	check(c.lease(1) == flight_sent + l_L, "leader: its anchor is credited at arrival: lease until " + std::to_string(c.lease(1)) + ", the flight sent at " + std::to_string(flight_sent));
+	check(done(2, AppendResponse{0, keepalive->rpc, true, 0, 1, 0, std::nullopt, 0}), "leader: a keepalive's answer is done");
+	check(c.lease(1) == keepalive_sent + l_L, "leader: its anchor is credited: lease until " + std::to_string(c.lease(1)) + ", the keepalive sent at " + std::to_string(keepalive_sent));
+	check(done(2, AppendResponse{0, flight->rpc, true, x - 1, x, 0, std::nullopt, 0}), "leader: an early answer, below its flight's end, is done");
+	check(done(2, AppendResponse{0, flight->rpc, true, x, x + 1, 7, std::nullopt, 0}), "leader: an answer to another probe is done");
+	check(!done(2, AppendResponse{0, flight->rpc, false, 0, x, 0, std::nullopt, 0}), "leader: a failure for its flight is not");
+	check(done(2, AppendResponse{0, 1, true, 1, 2, 0, std::nullopt, 0}), "leader: a superseded success acking nothing new is done");
+	check(!done(2, AppendResponse{0, 1, true, x, x + 1, 0, std::nullopt, 0}), "leader: one acking more is not");
+	check(done(2, AppendResponse{0, 1, false, 0, 1, 0, std::nullopt, 0}), "leader: a superseded failure is done");
+	check(done(9, AppendResponse{0, 1, true, x, x + 1, 0, std::nullopt, 0}), "leader: an answer from a peer it does not replicate to is done");
+	check(core.busy() && core.committed() < x, "leader: no lease step commits: " + c.state(1));
 }
 
 // The crash model (A3): 2's disk holds its batch while 3 is cut off; 2's answers acknowledge only
@@ -939,7 +1094,7 @@ int main(int argc, char** argv) {
 		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
 		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
 		{"overlap", overlap}, {"keepalive", keepalive}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
-		{"overlap-answer", overlap_answer},
+		{"overlap-answer", overlap_answer}, {"lease-table", lease_table}, {"leader-answers", leader_answers},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

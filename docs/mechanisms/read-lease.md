@@ -264,13 +264,20 @@ The control frame bound grows from 76 to 108 bytes.
   write acknowledged before its anchor.
 - `driver_test lease_refused`: `Driver::open` refuses `lease_drift` and leaves no row.
 - `test/read_lease_test.cc` `overlap`, `overlap-leader`, `overlap-crash`, `overlap-answer`,
-  `keepalive`: the lease step by value (an answer during a persist acknowledges the durable log
-  only, grants taken at once; a leader persisting 1.5 s keeps every lease; a follower crashing
-  mid-persist acknowledged none of it; a persisting leader steps every answer whole and sends the
-  next flight as the commit persists; a steady-state keepalive is done).
-- `worker_test --lease-cover`: the held append gives way to one that covers it, not to one that
-  does not.
+  `keepalive`, `lease-table`, `leader-answers`: the lease step by value. An answer during a
+  persist acknowledges the durable log only, grants taken at once; a leader persisting 1.5 s keeps
+  every lease; a follower crashing mid-persist acknowledged none of it; a persisting leader holds
+  the answers that complete its flights, credited at arrival, and steps them whole one per persist
+  end. `lease-table` checks the follower table row by row in each persist state (answer and done),
+  a witness's keepalive, and `Core::covers`; `leader-answers` checks the leader table.
+- `worker_test --lease-cover` and `--lease-slot`: the slot by value. A held append gives way to one
+  that covers it, not to one that does not; the slot holds while the Worker waits on its own
+  storage with the Core idle; a done frame frees its link; another sender takes its own slot; a
+  later frame of a held one's link waits behind it; a held frame waits while the Worker's output
+  does and steps whole once the Worker can; a persisting leader holds answers the same way.
 - `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
-  faultfs, storage held 300-600 ms, steady writes: every append without entries answered on
-  arrival, the leader's lease never lapsing, a follower's lease left after every grant.
+  faultfs, every storage operation (persists and maintenance) held 300-600 ms, steady writes:
+  every append without entries answered on arrival, the leader's lease never lapsing, a
+  follower's lease left after every grant, and every write taken applied everywhere once the
+  writes stop.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

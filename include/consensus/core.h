@@ -346,13 +346,13 @@ public:
 		return it == entries.begin() || std::prev(it)->until <= now_ ? 0 : std::prev(it)->until;
 	}
 	// Read leases: the part of a frame the lease reads, stepped when the host cannot hand the frame
-	// over yet (the Worker is Busy: a persistence outstanding): at a follower its leader's append
-	// (contact, grant, an answer for what its durable log holds), at a leader an answer (CheckQuorum,
-	// echo, anchor). `done`: nothing of the frame is left for its step (docs/mechanisms/read-lease.md,
-	// "The lease step"). The frame is not moved; stepping it again changes nothing. `funded`: the host
-	// holds the storage for the commit an answer may allow; a persisting leader steps one whole only then.
+	// over yet (the Worker waits: a persistence outstanding, its own storage): at a follower its
+	// leader's append (contact, grant, an answer for what its durable log holds), at a leader an
+	// answer (CheckQuorum, echo, anchor). `done`: nothing of the frame is left for its step
+	// (docs/mechanisms/read-lease.md, "The lease step"). The frame is not moved; stepping it again
+	// changes nothing.
 	struct LeaseStep { Actions actions; bool done = false; };
-	LeaseStep lease_step(const Receive& receive, bool funded) {
+	LeaseStep lease_step(const Receive& receive) {
 		LeaseStep result;
 		if (!held_ || !started_ || retiring_ || role_ == Role::Fenced || install_ || !receive.more.empty() ||
 			receive.authenticated_peer == configuration_.local || receive.authenticated_peer == 0) { return result; }
@@ -361,13 +361,25 @@ public:
 			now_ = std::max(now_, receive.at);
 			if (auto request = std::get_if<AppendRequest>(&receive.message)) { result.done = lease_append(receive.authenticated_peer, *request, result.actions); }
 			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
-				// While it persists, the whole answer but its sends; otherwise its lease part.
-				if (busy() && funded) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }
-				else { result.done = credit_answer(receive.authenticated_peer, *response); }
+				result.done = credit_answer(receive.authenticated_peer, *response);
 			}
 		}
 		catch (const std::exception& error) { fence(error.what(), result.actions); }
 		return result;
+	}
+	// Read leases: `later`, from the sender of a frame the host holds, does everything the held one's
+	// step would, so it takes the held one's place (read-lease.md, "The lease step"). An append in the
+	// held one's term checking the log at or below its `previous` (log matching: a match there is a
+	// match below), with its entries, a commit as high, and its read probe; or, both successes in one
+	// term, an answer acknowledging as much and the held one's read probe.
+	static bool covers(const Message& later, const Message& held) {
+		if (auto h = std::get_if<AppendRequest>(&held)) {
+			auto l = std::get_if<AppendRequest>(&later);
+			return l && l->term == h->term && l->previous <= h->previous && l->previous + l->entries.size() >= h->previous + h->entries.size() &&
+				l->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);
+		}
+		auto h = std::get_if<AppendResponse>(&held), l = std::get_if<AppendResponse>(&later);
+		return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);
 	}
 	// The closed state, when this replica can close now: started, not fenced or retiring,
 	// nothing persisting or out for application, applied at the commit index and a checkpoint
@@ -898,8 +910,10 @@ private:
 		}
 		output = std::move(completed.deferred);
 		if (completed.elected) { become_leader(output); }
-		// The drive sends what answers stepped during the persist owe before a commit persists.
-		if (!pending_) { deliver(output); ready_reads(output); drive(output, false); advance_commit(output); }
+		if (!pending_) {
+			advance_commit(output);
+			if (!pending_) { deliver(output); ready_reads(output); drive(output, false); }
+		}
 	}
 	void handle(StorageFault failure, Actions& output) { fence(std::move(failure.error), output); }
 	std::optional<InstallRejectReason> install_rejection(const InstallPrepared& request) const {
@@ -1715,8 +1729,6 @@ private:
 		return response.read_probe != at->read_probe || (response.success && response.matched != at->through);
 	}
 	void receive_message(NodeId source, AppendResponse response, StorageBatch&, Actions& output) { receive_answer(source, response, output); }
-	// A leader that persists sends nothing for it: the drive after its persist sends what it owes
-	// (read-lease.md, "The lease step").
 	void receive_answer(NodeId source, const AppendResponse& response, Actions& output) {
 		if (role_ != Role::Leader || response.term != hard_.term || credit_answer(source, response)) { return; }
 		auto& peer = peers_.find(source)->second;
@@ -1755,7 +1767,6 @@ private:
 			peer.retry_after = peer.next < previous_next ? 0 : deadline(timing_.rpc_timeout);
 			peer.reset_flights(peer.next);  // later flights carry a failed prefix
 		}
-		if (busy()) { return; }
 		auto needed = needed_probe(source);
 		if (peer.next <= last_index() || needed || peer.requested) {
 			replicate(source, peer, output, needed);
@@ -1769,7 +1780,7 @@ private:
 		peer.next = std::max(peer.next, peer.matched + 1);
 		if (peer.flights.empty() || peer.flights.front().previous <= peer.matched) { peer.verified = true; }
 		if (!peer.blocked) { peer.retry_after = 0; }
-		if (transfer_ && transfer_->target == source && !busy()) { timeout_now(output); }
+		if (transfer_ && transfer_->target == source) { timeout_now(output); }
 	}
 	void acknowledge_read(NodeId source, Token probe) {
 		if (!probe) { return; }

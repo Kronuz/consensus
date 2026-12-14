@@ -260,10 +260,16 @@ int main(int argc, char** argv) {
 		c.pass();
 		changes += c.leader() != elected;
 	}
-	// The writes taken drain: every one commits and applies everywhere.
+	// The writes taken drain: every one commits and applies everywhere. Each of a write's four
+	// storage stages (the leader's entry, a follower's, the leader's commit, a follower's) may first
+	// wait out a maintenance operation as slow as a persist: eight of the slowest and a second.
 	c.measuring = false;
-	for (const auto drained = c.now + 3 * persist_max + 500; c.now < drained;) { c.pass(); }
 	const auto& leader = *c.node(elected).worker;
+	const auto drained = [&] {
+		return leader.committed() == leader.last_index() &&
+			std::all_of(c.nodes.begin(), c.nodes.end(), [&](const auto& n) { return n.second.worker->applied_index() == leader.last_index(); });
+	};
+	for (const auto until = c.now + 8 * persist_max + 1000; c.now < until && !drained();) { c.pass(); }
 	std::printf("persist %llu-%llu ms: %llu writes accepted, %llu applied at the leader, %llu storage operations\n",
 		(unsigned long long)persist_min, (unsigned long long)persist_max, (unsigned long long)written, (unsigned long long)leader.applied_index(), (unsigned long long)c.persists);
 	std::printf("answer delay of appends without entries: %zu answered, %zu unanswered, p50 %llu, max %llu ms\n", c.delays.size(), c.arrived.size(),

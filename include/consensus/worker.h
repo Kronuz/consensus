@@ -319,7 +319,7 @@ public:
 		if (closing_ || fenced() || !core_) { return false; }
 		if (maintenance_io_ || io_job_) { return (maintenance_io_ && maintenance_io_->done()) || (io_job_ && io_job_->done()); }
 		return !store_.accounting() || !initialization_.empty() || maintenance_due() || persist_ || application_ || completion_ ||
-			activation_completion_ || (timer_blocked_ && !cutover_debt_) || preparation_runnable() || source_runnable() || !held_.empty();
+			activation_completion_ || (timer_blocked_ && !cutover_debt_) || preparation_runnable() || source_runnable() || steps_held();
 	}
 	Index base_index() const noexcept { return core_ ? core_->base_index() : 0; }
 	LogBoundary base_boundary() const noexcept { return core_ ? core_->base_boundary() : LogBoundary{}; }
@@ -694,7 +694,7 @@ private:
 				}
 				maintenance(); return fenced() ? TurnResult::Fenced : maintenance_io_ ? TurnResult::IOPending : capture_funding_pressure_ ? TurnResult::Pressure : TurnResult::Maintenance;
 			}
-			if (!held_.empty()) { return submit_held(); }
+			if (steps_held()) { return submit_held(); }
 			auto result = try_submit(current_time);
 			return result == SubmitResult::Accepted ? TurnResult::Idle : result == SubmitResult::Pressure ? TurnResult::Pressure :
 				result == SubmitResult::Fenced ? TurnResult::Fenced : TurnResult::Blocked;
@@ -731,61 +731,47 @@ private:
 		published_ = Publication{{capture.through, capture.term}, snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt, store_.frontier().generation};
 		checkpoint_.reset(); from_capture_.reset();
 	}
-	// D15: while a batch persists, holds a follower's next Append request when it continues
-	// the held chain from the same leader within the bounds; plan_event validated it.
-	// Read leases without follower batching: holds one Append of any kind, its lease part already
-	// stepped, so its link reads on; a later one that covers it takes its place
-	// (docs/mechanisms/read-lease.md, "The lease step").
-	bool hold(Event& event) {
-		if (!ready() || !core_->busy()) { return false; }
-		auto receive = std::get_if<Receive>(&event);
-		auto append = receive && receive->more.empty() ? std::get_if<AppendRequest>(&receive->message) : nullptr;
-		if (!append) { return false; }
+	// Holds a frame the Worker cannot step yet, one Receive per sender (docs/mechanisms/read-lease.md,
+	// "The lease step"). Read leases without follower batching: any frame, its lease part stepped, so
+	// its link reads on; a later one that covers it takes its place. D15, while a batch persists: a
+	// leader's appends that continue the held chain within the bounds, stepped as one Receive;
+	// plan_event validated them.
+	bool hold(Receive& receive) {
+		if (!ready() || !receive.more.empty()) { return false; }
+		auto slot = std::find_if(held_.begin(), held_.end(), [&](const Receive& held) { return held.authenticated_peer == receive.authenticated_peer; });
 		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries) {
-			if (!timing_.lease_drift || (!held_.empty() && !covers(receive->authenticated_peer, *append))) { return false; }
-			held_.clear();
-			held_peer_ = receive->authenticated_peer; held_at_ = receive->at;
-			held_.push_back(std::move(*append));
+			if (!timing_.lease_drift) { return false; }
+			if (slot == held_.end()) { held_.push_back(std::move(receive)); }
+			else if (Core::covers(receive.message, slot->message)) { *slot = std::move(receive); }
+			else { return false; }
 			return true;
 		}
-		if (append->entries.empty()) { return false; }
-		if (!held_.empty()) {
-			const auto& last = held_.back();
-			if (receive->authenticated_peer != held_peer_ || append->term != last.term || append->previous != last.previous + last.entries.size()) { return false; }
+		auto append = std::get_if<AppendRequest>(&receive.message);
+		if (!core_->busy() || !append || append->entries.empty() || (!held_.empty() && slot == held_.end())) { return false; }
+		if (slot != held_.end()) {
+			const auto& last = slot->more.empty() ? std::get<AppendRequest>(slot->message) : slot->more.back();
+			if (append->term != last.term || append->previous != last.previous + last.entries.size()) { return false; }
 		}
 		std::size_t bytes = 0;
 		for (const auto& e : append->entries) { bytes += e.payload.size(); }
 		if (held_entries_ > scheduling_.follower_batch_entries || append->entries.size() > scheduling_.follower_batch_entries - held_entries_ || held_bytes_ > scheduling_.follower_batch_bytes || bytes > scheduling_.follower_batch_bytes - held_bytes_) { return false; }
-		held_peer_ = receive->authenticated_peer; held_bytes_ += bytes; held_entries_ += append->entries.size(); held_at_ = std::max(held_at_, receive->at);
-		held_.push_back(std::move(*append));
+		held_bytes_ += bytes; held_entries_ += append->entries.size();
+		if (slot == held_.end()) { held_.push_back(std::move(receive)); }
+		else { slot->at = std::max(slot->at, receive.at); slot->more.push_back(std::move(*append)); }
 		return true;
 	}
-	// The commit a persisting leader's answers may allow persists after its batch, from the pack's next
-	// permit: one the batch's event left, or one reserved here (as a Receive's plan reserves one).
-	bool fund_commit() {
-		if (pack_next_ < pack_count_ && pack_[pack_next_]) { return true; }
-		auto permit = store_.reserve_append(kronuz::journal::AdmissionClass::Control, storage_batch_size(true, false));
-		if (!permit) { return false; }
-		release_pack(); pack_[0] = std::move(permit); pack_count_ = 1;
-		return true;
+	bool holds(NodeId peer) const noexcept {
+		return std::any_of(held_.begin(), held_.end(), [&](const Receive& held) { return held.authenticated_peer == peer; });
 	}
-	// The held Append's step does nothing `append` from the same sender in its term does not: it
-	// checks the log at or below the held one's `previous` (log matching: a match there is a match
-	// below), carries its entries, a commit as high, and its read probe, if any. The held one's lease
-	// part (contact, grant, first answer) was stepped at its arrival.
-	bool covers(NodeId peer, const AppendRequest& append) const {
-		const auto& held = held_.front();
-		return peer == held_peer_ && append.term == held.term && append.previous <= held.previous &&
-			append.previous + append.entries.size() >= held.previous + held.entries.size() && append.commit >= held.commit &&
-			(!held.read_probe || held.read_probe == append.read_probe);
-	}
-	// Steps the held appends as one Receive, at the newest receipt among them (the vote guard runs
-	// from it). Refused, they are dropped: the leader resends what it hears nothing about.
+	// A held frame steps at a turn that can step a Receive; a leased Worker keeps it until then
+	// (D15 steps its chain at the next turn, refused or not).
+	bool steps_held() const noexcept { return !held_.empty() && !(timing_.lease_drift && waits(nullptr, false)); }
+	// Steps the oldest held frame (D15's chain at its newest receipt: the vote guard runs from it).
+	// Refused, it is dropped: its sender resends what it hears nothing about; a leased Worker that
+	// waits again holds it again.
 	TurnResult submit_held() {
-		Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};
-		for (std::size_t i = 1; i < held_.size(); ++i) { merged.more.push_back(std::move(held_[i])); }
-		held_.clear(); held_bytes_ = held_entries_ = 0; held_at_ = 0;
-		Event event = std::move(merged);
+		Event event = std::move(held_.front()); held_.erase(held_.begin());
+		if (held_.empty()) { held_bytes_ = held_entries_ = 0; }
 		const auto result = submit_retained(event, false);
 		return result == SubmitResult::Accepted ? TurnResult::Idle : result == SubmitResult::Pressure ? TurnResult::Pressure :
 			result == SubmitResult::Fenced ? TurnResult::Fenced : TurnResult::Blocked;
@@ -925,23 +911,24 @@ private:
 		}
 		if (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }
 		if (fenced()) { return SubmitResult::Fenced; }
-		// A proposal joins Core's staged batch, even while a persistence is out, when the batch takes
-		// it (docs/DRIVER.md, Pipelined proposals); otherwise it waits with the caller.
 		auto* proposal = std::get_if<Propose>(&event);
-		const bool waits = !ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || completion_ || application_ ||
-			(proposal ? !core_->takes(proposal->command.size()) : core_->busy());
-		// Read leases: a frame that waits has its lease part stepped now; one with nothing else left
-		// is done (docs/mechanisms/read-lease.md, "The lease step").
-		if (auto* receive = std::get_if<Receive>(&event); receive && waits && !maintenance_tick && ready() && output_.empty()) {
+		auto* receive = std::get_if<Receive>(&event);
+		const bool waiting = waits(proposal, maintenance_tick);
+		// Read leases: a frame the Worker cannot step now (it waits, or its sender's held frame is
+		// ahead of it) has its lease part stepped; one with nothing else left is done, any other takes
+		// its sender's slot or waits with the host (docs/mechanisms/read-lease.md, "The lease step").
+		if (receive && timing_.lease_drift && (waiting || holds(receive->authenticated_peer))) {
+			if (!ready() || !output_.empty()) { return SubmitResult::Busy; }
 			try {
-				auto step = core_->lease_step(*receive, core_->busy() && std::holds_alternative<AppendResponse>(receive->message) && fund_commit());
+				auto step = core_->lease_step(*receive);
 				ingest(std::move(step.actions));
 				if (fenced()) { return SubmitResult::Fenced; }
 				if (step.done) { return SubmitResult::Accepted; }
 			} catch (const std::exception& error) { fail(error.what()); return SubmitResult::Fenced; }
+			return hold(*receive) ? SubmitResult::Accepted : SubmitResult::Busy;
 		}
-		if (!maintenance_tick && hold(event)) { return SubmitResult::Accepted; }
-		if (waits) { return SubmitResult::Busy; }
+		if (receive && !timing_.lease_drift && hold(*receive)) { return SubmitResult::Accepted; }  // D15
+		if (waiting) { return SubmitResult::Busy; }
 		// A repair or an install request waits for a checkpoint or image in flight, and for a
 		// delivered range: the capture predates it, and the request stops delivery.
 		if ((std::holds_alternative<Repair>(event) || std::holds_alternative<RequestInstall>(event)) && (checkpoint_ || delivered_)) { return SubmitResult::Busy; }
@@ -1333,6 +1320,13 @@ private:
 		return std::max(std::uint64_t{512ull * 1024 * 1024}, limits ? limits->application_bytes : 0);
 	}
 	bool maintenance_due() const noexcept { return foreground_ >= scheduling_.foreground_burst; }
+	// The Worker cannot step an event now: a proposal waits for Core's staged batch to take it (even
+	// while a persistence is out: docs/DRIVER.md, Pipelined proposals), any other event for the
+	// Core's slot; maintenance owed holds all but a maintenance Tick.
+	bool waits(const Propose* proposal, bool maintenance_tick) const noexcept {
+		return !ready() || !output_.empty() || ((maintenance_due() || timer_blocked_) && !maintenance_tick) || cutover_debt_ || completion_ || application_ ||
+			(proposal ? !core_->takes(proposal->command.size()) : core_->busy());
+	}
 	void unopened() const { if (core_ || from_capture_ || failed_) { throw std::logic_error("worker already opened or fenced"); } }
 	void release_pack() { for (auto& permit : pack_) { permit.reset(); } pack_count_ = pack_next_ = 0; }
 	void release_permits() { release_pack(); staged_permit_.reset(); staged_continuation_.reset(); persist_permit_.reset(); }
@@ -1468,10 +1462,8 @@ private:
 	std::optional<Persist> persist_;
 	std::optional<Persisted> completion_;
 	std::optional<Applied> application_;
-	std::vector<AppendRequest> held_;  // D15: appends received while a batch persisted
-	NodeId held_peer_ = 0;
-	std::size_t held_bytes_ = 0, held_entries_ = 0;
-	std::uint64_t held_at_ = 0;  // the newest Receive::at among the held appends
+	std::vector<Receive> held_;  // frames received but not yet stepped, one per sender (hold)
+	std::size_t held_bytes_ = 0, held_entries_ = 0;  // D15: the held chain's
 	std::optional<InstallActivated> activation_completion_;
 	std::optional<Fenced> terminal_;
 	std::shared_ptr<char> checkpoint_owner_ = std::make_shared<char>();

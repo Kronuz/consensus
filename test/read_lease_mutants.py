@@ -63,7 +63,7 @@ CASES = {
     # A restarted lone voter elects itself at once (X5), inside its start guard.
     "lone-unguarded": ("lone-restart", (C, "\t\t\t\tif (held_ && hard_.term && heard_from_leader()) { election_deadline_ = leader_contact_ + timing_.election_min; return; }\n", "")),
     # The Worker steps its held appends at the Core's last clock, not at their receipt.
-    "held-unstamped": ("worker:--lease-held", (W, "Receive merged{held_peer_, std::move(held_.front()), {}, held_at_};", "Receive merged{held_peer_, std::move(held_.front()), {}};")),
+    "held-unstamped": ("worker:--lease-held", (W, "Event event = std::move(held_.front()); held_.erase(held_.begin());", "held_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
     # Without leases a frame's time still moves the clock.
     "stamped-without-lease": ("at-zero", (C, "if (held_) { now_ = std::max(now_, receive.at); }", "now_ = std::max(now_, receive.at);")),
     # The lease step (A2): a follower acknowledges the appended, not the durable, log while it persists.
@@ -77,26 +77,47 @@ CASES = {
     # A persisting leader sends no keepalive.
     "busy-no-keepalive": ("overlap-leader", (C, "\t\tfor (auto& [id, peer] : peers_) { lease_keepalive(id, peer, output); }\n", "")),
     # A persisting leader credits no answer until its batch persists.
-    "busy-no-credit": ("overlap-leader", (C, "if (busy() && funded) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }", "if (busy()) { result.done = false; }")),
-    # A persisting leader steps only an answer's lease part: the rest waits for the persist, and holds its link.
-    "busy-answer-held": ("overlap-answer", (C, "if (busy() && funded) { receive_answer(receive.authenticated_peer, *response, result.actions); result.done = true; }", "if (false) {}")),
-    # The commit a persist allows persists before the drive sends what the answers stepped during it owe.
-    "persisted-commit-first": ("overlap-answer", (C, "if (!pending_) { deliver(output); ready_reads(output); drive(output, false); advance_commit(output); }",
-                                                  "if (!pending_) { advance_commit(output); if (!pending_) { deliver(output); ready_reads(output); drive(output, false); } }")),
+    "busy-no-credit": ("overlap-leader", (C, "result.done = credit_answer(receive.authenticated_peer, *response);", "result.done = busy() ? false : credit_answer(receive.authenticated_peer, *response);")),
+    # The lease step (leader): the answer completing a flight is done, its acknowledgement lost.
+    "completing-done": ("leader-answers", (C, "return response.read_probe != at->read_probe || (response.success && response.matched != at->through);", "return true;")),
+    # The lease step (leader): a superseded success acknowledging more than the peer's matched is done.
+    "superseded-progress-done": ("leader-answers", (C, "(held_ && !response.read_probe && response.matched <= peer.matched)", "held_")),
+    # The lease step (follower): a frame with a commit to learn is done.
+    "commit-done": ("lease-table", (C, "std::min(request.commit, verified) <= hard_.commit_index &&\n", "")),
+    # The lease step (follower): an append with entries to add is done.
+    "entries-done": ("lease-table", (C, "return present == request.entries.size() && matched == verified && ", "return matched == verified && ")),
+    # The lease step (follower): a frame answered only for the durable part of what it verifies is done.
+    "partial-done": ("lease-table", (C, "return present == request.entries.size() && matched == verified && ", "return present == request.entries.size() && ")),
+    # Covers: a later append with a lower commit replaces the held one's.
+    "cover-commit": ("lease-table", (C, "\t\t\t\tl->commit >= h->commit && (!h->read_probe", "\t\t\t\t(!h->read_probe")),
+    # Covers: a later append without the held one's read probe replaces it.
+    "cover-probe": ("lease-table", (C, "\t\t\t\tl->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);", "\t\t\t\tl->commit >= h->commit;")),
+    # Covers: no answer replaces a held one: a resend's answer holds its link.
+    "answer-cover-off": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return false;")),
+    # Covers: any answer replaces a held one, acknowledging less or failing.
+    "answer-cover-any": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return h && l;")),
     # A persisting leader asks for no Tick.
     "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
     # A peer whose flight is out hears no keepalive.
     "flight-no-keepalive": ("append-overlap", (C, "\t\t\tif (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }\n", "")),
     # The Worker steps no lease part of a frame it refuses.
-    "worker-no-lease-step": ("append-overlap", (W, "receive && waits && !maintenance_tick && ready() && output_.empty()) {", "receive && false) {")),
-    # A leased follower's Worker holds no append it cannot step whole: the frame holds its link.
-    "lease-hold-off": ("append-overlap", (W, "\t\t\tif (!timing_.lease_drift || (!held_.empty() && !covers(receive->authenticated_peer, *append))) { return false; }\n", "\t\t\treturn false;\n")),
-    # A persisting leader steps an answer whole with no storage held for the commit it allows.
-    "commit-unfunded": ("append-overlap", (W, "std::holds_alternative<AppendResponse>(receive->message) && fund_commit());", "std::holds_alternative<AppendResponse>(receive->message));")),
-    # A held append never gives way: a later one that covers it holds its link.
-    "held-uncovered": ("worker:--lease-cover", (W, "(!held_.empty() && !covers(receive->authenticated_peer, *append))", "!held_.empty()")),
-    # Any later append replaces the held one, covering it or not.
-    "held-any": ("worker:--lease-cover", (W, "(!held_.empty() && !covers(receive->authenticated_peer, *append))", "false")),
+    "worker-no-lease-step": ("worker:--lease-slot", (W, "if (receive && timing_.lease_drift && (waiting || holds(receive->authenticated_peer))) {", "if (receive && false) {")),
+    # The Worker steps a frame's lease part only while its Core persists, not while it waits on its own storage.
+    "lease-step-busy-only": ("worker:--lease-slot", (W, "(waiting || holds(receive->authenticated_peer))", "(core_->busy() || holds(receive->authenticated_peer))")),
+    # A frame passes its link's held one: the link's order breaks.
+    "held-passed": ("worker:--lease-slot", (W, "(waiting || holds(receive->authenticated_peer))", "waiting")),
+    # A done frame takes its sender's slot instead of freeing its link.
+    "done-held": ("worker:--lease-slot", (W, "\t\t\t\tif (step.done) { return SubmitResult::Accepted; }\n", "")),
+    # A leased Worker holds no frame it cannot step whole: the frame holds its link.
+    "lease-hold-off": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\treturn false;\n")),
+    # The slot holds only while the Core persists, not while the Worker waits on its own storage.
+    "hold-busy-only": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\tif (!timing_.lease_drift || !core_->busy()) { return false; }\n")),
+    # A held frame steps while the Worker waits (its output, its storage): it is held again, and the host spins.
+    "held-while-waiting": ("worker:--lease-slot", (W, "!(timing_.lease_drift && waits(nullptr, false))", "true")),
+    # A held frame never gives way: a later one that covers it holds its link.
+    "held-uncovered": ("worker:--lease-cover", (W, "else if (Core::covers(receive.message, slot->message))", "else if (false)")),
+    # Any later frame replaces the held one, covering it or not.
+    "held-any": ("worker:--lease-cover", (W, "else if (Core::covers(receive.message, slot->message))", "else if (true)")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

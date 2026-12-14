@@ -6,6 +6,12 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-09
+
+### Changed
+
+- `Peers` pins voters by key: each `PeerOptions::pins` entry is the voter's `key_pin` (the SHA-256 of its certificate's DER SubjectPublicKeyInfo), as `NodePins` pins. `validate_peer_identity` and `authenticated_voter` compare `key_pin`, so a voter's renewed certificate for the same key keeps its identity and a CA-signed certificate for another key is refused. `certificate_fingerprint` is removed: callers compute pins with `key_pin(X509 *)` or `key_pin(EVP_PKEY *)` ([docs/mechanisms/admission.md](docs/mechanisms/admission.md), Keys, renewal and reload; `consensus_transport_authentication`; `test/transport/tls_mutants.py`).
+
 ## 2026-12-08
 
 ### Changed

@@ -106,7 +106,7 @@ struct Certificates {
 			auto leaf = make(name.c_str(), key.get(), authority.get(), authority_key.get(), static_cast<long>(node + 1));
 			write(directory / (name + ".key"), nullptr, key.get());
 			write(directory / (name + ".pem"), leaf.get(), nullptr);
-			pins.emplace(node, certificate_fingerprint(leaf.get()));
+			pins.emplace(node, key_pin(leaf.get()));
 		}
 	}
 	reactor::tls::Options tls(unsigned index) const {

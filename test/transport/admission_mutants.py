@@ -63,7 +63,7 @@ mutant_commit.MUTANTS = {
     "save-key-any-mode": (T + "admission_join.h", "\t\tif (file.secret && (handle->inspect().permissions & 077))\n",
                           "\t\tif (false)\n"),
     # A4: pins over the certificate's DER, not its key (renew: a renewed certificate is refused)
-    "pin-der": (T + "node_pins.h", "\t\tconst auto digest = key_pin(leaf.get());", "\t\tconst auto digest = certificate_fingerprint(leaf.get());"),
+    "pin-der": (T + "node_pins.h", "\t\tconst auto digest = key_pin(leaf.get());", "\t\tFingerprint digest{};\n\t\tunsigned length = 0;\n\t\t(void)X509_digest(leaf.get(), EVP_sha256(), digest.data(), &length);"),
     # A4: a reload keeps the links whose chain no longer verifies (reload)
     "reload-keeps-links": (T + "links.h", "\t\t\t\t\t++stats_.unverified;\n\t\t\t\t\tlink->connection->abort();", "\t\t\t\t\t++stats_.unverified;"),
     # A4: a reload keeps verifying against the old CAs (reload)

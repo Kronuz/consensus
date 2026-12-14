@@ -32,8 +32,9 @@
 //   - one leader leads throughout, takes writes steadily, and every write it takes commits and
 //     applies at every node once the writes stop.
 // It prints the answer delays, the leader's and the followers' lease left, the frames a follower
-// refused, and the persist count.
-//   usage: append_overlap_test [min max]   (ms; default 300 600)
+// refused, and the persist count; with `trace`, the first `trace` ms measured event by event (sends,
+// refusals and when their frame is taken, persists, the leader's lapses).
+//   usage: append_overlap_test [min max [trace]]   (ms; default 300 600, no trace)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
 
@@ -47,6 +48,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace kronuz::consensus;
@@ -59,6 +61,8 @@ int failures = 0;
 void check(bool value, const std::string& what) {
 	if (!value) { ++failures; std::printf("FAIL %s\n", what.c_str()); }
 }
+// A trace line: each argument printed as %llu.
+template <class... T> void trace_line(const char* format, T... values) { std::printf(format, static_cast<unsigned long long>(values)...); }
 
 // Detent's fixed-voter profile with leases: E 1,000 ms, heartbeat 100 ms, a 1% drift bound.
 constexpr Timing lease_timing{100, 500, 1000, 2000, 60000, false, 10000};
@@ -83,7 +87,9 @@ struct Cluster {
 	std::map<NodeId, Node> nodes;
 	RequestId request = 1;
 	std::uint64_t persists = 0;
-	bool measuring = false;
+	bool measuring = false, tracing = false;
+	std::uint64_t lapse_from = 0;  // traced: when the leader's lease lapsed
+	std::map<std::tuple<NodeId, NodeId, Token>, std::uint64_t> refused_at;  // traced: (node, sender, rpc) -> first refusal
 	// Measured while writing: answer delays of appends without entries, and lease left.
 	std::map<std::pair<NodeId, Token>, std::uint64_t> arrived;  // (follower, rpc) -> arrival
 	std::set<std::pair<NodeId, Token>> granted;  // (follower, rpc) of grants measured
@@ -113,6 +119,11 @@ struct Cluster {
 	void drain(Node& n) {
 		for (auto& action : n.worker->take_actions()) {
 			if (auto send = std::get_if<Send>(&action)) {
+				if (auto r = std::get_if<AppendRequest>(&send->message); r && tracing) {
+					trace_line("%llu send %llu->%llu rpc %llu previous %llu entries %llu commit %llu remaining %llu\n", now, n.id, send->peer, r->rpc, r->previous, r->entries.size(), r->commit, r->lease.remaining);
+				} else if (auto a = std::get_if<AppendResponse>(&send->message); a && tracing) {
+					trace_line("%llu answer %llu->%llu rpc %llu success %llu matched %llu\n", now, n.id, send->peer, a->rpc, a->success, a->matched);
+				}
 				if (auto response = std::get_if<AppendResponse>(&send->message); response && measuring) {
 					auto it = arrived.find({n.id, response->rpc});
 					if (it != arrived.end()) { delays.push_back(now - it->second); arrived.erase(it); }
@@ -131,6 +142,7 @@ struct Cluster {
 		for (int i = 0; i < 256; ++i) {
 			if (!n.io && (n.io = n.worker->take_io_operation())) {
 				n.io_due = now + persist_min + random() % (persist_max - persist_min + 1); ++persists;
+				if (tracing) { trace_line("%llu persist %llu until %llu\n", now, n.id, n.io_due); }
 			}
 			bool completed = false;
 			if (n.io && now >= n.io_due) { j::drive_synchronously(*n.io); n.io.reset(); completed = true; }
@@ -138,6 +150,21 @@ struct Cluster {
 			const auto result = n.worker->run_one(Tick{now, delay(n.id)});
 			drain(n);
 			if (!completed && (result == TurnResult::Idle || result == TurnResult::Blocked || result == TurnResult::IOPending)) { return; }
+		}
+	}
+	// Traced: a frame's first refusal, and how long after it the frame is taken.
+	void trace_refusal(Node& n, NodeId from, const Message& message, SubmitResult result) {
+		const auto* request = std::get_if<AppendRequest>(&message);
+		const auto* response = std::get_if<AppendResponse>(&message);
+		const auto key = std::make_tuple(n.id, from, request ? request->rpc : response ? response->rpc : 0);
+		if (result == SubmitResult::Busy || result == SubmitResult::Pressure) {
+			if (!refused_at.try_emplace(key, now).second) { return; }
+			if (request) { trace_line("%llu refused %llu<-%llu rpc %llu previous %llu entries %llu commit %llu, committed %llu\n", now, n.id, from, request->rpc, request->previous, request->entries.size(), request->commit, n.worker->committed()); }
+			else if (response) { trace_line("%llu refused %llu<-%llu answer rpc %llu success %llu matched %llu\n", now, n.id, from, response->rpc, response->success, response->matched); }
+			else { trace_line("%llu refused %llu<-%llu another message\n", now, n.id, from); }
+		} else if (auto it = refused_at.find(key); it != refused_at.end()) {
+			trace_line("%llu taken %llu<-%llu rpc %llu after %llu ms\n", now, n.id, from, std::get<2>(key), now - it->second);
+			refused_at.erase(it);
 		}
 	}
 	// Each link's frames in order; a refused frame holds the rest of its link.
@@ -155,6 +182,7 @@ struct Cluster {
 				if (append && append->lease.remaining && measuring && n.worker->role() == Role::Follower && granted.insert({n.id, append->rpc}).second) {
 					grant_left.push_back(std::int64_t(n.worker->lease_until(std::numeric_limits<Index>::max())) - std::int64_t(now));
 				}
+				if (tracing) { trace_refusal(n, from, frame.message, result); }
 				if (result == SubmitResult::Busy || result == SubmitResult::Pressure) {
 					if (append && measuring && n.worker->role() == Role::Follower) {
 						if (!append->entries.empty()) { ++refused_entries; } else if (append->commit > n.worker->committed()) { ++refused_commit; } else { ++refused_other; }
@@ -177,6 +205,8 @@ struct Cluster {
 				const auto left = std::int64_t(w.lease_until(w.applied_index())) - std::int64_t(now);
 				leader_left.push_back(left);
 				if (left <= 0) { ++lapses; }
+				if (tracing && left <= 0 && !lapse_from) { lapse_from = now; trace_line("%llu lapse at leader %llu, busy %llu\n", now, id, w.busy()); }
+				if (left > 0 && lapse_from) { trace_line("%llu lapse ends after %llu ms\n", now, now - lapse_from); lapse_from = 0; }
 			}
 		}
 		++now;
@@ -193,6 +223,7 @@ template <class T> T percentile(std::vector<T> values, double p) {
 
 int main(int argc, char** argv) {
 	const std::uint64_t persist_min = argc > 2 ? std::strtoull(argv[1], nullptr, 10) : 300, persist_max = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 600;
+	const std::uint64_t trace = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 0;
 	Cluster c(persist_min, persist_max);
 	// Open, start and elect node 1.
 	while (c.now < 30000) {
@@ -225,6 +256,7 @@ int main(int argc, char** argv) {
 			c.drain(c.node(id));
 		}
 		c.measuring = c.now >= settle;
+		c.tracing = c.measuring && c.now < settle + trace;
 		c.pass();
 		changes += c.leader() != elected;
 	}

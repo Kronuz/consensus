@@ -914,8 +914,8 @@ void lease_table() {
 		return s;
 	};
 	struct Verdict { std::optional<AppendResponse> answer; bool done = false; };
-	const auto lease = [](Solo& s, AppendRequest request, std::uint64_t at) {
-		auto step = s.core->lease_step(Receive{2, std::move(request), {}, at});
+	const auto lease = [](Solo& s, AppendRequest request, std::uint64_t at, NodeId from = 2) {
+		auto step = s.core->lease_step(Receive{from, std::move(request), {}, at});
 		const auto* r = find<AppendResponse>(step.actions);
 		return Verdict{r ? std::optional<AppendResponse>{*r} : std::nullopt, step.done};
 	};
@@ -940,8 +940,17 @@ void lease_table() {
 		check(!v.done && !v.answer, "own batch: an append past the log is not answered, and held: " + acked(v));
 		v = lease(s, append(10, 5, 1), 280);
 		check(!v.done && acked(v) == "a refusal", "own batch: a heartbeat past the log is refused at once, and held: " + acked(v));
-		v = lease(s, AppendRequest{1, 11, 2, 2, 1, 0, {}, 0, 22, {}}, 290);
-		check(!v.done && acked(v) == "a refusal", "own batch: one whose previous term differs is refused at once, and held: " + acked(v));
+	}
+	{
+		// A term mismatch needs entries of an earlier term: 1..2 are term 1's, leader 3 leads term 2.
+		auto s = durable();
+		s.receive(3, AppendRequest{2, 1, 0, 0, 0, 0, {}, 0, 33, {}}, 150);
+		s.core->step(Receive{3, AppendRequest{2, 2, 2, 1, 1, 0, {Entry{3, 2, EntryKind::Command, "c"}}, 0, 33, {}}, {}, 200});
+		check(s.core->busy() && s.core->term() == 2 && s.core->leader() == 3 && s.core->last_index() == 3, "own batch, term 2: entry 3 persists (f 3, D 2)");
+		auto v = lease(s, AppendRequest{2, 3, 2, 2, 1, 0, {}, 0, 33, {}}, 210, 3);
+		check(!v.done && acked(v) == "a refusal", "own batch: a heartbeat whose previous term differs from the log's is refused at once, and held: " + acked(v));
+		v = lease(s, AppendRequest{2, 4, 2, 2, 1, 0, {Entry{3, 2, EntryKind::Command, "c"}}, 0, 33, {}}, 220, 3);
+		check(!v.done && !v.answer, "own batch: an append whose previous term differs is not answered, and held: " + acked(v));
 	}
 	{
 		auto s = durable();
@@ -1013,6 +1022,7 @@ void leader_answers() {
 	c.host(1).hold_disk = true;
 	c.propose(1, "x");
 	const Index x = core.last_index();
+	c.step(1, Tick{c.clock(1), c.host(1).delay});  // as a Worker before each Persisted: the flights leave at 1's clock
 	c.complete_disk(1);  // x is durable: its flights go
 	c.propose(1, "y");
 	check(core.busy(), "leader: 1 persists y with x's flights out");

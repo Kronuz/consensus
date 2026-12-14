@@ -33,7 +33,7 @@
 //     applies at every node once the writes stop.
 // It prints the answer delays, the leader's and the followers' lease left, the frames a follower
 // refused, and the persist count; with `trace`, the first `trace` ms measured event by event (sends,
-// refusals and when their frame is taken, persists, the leader's lapses).
+// refusals and when their frame is taken, storage operations, applications, the leader's lapses).
 //   usage: append_overlap_test [min max [trace]]   (ms; default 300 600, no trace)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
@@ -130,6 +130,7 @@ struct Cluster {
 				}
 				node(send->peer).links[n.id].push_back({now + 1, send->message});
 			} else if (auto range = std::get_if<Committed>(&action)) {
+				if (tracing) { trace_line("%llu applies %llu through %llu\n", now, n.id, range->entries.back().index); }
 				n.worker->applied({range->entries.back().index});
 			} else if (auto fenced = std::get_if<Fenced>(&action)) {
 				check(false, "node " + std::to_string(n.id) + " fenced: " + fenced->reason);
@@ -142,7 +143,7 @@ struct Cluster {
 		for (int i = 0; i < 256; ++i) {
 			if (!n.io && (n.io = n.worker->take_io_operation())) {
 				n.io_due = now + persist_min + random() % (persist_max - persist_min + 1); ++persists;
-				if (tracing) { trace_line("%llu persist %llu until %llu\n", now, n.id, n.io_due); }
+				if (tracing) { trace_line("%llu persist %llu until %llu, busy %llu, applied %llu, committed %llu\n", now, n.id, n.io_due, n.worker->busy(), n.worker->applied_index(), n.worker->committed()); }
 			}
 			bool completed = false;
 			if (n.io && now >= n.io_due) { j::drive_synchronously(*n.io); n.io.reset(); completed = true; }
@@ -205,7 +206,11 @@ struct Cluster {
 				const auto left = std::int64_t(w.lease_until(w.applied_index())) - std::int64_t(now);
 				leader_left.push_back(left);
 				if (left <= 0) { ++lapses; }
-				if (tracing && left <= 0 && !lapse_from) { lapse_from = now; trace_line("%llu lapse at leader %llu, busy %llu\n", now, id, w.busy()); }
+				if (tracing && left <= 0 && !lapse_from) {
+					lapse_from = now;
+					trace_line("%llu lapse at leader %llu, busy %llu, applied %llu, committed %llu, lease over its log until %llu, storage until %llu\n", now, id, w.busy(),
+						w.applied_index(), w.committed(), w.lease_until(w.last_index()), node(id).io ? node(id).io_due : 0);
+				}
 				if (left > 0 && lapse_from) { trace_line("%llu lapse ends after %llu ms\n", now, now - lapse_from); lapse_from = 0; }
 			}
 		}

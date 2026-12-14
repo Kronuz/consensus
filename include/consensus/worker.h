@@ -733,11 +733,20 @@ private:
 	}
 	// D15: while a batch persists, holds a follower's next Append request when it continues
 	// the held chain from the same leader within the bounds; plan_event validated it.
+	// Read leases without follower batching: holds one Append of any kind, its lease part already
+	// stepped, so its link reads on (docs/mechanisms/read-lease.md, "The lease step").
 	bool hold(Event& event) {
-		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries || !ready() || !core_->busy()) { return false; }
+		if (!ready() || !core_->busy()) { return false; }
 		auto receive = std::get_if<Receive>(&event);
 		auto append = receive && receive->more.empty() ? std::get_if<AppendRequest>(&receive->message) : nullptr;
-		if (!append || append->entries.empty()) { return false; }
+		if (!append) { return false; }
+		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries) {
+			if (!timing_.lease_drift || !held_.empty()) { return false; }
+			held_peer_ = receive->authenticated_peer; held_at_ = receive->at;
+			held_.push_back(std::move(*append));
+			return true;
+		}
+		if (append->entries.empty()) { return false; }
 		if (!held_.empty()) {
 			const auto& last = held_.back();
 			if (receive->authenticated_peer != held_peer_ || append->term != last.term || append->previous != last.previous + last.entries.size()) { return false; }

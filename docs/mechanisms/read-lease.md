@@ -155,9 +155,20 @@ Receive&)`, which the Worker calls for a Receive it refuses (with an empty outpu
 | Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, a witness's truncation bound kept (only a witness reads it), the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
 | Leader: an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
 
+A frame that is not done would hold its link (and every keepalive behind it) until the persist
+ends, so the Worker keeps one: without follower batching, a leased follower's Worker holds the first
+Append it cannot step whole in the D15 slot (`hold`), Accepted, and the frames behind it are read.
 Any other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.
-Stepping it again changes nothing: the ring answers an rpc once, a grant already taken is
-dominated. A refusal is answered early only for an append without entries: an earlier append still
+Stepping a frame again changes nothing: the ring answers an rpc once, a grant already taken is
+dominated.
+
+| Held slot (no follower batching) | A refused Append, not done | Any other refused frame | A turn with the Core idle |
+| --- | --- | --- | --- |
+| Empty | held, Accepted: its link reads on | Busy | nothing |
+| One Append | Busy | Busy | stepped whole at its receipt; refused there, dropped (its leader resends) |
+
+With follower batching the slot is D15's chain of entry-bearing appends, as before; without
+`lease_drift` it holds nothing. A refusal is answered early only for an append without entries: an earlier append still
 waiting for its step may extend the log a later one checks. Without `lease_drift` nothing here
 runs.
 

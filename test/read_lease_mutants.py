@@ -84,6 +84,8 @@ CASES = {
     "flight-no-keepalive": ("append-overlap", (C, "\t\t\tif (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }\n", "")),
     # The Worker steps no lease part of a frame it refuses.
     "worker-no-lease-step": ("append-overlap", (W, "receive && waits && !maintenance_tick && ready() && output_.empty()) {", "receive && false) {")),
+    # A leased follower's Worker holds no append it cannot step whole: the frame holds its link.
+    "lease-hold-off": ("append-overlap", (W, "\t\t\tif (!timing_.lease_drift || !held_.empty()) { return false; }\n", "\t\t\treturn false;\n")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

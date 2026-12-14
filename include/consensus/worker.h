@@ -608,9 +608,10 @@ private:
 				finish_maintenance_io(); return fenced() ? TurnResult::Fenced : TurnResult::Maintenance;
 			}
 			if (io_job_) {
+				// A leased leader's keepalives go while it persists: into an empty output batch only.
+				if (!io_job_->done() && !output_.empty()) { return TurnResult::IOPending; }
 				if (!io_job_->done()) {
-					// A leased leader's keepalives go while it persists: into an empty output batch only.
-					if (io_persist_token_ && core_->busy() && output_.empty()) { ingest(core_->step(current_time)); }
+					if (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }
 					return TurnResult::IOPending;
 				}
 				io_job_->result();

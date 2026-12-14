@@ -1365,7 +1365,8 @@ private:
 	// "The lease step"): the contact and the grant, and the rpc's first answer capped at the durable
 	// log. A refusal answers only an append without entries: an earlier one still waiting for its
 	// step may extend the log it checks. True when its step would add nothing: every entry present,
-	// no commit to learn, the witness bound kept, and the answer whole.
+	// no commit to learn, a witness's truncation bound kept (only a witness reads it), and the answer
+	// whole.
 	bool lease_append(NodeId source, const AppendRequest& request, Actions& output) {
 		if (role_ != Role::Follower || source != leader_ || request.term != hard_.term || hard_.term != durable_.term) { return false; }
 		follower(source, output); leader_contact_ = now_;
@@ -1387,7 +1388,7 @@ private:
 		const Index verified = request.previous + present, matched = std::min(verified, durable_last());
 		answer(AppendResponse{hard_.term, request.rpc, true, matched, matched + 1, request.read_probe});
 		return present == request.entries.size() && matched == verified && std::min(request.commit, verified) <= hard_.commit_index &&
-			std::min({request.data_matched, verified, request.commit}) == witness_bound_;
+			(!witness_self() || std::min({request.data_matched, verified, request.commit}) == witness_bound_);
 	}
 	// The host's request for the deferred NoOp (lazy-noop.md): placed like a proposal; Current
 	// once the term has its entry.
@@ -1463,11 +1464,10 @@ private:
 			receive_append(receive.authenticated_peer, std::move(more), batch, deferred, now);
 		}
 		if (changed || hard_ != durable_) { batch.hard = hard_; }
-		const bool persists = batch.hard || batch.log;
-		if (persists) { persist(std::move(batch), std::move(deferred), output); }
+		if (batch.hard || batch.log) { persist(std::move(batch), std::move(deferred), output); }
 		else { output = std::move(deferred); }
 		for (auto& answer : answers) { output.push_back(std::move(answer)); }
-		if (!persists) {
+		if (!pending_) {
 			advance_commit(output);
 			if (!pending_) { deliver(output); ready_reads(output); }
 		}

@@ -2743,6 +2743,33 @@ void lease_slot() {
 		check(l.worker.committed() >= x, "slot, leader: once y persists the held answers step whole and x commits: " + std::to_string(l.worker.committed()));
 		check(flight(2, x + 1) && flight(3, x + 1), "slot, leader: and y goes to 2 and 3");
 	}
+	{
+		// Burst 1: a maintenance operation starts at the turn after every completion, so the one after
+		// x's commit starts with x's application owed and the Core idle.
+		SlotNode m("lease-slot-maintenance", 1, lease);
+		m.respond = true;
+		for (unsigned t = 0; t < 800 && (m.worker.role() != Role::Leader || m.worker.applied_index() < 1); ++t) { m.now += 5; m.turn(); }
+		check(m.worker.role() == Role::Leader && m.worker.applied_index() >= 1, "slot, maintenance: 1 leads with its term's entry applied");
+		for (unsigned t = 0; t < 40; ++t) { m.now += 5; m.turn(); }
+		const Index before = m.worker.committed();
+		check(m.worker.try_submit(Propose{1, "x"}) == SubmitResult::Accepted, "slot, maintenance: x is proposed");
+		for (unsigned t = 0; t < 100 && !(m.worker.committed() > before && m.worker.applied_index() < m.worker.committed()); ++t) { m.now += 1; m.turn(); }
+		const Index x = m.worker.committed();
+		check(x > before && m.worker.applied_index() < x && !m.job, "slot, maintenance: x commits, its application owed: committed " + std::to_string(x) + ", applied " + std::to_string(m.worker.applied_index()));
+		m.hold = true; m.now += 1; m.turn();
+		check(m.job && !m.worker.busy() && m.worker.applied_index() < x, "slot, maintenance: a maintenance operation starts first, the Core idle, x's application owed");
+		check(m.worker.runnable(), "slot, maintenance: the owed application is the Worker's work");
+		m.now += 1; m.turn();
+		check(m.job && m.worker.applied_index() == x, "slot, maintenance: the Worker steps it while the operation is out: applied " + std::to_string(m.worker.applied_index()));
+		const std::size_t from = m.sent.size(); std::size_t lapsed = 0;
+		for (unsigned t = 0; t < 40; ++t) { m.now += 5; m.turn(); lapsed += m.worker.lease_until(m.worker.applied_index()) <= m.now; }
+		std::map<NodeId, std::size_t> appends;
+		for (std::size_t k = from; k < m.sent.size(); ++k) { ++appends[m.sent[k].first]; }
+		check(m.job && appends[2] >= 9 && appends[3] >= 9, "slot, maintenance: it sends each peer an append each heartbeat while the operation is out: " + std::to_string(appends[2]) + ", " + std::to_string(appends[3]));
+		check(lapsed == 0, "slot, maintenance: it holds its lease throughout: " + std::to_string(lapsed) + " turns without");
+		m.settle();
+		check(!m.job && m.worker.applied_index() == m.worker.committed(), "slot, maintenance: the operation ends and nothing is owed");
+	}
 }
 
 int main(int argc, char** argv) {

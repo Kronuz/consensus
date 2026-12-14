@@ -317,7 +317,7 @@ public:
 	// completion to step, or maintenance that can run now. A driver steps the group again.
 	bool runnable() const noexcept {
 		if (closing_ || fenced() || !core_) { return false; }
-		if (maintenance_io_ || io_job_) { return (maintenance_io_ && maintenance_io_->done()) || (io_job_ && io_job_->done()); }
+		if (maintenance_io_ || io_job_) { return (maintenance_io_ && maintenance_io_->done()) || (io_job_ && io_job_->done()) || steps_application(); }
 		return !store_.accounting() || !initialization_.empty() || maintenance_due() || persist_ || application_ || completion_ ||
 			activation_completion_ || (timer_blocked_ && !cutover_debt_) || preparation_runnable() || source_runnable() || steps_held();
 	}
@@ -600,6 +600,7 @@ private:
 		if (core_) { core_->retire_log(); }  // a founding has no Core until its record is durable
 		try {
 			if (maintenance_io_) {
+				if (steps_application()) { auto value = *application_; application_.reset(); ingest(core_->step(value)); return TurnResult::Completed; }
 				if (!maintenance_io_->done()) {
 					if (core_ && core_->busy()) { if (output_.empty()) { ingest(core_->step(current_time)); } }
 					else if (core_ && !persist_ && !completion_ && !application_ && output_.empty() && !cutover_debt_) { submit(current_time, true); }
@@ -766,6 +767,10 @@ private:
 	// A held frame steps at a turn that can step a Receive; a leased Worker keeps it until then
 	// (D15 steps its chain at the next turn, refused or not).
 	bool steps_held() const noexcept { return !held_.empty() && !(timing_.lease_drift && waits(nullptr, false)); }
+	// Read leases: an application owed while a maintenance operation is out steps without waiting
+	// for it (it needs no storage); left owed it holds every Tick, and a leader's lease reads at its
+	// applied index (read-lease.md, "The lease step").
+	bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }
 	// Steps the oldest held frame (D15's chain at its newest receipt: the vote guard runs from it).
 	// Refused, it is dropped: its sender resends what it hears nothing about; a leased Worker that
 	// waits again holds it again.

@@ -114,6 +114,9 @@ CASES = {
     "hold-busy-only": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\tif (!timing_.lease_drift || !core_->busy()) { return false; }\n")),
     # A held frame steps while the Worker waits (its output, its storage): it is held again, and the host spins.
     "held-while-waiting": ("worker:--lease-slot", (W, "!(timing_.lease_drift && waits(nullptr, false))", "true")),
+    # An application owed while a maintenance operation is out waits for it: no Tick, no send.
+    "application-waits-maintenance": ("worker:--lease-slot", (W, "bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }",
+                                                              "bool steps_application() const noexcept { return false; }")),
     # A held frame never gives way: a later one that covers it holds its link.
     "held-uncovered": ("worker:--lease-cover", (W, "else if (Core::covers(receive.message, slot->message))", "else if (false)")),
     # Any later frame replaces the held one, covering it or not.

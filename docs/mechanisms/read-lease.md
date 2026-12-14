@@ -288,7 +288,9 @@ The control frame bound grows from 76 to 108 bytes.
   that covers it, not to one that does not; the slot holds while the Worker waits on its own
   storage with the Core idle; a done frame frees its link; another sender takes its own slot; a
   later frame of a held one's link waits behind it; a held frame waits while the Worker's output
-  does and steps whole once the Worker can; a persisting leader holds answers the same way.
+  does and steps whole once the Worker can; a persisting leader holds answers the same way; a
+  leader whose maintenance operation starts with an application owed steps it at once, then sends
+  each peer an append each heartbeat and holds its lease while the operation is outstanding.
 - `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
   faultfs, every storage operation (persists and maintenance) held 300-600 ms, steady writes:
   every append without entries answered on arrival, the leader's lease never lapsing, a

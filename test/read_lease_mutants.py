@@ -72,6 +72,8 @@ CASES = {
     "ack-batch": ("overlap", (C, "const Index durable = batch.log ? batch.log->replace_from - 1 : last_index();", "const Index durable = last_index();")),
     # The lease step: a follower takes no grant while it persists.
     "grant-unstepped": ("overlap", (C, "\t\tfollower(source, output); leader_contact_ = now_;\n\t\ttake_grant(request);\n", "\t\tfollower(source, output); leader_contact_ = now_;\n")),
+    # The lease step: a keepalive is done only if it keeps a truncation bound no non-witness reads.
+    "keepalive-witness-bound": ("keepalive", (C, "(!witness_self() || std::min({request.data_matched, verified, request.commit}) == witness_bound_);", "std::min({request.data_matched, verified, request.commit}) == witness_bound_;")),
     # A persisting leader sends no keepalive.
     "busy-no-keepalive": ("overlap-leader", (C, "\t\tfor (auto& [id, peer] : peers_) { lease_keepalive(id, peer, output); }\n", "")),
     # A persisting leader credits no answer until its batch persists.

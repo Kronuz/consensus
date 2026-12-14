@@ -152,7 +152,7 @@ Receive&)`, which the Worker calls for a Receive it refuses (with an empty outpu
 
 | Frame | Lease part, stepped at arrival | Done (Accepted) when |
 | --- | --- | --- |
-| Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, the witness bound kept, the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
+| Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, a witness's truncation bound kept (only a witness reads it), the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
 | Leader: an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
 
 Any other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.

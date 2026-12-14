@@ -807,6 +807,27 @@ void overlap() {
 	check(core.committed() == 0 && core.busy(), "and persists its commit");
 }
 
+// Follower (F3): in steady state its last append carried a commit and data_matched, and its batch
+// persists; a keepalive's lease step is whole, so it is done and its link reads on. Only a witness
+// keeps a truncation bound a keepalive (data_matched 0) would lower.
+void keepalive() {
+	Solo s;
+	s.step(Tick{0, 1500}); s.step(Start{11});
+	s.append(2, 1, 1, 50);
+	auto& core = *s.core;
+	const auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
+	s.receive(2, AppendRequest{1, 2, 0, 0, 0, 0, {entry(1, "a"), entry(2, "b"), entry(3, "c")}, 0, 22, {}}, 100);
+	check(!core.busy() && core.last_index() == 3, "1..3 are durable");
+	auto out = core.step(Receive{2, AppendRequest{1, 3, 3, 1, 3, 0, {entry(4, "d")}, 3, 22, {}}, {}, 200});
+	check(core.busy() && core.witness_bound() == 3, "entry 4 and commit 3 persist; the append reported data_matched 3: " + std::to_string(core.witness_bound()));
+	auto kept = core.lease_step(Receive{2, AppendRequest{1, 4, 0, 0, 0, 0, {}, 0, 22, LeaseGrant{3, 900, 0}}, {}, 250});
+	auto* r = find<AppendResponse>(kept.actions);
+	check(r && r->rpc == 4 && r->success && r->matched == 0 && sends<AppendResponse>(kept.actions) == 1, "the keepalive is answered at once");
+	check(kept.done, "and done: nothing of it is left for its step");
+	check(core.lease_until(3) == 200 + 900 - d, "its grant is taken, from rpc 3's answer at 200: " + std::to_string(core.lease_until(3)));
+	check(core.witness_bound() == 3, "the bound is untouched: " + std::to_string(core.witness_bound()));
+}
+
 // Leader: one whose batch persists 1.5 s keeps its lease and its followers': a keepalive every
 // heartbeat, each answer credited while it persists.
 void overlap_leader() {
@@ -887,7 +908,7 @@ int main(int argc, char** argv) {
 		{"grants", grants}, {"drops", drops}, {"staircase", staircase}, {"trailing", trailing}, {"lone", lone},
 		{"abort", abort_transfer}, {"unconfirmed", unconfirmed_transfer}, {"guards", guards}, {"membership", membership},
 		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
-		{"overlap", overlap}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
+		{"overlap", overlap}, {"keepalive", keepalive}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

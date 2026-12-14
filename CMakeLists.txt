@@ -14,7 +14,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	set(COMPLETION_ASIO ON)
 	FetchContent_MakeAvailable(task completion)
 endif()
-FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG c0e0e75ef156de528592d594e0173a37a5242bbe)
+FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG bef285c46774b6a66288953e69ab3ff0b97bcea3)
 FetchContent_MakeAvailable(journal)
 
 add_library(consensus INTERFACE)

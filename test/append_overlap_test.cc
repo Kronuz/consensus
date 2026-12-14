@@ -28,8 +28,11 @@
 //   - every append without entries (a heartbeat or keepalive) a follower receives is answered in
 //     the pass it arrives in;
 //   - the leader's lease never lapses (lease left at every pass > 0);
-//   - a follower's lease left after every grant it steps > 0.
-// It prints the answer delays, the leader's and the followers' lease left, and the persist count.
+//   - a follower's lease left after every grant it steps > 0;
+//   - one leader leads throughout, takes writes steadily, and every write it takes commits and
+//     applies at every node once the writes stop.
+// It prints the answer delays, the leader's and the followers' lease left, the frames a follower
+// refused, and the persist count.
 //   usage: append_overlap_test [min max]   (ms; default 300 600)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
@@ -87,6 +90,9 @@ struct Cluster {
 	std::vector<std::uint64_t> delays;
 	std::vector<std::int64_t> leader_left, grant_left;
 	std::uint64_t lapses = 0;
+	// Frames a follower's Worker refused (Busy) while measuring, by what the refused frame held:
+	// entries, a commit to learn, or neither.
+	std::uint64_t refused_entries = 0, refused_commit = 0, refused_other = 0;
 
 	Cluster(std::uint64_t min, std::uint64_t max) : persist_min(min), persist_max(max) {
 		for (NodeId id = 1; id <= 3; ++id) {
@@ -149,7 +155,12 @@ struct Cluster {
 				if (append && append->lease.remaining && measuring && n.worker->role() == Role::Follower && granted.insert({n.id, append->rpc}).second) {
 					grant_left.push_back(std::int64_t(n.worker->lease_until(std::numeric_limits<Index>::max())) - std::int64_t(now));
 				}
-				if (result == SubmitResult::Busy || result == SubmitResult::Pressure) { break; }
+				if (result == SubmitResult::Busy || result == SubmitResult::Pressure) {
+					if (append && measuring && n.worker->role() == Role::Follower) {
+						if (!append->entries.empty()) { ++refused_entries; } else if (append->commit > n.worker->committed()) { ++refused_commit; } else { ++refused_other; }
+					}
+					break;
+				}
 				link.pop_front();
 			}
 			drain(n);
@@ -200,11 +211,13 @@ int main(int argc, char** argv) {
 		check(c.now < 30000, "node " + std::to_string(id) + " starts");
 	}
 	while (c.now < 60000 && !c.leader()) { c.pass(); }
-	check(c.leader() == 1, "node 1 is elected");
+	const NodeId elected = c.leader();
+	check(elected != 0, "a leader is elected");
+	if (!elected) { std::printf("FAILED\n"); return 1; }
 	// Steady writes: one more every 20 ms, each retried until the leader takes it, as a host's
 	// writers do; measured once a lease has had two seconds to settle.
 	const auto start = c.now, settle = start + 2000, end = settle + 10000;
-	std::uint64_t written = 0, waiting = 0;
+	std::uint64_t written = 0, waiting = 0, changes = 0;
 	while (c.now < end) {
 		if (c.now % 20 == 0) { ++waiting; }
 		if (auto id = c.leader()) {
@@ -213,8 +226,12 @@ int main(int argc, char** argv) {
 		}
 		c.measuring = c.now >= settle;
 		c.pass();
+		changes += c.leader() != elected;
 	}
-	const auto& leader = *c.node(1).worker;
+	// The writes taken drain: every one commits and applies everywhere.
+	c.measuring = false;
+	for (const auto drained = c.now + 3 * persist_max + 500; c.now < drained;) { c.pass(); }
+	const auto& leader = *c.node(elected).worker;
 	std::printf("persist %llu-%llu ms: %llu writes accepted, %llu applied at the leader, %llu storage operations\n",
 		(unsigned long long)persist_min, (unsigned long long)persist_max, (unsigned long long)written, (unsigned long long)leader.applied_index(), (unsigned long long)c.persists);
 	std::printf("answer delay of appends without entries: %zu answered, %zu unanswered, p50 %llu, max %llu ms\n", c.delays.size(), c.arrived.size(),
@@ -223,13 +240,21 @@ int main(int argc, char** argv) {
 		(long long)percentile(c.leader_left, 0.5), (unsigned long long)c.lapses, c.leader_left.size());
 	std::printf("follower lease left at a grant: %zu grants, min %lld, p50 %lld ms\n", c.grant_left.size(),
 		(long long)(c.grant_left.empty() ? 0 : *std::min_element(c.grant_left.begin(), c.grant_left.end())), (long long)percentile(c.grant_left, 0.5));
+	std::printf("frames a follower refused while measuring: %llu with entries, %llu with a commit to learn, %llu other\n",
+		(unsigned long long)c.refused_entries, (unsigned long long)c.refused_commit, (unsigned long long)c.refused_other);
 	for (auto& [id, n] : c.nodes) {
 		const auto& w = *n.worker;
 		std::printf("node %llu: role %d, term %llu, leader %llu, last %llu, committed %llu, applied %llu, busy %d\n", (unsigned long long)id, int(w.role()),
 			(unsigned long long)w.term(), (unsigned long long)w.leader(), (unsigned long long)w.last_index(), (unsigned long long)w.committed(), (unsigned long long)w.applied_index(), int(w.busy()));
 	}
-	check(c.leader() == 1, "node 1 leads throughout");
-	check(leader.applied_index() > 50, "the writes commit: " + std::to_string(leader.applied_index()));
+	check(changes == 0 && c.leader() == elected, "node " + std::to_string(elected) + " leads throughout: " + std::to_string(changes) + " passes under another");
+	// One write per leader persist at most (pipeline 1: the leader takes none while it persists);
+	// a write and its commit are two persists, so at least one per three of the slowest.
+	check(written >= (end - start) / (3 * persist_max), "the leader takes writes steadily: " + std::to_string(written) + " in " + std::to_string(end - start) + " ms");
+	for (auto& [id, n] : c.nodes) {
+		check(n.worker->applied_index() == leader.last_index() && leader.committed() == leader.last_index(),
+			"every write taken commits and applies at node " + std::to_string(id) + ": applied " + std::to_string(n.worker->applied_index()) + " of " + std::to_string(leader.last_index()));
+	}
 	check(!c.delays.empty(), "the followers receive appends without entries while writes flow");
 	for (auto delay : c.delays) {
 		if (delay) { check(false, "an append without entries is answered " + std::to_string(delay) + " ms after it arrived"); break; }

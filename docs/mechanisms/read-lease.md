@@ -292,8 +292,8 @@ The control frame bound grows from 76 to 108 bytes.
   leader whose maintenance operation starts with an application owed steps it at once, then sends
   each peer an append each heartbeat and holds its lease while the operation is outstanding.
 - `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
-  faultfs, every storage operation (persists and maintenance) held 300-600 ms, steady writes:
-  every append without entries answered on arrival, the leader's lease never lapsing, a
-  follower's lease left after every grant, and every write taken applied everywhere once the
-  writes stop.
+  faultfs, every storage operation (persists and maintenance) held 300-600 ms, steady writes,
+  measured 10 s from the leader's first lease: every append without entries answered on arrival,
+  the leader's lease never lapsing and aging by less than three heartbeats, a follower's lease
+  left after every grant, and every write taken applied everywhere once the writes stop.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

@@ -24,13 +24,14 @@
 // three Workers with leases on faultfs, every storage operation held a persist latency drawn from
 // [min, max] ms, a write proposed at the leader every 20 ms, frames delivered after 1 ms and admitted
 // one per link at a time as Peers::admit does (a refused frame holds its link). Simulated time in
-// 1 ms passes, deterministic. Checks by value over the writing phase:
+// 1 ms passes, deterministic. Checks by value over 10 s of writes from the leader's first lease:
 //   - every append without entries (a heartbeat or keepalive) a follower receives is answered in
 //     the pass it arrives in;
-//   - the leader's lease never lapses (lease left at every pass > 0);
+//   - the leader's lease never lapses (lease left at every pass > 0), and ages by less than three
+//     heartbeats (lease left > l_L - 300 ms): never by a storage operation;
 //   - a follower's lease left after every grant it steps > 0;
-//   - one leader leads throughout, takes writes steadily, and every write it takes commits and
-//     applies at every node once the writes stop.
+//   - one leader leads throughout, holds its lease within a bound of its election, takes writes
+//     steadily, and every write it takes commits and applies at every node once the writes stop.
 // It prints the answer delays, the leader's and the followers' lease left, the frames a follower
 // refused, and the persist count; with `trace`, the first `trace` ms measured event by event (sends,
 // refusals and when their frame is taken, storage operations, applications, the leader's lapses).
@@ -66,6 +67,7 @@ template <class... T> void trace_line(const char* format, T... values) { std::pr
 
 // Detent's fixed-voter profile with leases: E 1,000 ms, heartbeat 100 ms, a 1% drift bound.
 constexpr Timing lease_timing{100, 500, 1000, 2000, 60000, false, 10000};
+constexpr std::int64_t l_L = 978;  // the leader's lease: (E - d)(1 - rho) / (1 + rho), rounded down
 const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
 Limits limits() { Limits l; l.command_bytes = 1024; l.rpc_bytes = 65536; l.log_bytes = 4u << 20; l.log_entries = 1u << 16; l.control_entries = 4; l.rpc_entries = 64; return l; }
 FixedConfiguration configuration(NodeId local) {
@@ -251,20 +253,24 @@ int main(int argc, char** argv) {
 	check(elected != 0, "a leader is elected");
 	if (!elected) { std::printf("FAILED\n"); return 1; }
 	// Steady writes: one more every 20 ms, each retried until the leader takes it, as a host's
-	// writers do; measured once a lease has had two seconds to settle.
-	const auto start = c.now, settle = start + 2000, end = settle + 10000;
-	std::uint64_t written = 0, waiting = 0, changes = 0;
-	while (c.now < end) {
+	// writers do; measured for 10 s from when the leader holds its lease, at least 2 s after its
+	// election. Its term's first commit takes three storage stages, each of which may first wait out
+	// a maintenance operation as slow as a persist: eight of the slowest and a second bound the wait.
+	const auto start = c.now, earliest = start + 2000, latest = earliest + 8 * persist_max + 1000;
+	std::uint64_t settle = 0, written = 0, waiting = 0, changes = 0;
+	while (!settle || c.now < settle + 10000) {
 		if (c.now % 20 == 0) { ++waiting; }
 		if (auto id = c.leader()) {
 			while (waiting && c.node(id).worker->try_submit(Propose{c.request + 1, "w" + std::to_string(c.request + 1)}) == SubmitResult::Accepted) { ++c.request; ++written; --waiting; }
 			c.drain(c.node(id));
 		}
-		c.measuring = c.now >= settle;
+		if (const auto& w = *c.node(elected).worker; !settle && c.now >= earliest && (w.lease_until(w.applied_index()) > c.now || c.now >= latest)) { settle = c.now; }
+		c.measuring = settle != 0;
 		c.tracing = c.measuring && c.now < settle + trace;
 		c.pass();
 		changes += c.leader() != elected;
 	}
+	const auto end = settle + 10000;
 	// The writes taken drain: every one commits and applies everywhere. Each of a write's four
 	// storage stages (the leader's entry, a follower's, the leader's commit, a follower's) may first
 	// wait out a maintenance operation as slow as a persist: eight of the slowest and a second.
@@ -291,6 +297,7 @@ int main(int argc, char** argv) {
 			(unsigned long long)w.term(), (unsigned long long)w.leader(), (unsigned long long)w.last_index(), (unsigned long long)w.committed(), (unsigned long long)w.applied_index(), int(w.busy()));
 	}
 	check(changes == 0 && c.leader() == elected, "node " + std::to_string(elected) + " leads throughout: " + std::to_string(changes) + " passes under another");
+	check(settle < latest, "node " + std::to_string(elected) + " holds its lease within eight of the slowest storage operations and 3 s of its election: at " + std::to_string(settle - start) + " ms");
 	// One write per leader persist at most (pipeline 1: the leader takes none while it persists);
 	// a write and its commit are two persists, so at least one per three of the slowest.
 	check(written >= (end - start) / (3 * persist_max), "the leader takes writes steadily: " + std::to_string(written) + " in " + std::to_string(end - start) + " ms");
@@ -305,6 +312,11 @@ int main(int argc, char** argv) {
 	check(c.arrived.empty() || std::all_of(c.arrived.begin(), c.arrived.end(), [&](const auto& a) { return c.now - a.second < 2; }),
 		"every append without entries is answered: " + std::to_string(c.arrived.size()) + " not");
 	check(c.lapses == 0, "the leader's lease never lapses: " + std::to_string(c.lapses) + " passes without it");
+	// Each peer hears a frame each heartbeat, two at most with a flight out, and answers it at once:
+	// the leader's anchor ages by two heartbeats and a round trip, never by a storage operation.
+	const auto least = l_L - 3 * std::int64_t(lease_timing.heartbeat);
+	const auto lowest = c.leader_left.empty() ? 0 : *std::min_element(c.leader_left.begin(), c.leader_left.end());
+	check(lowest > least, "the leader's lease ages by less than three heartbeats: " + std::to_string(l_L - lowest) + " ms at most");
 	check(!c.grant_left.empty() && *std::min_element(c.grant_left.begin(), c.grant_left.end()) > 0, "a follower holds its lease after every grant it steps");
 	std::printf("%s\n", failures ? "FAILED" : "passed");
 	return failures ? 1 : 0;

@@ -219,9 +219,23 @@ a credit anchors at the send of a frame the peer answered):
 What a leader sends while it waits. With its own batch or a commit persisting: a keepalive to every
 peer each heartbeat (`lease_heartbeat`; `next_deadline()` reports the heartbeat), the snapshot
 keepalive's frame (`previous` 0, no entries, commit 0, its grant) carrying its durable commit, and
-nothing else of `drive` (no entries, CheckQuorum or commit). On Worker storage the Core is idle and
-the maintenance Tick drives as usual. In every state a peer whose flight has been out a heartbeat
-hears a keepalive each heartbeat. Its answer anchors at its send.
+nothing else of `drive` (no entries, CheckQuorum or commit). In every state a peer whose flight has
+been out a heartbeat hears a keepalive each heartbeat. Its answer anchors at its send.
+
+On Worker storage, while a maintenance or checkpoint operation is outstanding, a turn steps by what
+the Worker owes:
+
+| The Worker owes | Core | A turn steps |
+| --- | --- | --- |
+| Nothing | idle | a maintenance Tick: `drive` as usual |
+| An application | idle | the application at once (it needs no storage); a maintenance Tick at the next turn |
+| A persist or a completion | busy | a Tick: a leader's keepalives each heartbeat |
+| Output the host has not taken | either | nothing until the host takes it |
+
+An owed application left to wait out the operation would hold every Tick with it: a leader would
+send nothing for the operation's length, and its applied index would trail the commit its answered
+frames carried, which its lease needs (`applied >= C_q`). `runnable()` reports it. Without
+`lease_drift` it waits for the operation's end, as before.
 
 So anchors and grants age by a heartbeat and a round trip, not by a persist:
 `test/append_overlap_test.cc` holds every storage operation 300-600 ms under a write every 20 ms.

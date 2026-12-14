@@ -138,6 +138,52 @@ so no lease rests on it: a fresh group's voter leads at once.
 A transferred vote bypasses the guard; no lease of the term holds once a TimeoutNow left, since an
 abort after one steps the leader down.
 
+## The lease step
+
+A persist takes hundreds of milliseconds on a slow disk, and a Core steps nothing while one is
+outstanding (`busy()`): the Worker refuses the frame (`Busy`) and the host keeps it, behind it every
+later frame of its connection (Peers::admit holds one input each). Under steady writes a follower
+would then answer, and take grants, only between persists, and a leader would credit answers and
+send grants only between its own: with one flight at a time (pipeline 1) an anchor ages by a flight's
+whole cycle, two follower persists and a leader's, past `l_L` at 300-600 ms persists.
+
+So with a lease the lease part of a frame is stepped when it arrives, `Core::lease_step(const
+Receive&)`, which the Worker calls for a Receive it refuses (with an empty output batch):
+
+| Frame | Lease part, stepped at arrival | Done (Accepted) when |
+| --- | --- | --- |
+| Follower: its leader's append, in a term already durable | contact (vote guard, election timer), the grant, and the rpc's first answer acknowledging `min(verified, D)` | every entry present, no commit to learn, the witness bound kept, the answer whole: a keepalive, a heartbeat that adds nothing, a duplicate |
+| Leader: an answer to its start, in its term | CheckQuorum's contact, `echo`, the anchor credit | a keepalive's, a flight's whose `matched != through` or other probe, a superseded failure, or a superseded success acking no probe and nothing new |
+
+Any other frame keeps its `Busy`: it stays with the host for its full step once the persist ends.
+Stepping it again changes nothing: the ring answers an rpc once, a grant already taken is
+dominated. A refusal is answered early only for an append without entries: an earlier append still
+waiting for its step may extend the log a later one checks. Without `lease_drift` nothing here
+runs.
+
+What an answer acknowledges: `D` is the durable log's last index this log shares, below an
+outstanding mutation's first index, else the last index. Every answer in a durable term goes at
+once when its `matched <= D` (a refusal acknowledges nothing), in a full step too; one past `D` is
+sent after its batch persists, and the rpc's first answer also goes at once for the durable prefix
+(`success`, `matched = D`). The leader credits that answer's anchor and, its flight still out
+(`matched != through`), nothing else; the whole answer then counts toward the commit. An answer in
+a term not yet durable waits for its persist, as before.
+
+Keepalives: a leader sends a peer the snapshot keepalive's frame (`previous` 0, no entries, commit
+0, its grant) each heartbeat while the peer's flight has been out a heartbeat, and to every peer
+while its own batch persists; `next_deadline()` reports the heartbeat then. Nothing else of `drive`
+runs while it persists (no entries, CheckQuorum or commit). Its answer anchors at its send.
+
+So anchors and grants age by a heartbeat and a round trip, not by a persist:
+`test/append_overlap_test.cc` holds every storage operation 300-600 ms under a write every 20 ms.
+
+Crashes. A follower that crashes with a batch outstanding acknowledged at most `D`, durable before
+the batch, so its restart from disk holds every entry it acknowledged, and nothing committed on an
+answer it could not keep. Its vote guard runs from its Start, after every answer it sent, so it
+grants no pre-vote or untransferred vote before a lease anchored on those answers ends; its own
+lease state starts empty. A leader's keepalive carries its durable commit and nothing it has not
+persisted; its restart waits `E - d` before a TimeoutNow, as for any reopen.
+
 ## Wire cost
 
 No message is added. Every AppendRequest carries the leader's start and the grant, with
@@ -155,4 +201,10 @@ The control frame bound grows from 76 to 108 bytes.
   once; oracles fail a lease held after a later term's election, and a leased member missing a
   write acknowledged before its anchor.
 - `driver_test lease_refused`: `Driver::open` refuses `lease_drift` and leaves no row.
+- `test/read_lease_test.cc` `overlap`, `overlap-leader`, `overlap-crash`: the lease step by value
+  (an answer during a persist acknowledges the durable log only, grants taken at once; a leader
+  persisting 1.5 s keeps every lease; a follower crashing mid-persist acknowledged none of it).
+- `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
+  faultfs, storage held 300-600 ms, steady writes: every append without entries answered on
+  arrival, the leader's lease never lapsing, a follower's lease left after every grant.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

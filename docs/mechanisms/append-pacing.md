@@ -24,6 +24,10 @@ The floor bounds the pacing from below. Under about 256 KB/s a 64 KiB frame alre
 than the target, and under about 128 KB/s it takes longer than `rpc_timeout`, so floor frames are
 resent while they still cross.
 
+Pacing sizes appends; it does not decide when a follower answers. With read leases a follower
+answers each append at its arrival for its durable log, a persist outstanding or not, and the whole
+answer, which paces the next frame, after its batch persists (read-lease.md, "The lease step").
+
 ## Why: the full-window stall
 
 Xapiand's netlab bench (consensus:e12ee46, job 261120-172038-99d4ac) keeps 32 commands of

@@ -159,8 +159,9 @@ now, because it waits or because its sender's held frame is ahead of it:
 2. A frame with nothing else left is done: Accepted, and it holds nothing.
 3. Any other is held: Accepted into its sender's slot, one frame per connection, replacing the frame
    there, whatever the kinds. Its connection reads on.
-4. The Worker steps a held frame whole at its first turn that can step a frame (`submit_held`).
-   Refused there for storage (`Pressure`), it is dropped, as if lost on the wire.
+4. The Worker steps a held frame whole at its first turn that does not wait (`waits()` false),
+   before it issues another checkpoint or source operation (`submit_held`). Refused there for
+   storage (`Pressure`), it is dropped, as if lost on the wire.
 
 A frame is refused (`Busy`, the host keeps it and its connection waits) only while the Worker is
 not ready or its output still waits for the host: the host takes the output first, and the lease
@@ -177,7 +178,11 @@ newest frame of each sender is the one stepped. What a drop costs, by the droppe
 | A completing success | the leader's flight times out after `rpc_timeout` and is resent |
 | A failure | the newer answer from the same peer tells the leader where it stands |
 | A TimeoutNow | the transfer aborts; with a TimeoutNow out the leader steps down (Lifecycle) |
-| A vote or pre-vote answer, an InstallRequest, Gone | the next election timeout, install retry or leader change |
+| A VoteRequest | the candidate's next election timeout |
+| A vote or pre-vote answer, Gone | the next election timeout or leader change |
+| An InstallRequest, an InstallRequestResponse | the follower sends its InstallRequest again each heartbeat until answered (`ask_install`) |
+| A SnapshotResponse | the leader's `snapshot_timeout` releases the transfer, and the next starts over |
+| A read frame of a later term | the follower's forwarded read expires `election_max` after it left, refused NotLeader |
 
 Read frames, the ones a host sends most often, never drop anything: they are done at the lease
 step. A leader admits a read at its lease step and sends its probe at the next drive; while it
@@ -217,7 +222,7 @@ A follower's frames from its leader, in a term already durable:
 | Append below the base: `previous` under it, or at it with another term | stepped: the refusal with the base answered at once | without entries the refusal answered at once, done (its full step adds the same refusal, and the base only rises); with entries nothing, held | the same | a refusal acknowledges nothing |
 | A later frame of a connection whose frame is held | the Worker idle otherwise: as if it waited, so done or replacing until the held frame steps at the next turn | as its kind | the same | link order: only a done frame passes the held one, and its whole step is its lease part; a frame replaced is lost |
 | A pre-vote; a ReadIndexResponse or ReadIndexRequest of a term at or below the node's | stepped | stepped whole: answered (a pre-vote by the vote guard), a read's answer recorded (ReadReady once applied) or refused; done | the same | needs no storage |
-| Any other: a vote, TimeoutNow, InstallRequest, Gone, a read frame of a later term, a frame of a term not yet durable (an append of it too, which has no lease part) | stepped | no lease part; held, replacing the held one | the same | answered by its full step only |
+| Any other: a vote, TimeoutNow, InstallRequestResponse, Gone, a read frame of a later term, a frame of a term not yet durable (an append of it too, which has no lease part) | stepped | no lease part; held, replacing the held one | the same | answered by its full step only |
 
 The grant rides on every append and is taken at the lease step, whatever the frame's verdict, as is
 the vote guard's contact. A witness steps the same frames, but one that changes its truncation
@@ -237,7 +242,7 @@ a credit anchors at the send of a frame the peer answered):
 | Another superseded success | stepped: acknowledged | credited; held |
 | A later answer from the held one's sender, a success or a failure | (nothing held) | credited; replaces it |
 | A pre-vote; a ReadIndexRequest of a term at or below its own | stepped | stepped whole: refused, or the read admitted, its probe sent at the next drive; done |
-| Any other: a vote, SnapshotResponse, InstallRequestResponse, a frame of another term | stepped | no lease part; held, replacing the held one |
+| Any other: a vote, SnapshotResponse, InstallRequest, a frame of another term | stepped | no lease part; held, replacing the held one |
 
 What a leader sends while it waits. With its own batch or a commit persisting: a keepalive to every
 peer each heartbeat (`lease_heartbeat`; `next_deadline()` reports the heartbeat), the snapshot
@@ -252,9 +257,12 @@ the Worker owes:
 | --- | --- | --- |
 | Nothing | idle | a maintenance Tick: `drive` as usual |
 | An application | idle | the application at once (it needs no storage); a maintenance Tick at the next turn |
-| A persist, a completion, or a checkpoint's captured persistence | busy | a Tick: a leader's keepalives each heartbeat |
-| A checkpoint's cutover: from its application's seal to its capture, the capture persists first | idle | `Core::lease_tick`: the clock and a leader's keepalives each heartbeat (`lease_heartbeat`), nothing of `drive` |
+| A persist, a completion, or a checkpoint's captured persistence | busy | a Tick, which a busy Core steps as `Core::lease_tick`: a leader's keepalives each heartbeat |
+| A checkpoint's cutover: from its application's seal to its capture, the capture persists first | idle | `Core::lease_tick` itself: the clock and a leader's keepalives each heartbeat (`lease_heartbeat`), nothing of `drive` |
 | Output the host has not taken | either | nothing until the host takes it |
+
+Once the operation ends, a turn steps the frames held while it was out, when the Worker no longer
+waits, before it issues the next checkpoint or source operation.
 
 An owed application left to wait out the operation would hold every Tick with it: a leader would
 send nothing for the operation's length, and its applied index would trail the commit its answered
@@ -268,10 +276,22 @@ its `checkpoint` arm has every node, the leader too, take checkpoints while the 
 
 The slot, per connection:
 
-| Slot \ event | A done frame | A frame not done | The Worker not ready, or its output waiting | A turn that can step a frame | Crash |
+| Slot \ event | A done frame | A frame not done | The Worker not ready, or its output waiting | The Worker's first turn that does not wait | Crash |
 | --- | --- | --- | --- | --- | --- |
 | Empty | Accepted | held, Accepted | refused (`Busy`) | nothing | nothing |
 | Holding a frame F, any kind | Accepted; F stays | held, Accepted; F dropped | refused (`Busy`) | F stepped whole; refused for storage, dropped | F lost, as on the wire |
+
+How long a frame stays held: as long as the Worker waits, which is the rule by which it refuses a
+frame without a lease (`waits()`). It waits while the Core persists or a completion or application
+is owed, while maintenance is owed, and through a checkpoint's captured persistence, from its
+cutover through its publication. Under steady writes a leader's completion is followed at once by
+its staged batch's persist, so a slot can wait out back-to-back persists and a checkpoint's captured
+phase: several storage operations, not one. It never waits out checkpoint preparation or a source
+read, which the Worker issues only after its held frames. The lease does not age by it, since each
+frame's lease part was stepped at its arrival, but replication does: a held completing answer holds
+the leader's commit. `test/append_overlap_test.cc`'s `checkpoint` arm bounds the leader's commit
+stall through its own checkpoint by twenty of the slowest operations, one checkpoint's bound. A
+tighter bound would step the slot at each completion, before the Core takes its staged batch.
 
 With follower batching (D15) the leader's slot is D15's chain: appends with entries that continue
 it, while the Core persists and within the batch bounds, stepped as one Receive; a frame not done

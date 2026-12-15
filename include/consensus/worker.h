@@ -766,8 +766,8 @@ private:
 	bool holds(NodeId peer) const noexcept {
 		return std::any_of(held_.begin(), held_.end(), [&](const Receive& held) { return held.authenticated_peer == peer; });
 	}
-	// A held frame steps at a turn that can step a Receive; a leased Worker keeps it until then
-	// (D15 steps its chain at the next turn, refused or not).
+	// A held frame steps at the first turn whose Worker does not wait, before the next checkpoint or
+	// source operation; a leased Worker keeps it until then (D15 steps its chain at the next turn).
 	bool steps_held() const noexcept { return !held_.empty() && !(timing_.lease_drift && waits(nullptr, false)); }
 	// Read leases: an application owed while a maintenance operation is out steps without waiting
 	// for it (it needs no storage); left owed it holds every Tick, and a leader's lease reads at its

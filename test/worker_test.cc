@@ -2561,7 +2561,9 @@ void lease_cover() {
 		"cover: the covering append steps whole, the heartbeat it replaced never: last " + std::to_string(worker.last_index()) + ", answers " + std::to_string(answered[44]) + ", " + std::to_string(answered[43]));
 	check(worker.committed() == 2, "cover: the commit the heartbeat taught is learned from its replacement: " + std::to_string(worker.committed()));
 	// A later append that does not cover the held one replaces it too: the held one is lost.
-	check(submit(Receive{2, AppendRequest{1, 46, 3, 1, 2, 0, {entry(4, "d")}}, {}, 300}) == SubmitResult::Accepted && worker.busy(), "replace: entry 4 persists");
+	check(submit(Receive{2, AppendRequest{1, 46, 3, 1, 2, 0, {entry(4, "d")}}, {}, 300}) == SubmitResult::Accepted, "replace: entry 4 is taken");
+	for (unsigned turn = 0; turn < 8 && !worker.busy(); ++turn) { worker.run_one({100, 100}); drain(); }  // held while maintenance is owed
+	check(worker.busy() && worker.last_index() == 4, "replace: entry 4 persists");
 	check(submit(Receive{2, AppendRequest{1, 47, 4, 1, 3, 0, {}}, {}, 310}) == SubmitResult::Accepted && answered[47] == 3, "replace: a heartbeat with commit 3 to learn is answered 3 and held: " + std::to_string(answered[47]));
 	check(submit(Receive{2, AppendRequest{1, 48, 5, 1, 2, 0, {entry(6, "f")}}, {}, 320}) == SubmitResult::Accepted && !answered.count(48) && !refused.count(48),
 		"replace: an append past it, covering nothing and teaching less, takes its place unanswered");

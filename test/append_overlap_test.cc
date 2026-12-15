@@ -32,13 +32,15 @@
 //   - a follower's lease left after every grant it steps > 0;
 //   - one leader leads throughout, holds its lease within a bound of its election, takes writes
 //     steadily, and every write it takes commits and applies at every node once the writes stop.
-// With `checkpoint`, each follower also takes two local checkpoints while the writes flow, the
-// first from a log based at 0, the second from a compacted one, and the window runs on 10 s past
-// the last: a checkpoint's seconds age no lease either, and neither does a compacted log.
-// It prints the answer delays, the leader's and the followers' lease left, the frames a follower
-// refused, and the persist count; with `trace`, the first `trace` ms measured event by event (sends,
-// refusals and when their frame is taken, storage operations, applications, the leader's lapses).
-//   usage: append_overlap_test [min max [trace]] [checkpoint]   (ms; default 300 600, no trace)
+// With `checkpoint`, every node also takes two local checkpoints while the writes flow, the first
+// from a log based at 0, the second from a compacted one, the leader too, and the window runs on 10 s
+// past the followers' last: a checkpoint's seconds age no lease either, and neither does a compacted
+// log. With `reads`, each follower submits a read every 20 ms while measuring: a read frame holds no
+// link and displaces no frame. It prints the answer delays, the leader's and the followers' lease
+// left, the frames a follower refused, the reads' outcomes and the persist count; with `trace`, the
+// first `trace` ms measured event by event (sends, refusals and when their frame is taken, storage
+// operations, applications, the leader's lapses).
+//   usage: append_overlap_test [min max [trace]] [checkpoint] [reads]   (ms; default 300 600, no trace)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
 
@@ -106,6 +108,10 @@ struct Cluster {
 	// Frames a follower's Worker refused (Busy) while measuring, by what the refused frame held:
 	// entries, a commit to learn, or neither.
 	std::uint64_t refused_entries = 0, refused_commit = 0, refused_other = 0;
+	// With `reads`: the followers' reads (requests from first_read up) and their outcomes.
+	static constexpr RequestId first_read = 900000000;
+	std::uint64_t reads_asked = 0, reads_ready = 0;
+	std::map<RejectReason, std::uint64_t> reads_rejected;
 
 	Cluster(std::uint64_t min, std::uint64_t max) : persist_min(min), persist_max(max) {
 		for (NodeId id = 1; id <= 3; ++id) {
@@ -139,6 +145,8 @@ struct Cluster {
 			} else if (auto range = std::get_if<Committed>(&action)) {
 				if (tracing) { trace_line("%llu applies %llu through %llu\n", now, n.id, range->entries.back().index); }
 				n.worker->applied({range->entries.back().index});
+			} else if (auto ready = std::get_if<ReadReady>(&action); ready && ready->request >= first_read) { ++reads_ready;
+			} else if (auto reject = std::get_if<Reject>(&action); reject && reject->request >= first_read) { ++reads_rejected[reject->reason];
 			} else if (auto fenced = std::get_if<Fenced>(&action)) {
 				check(false, "node " + std::to_string(n.id) + " fenced: " + fenced->reason);
 			}
@@ -234,8 +242,11 @@ template <class T> T percentile(std::vector<T> values, double p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-	const bool checkpointing = argc > 1 && std::string_view(argv[argc - 1]) == "checkpoint";
-	if (checkpointing) { --argc; }
+	bool checkpointing = false, reading = false;
+	for (; argc > 1; --argc) {
+		const std::string_view last = argv[argc - 1];
+		if (last == "checkpoint") { checkpointing = true; } else if (last == "reads") { reading = true; } else { break; }
+	}
 	const std::uint64_t persist_min = argc > 2 ? std::strtoull(argv[1], nullptr, 10) : 300, persist_max = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 600;
 	const std::uint64_t trace = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 0;
 	Cluster c(persist_min, persist_max);
@@ -265,9 +276,9 @@ int main(int argc, char** argv) {
 	// a maintenance operation as slow as a persist: eight of the slowest and a second bound the wait.
 	const auto start = c.now, earliest = start + 2000, latest = earliest + 8 * persist_max + 1000;
 	std::uint64_t settle = 0, written = 0, waiting = 0, changes = 0;
-	// With `checkpoint`: each follower's checkpoints, one at a time, each through its applied index
-	// once it applied two past its base. A checkpoint's dozen storage operations may each wait out a
-	// persist: twenty of the slowest bound each.
+	// With `checkpoint`: each node's checkpoints, the leader's too, one at a time, each through its
+	// applied index once it applied two past its base. A checkpoint's dozen storage operations may
+	// each wait out a persist: twenty of the slowest bound each of the followers'.
 	struct Checkpoints { unsigned taken = 0; std::optional<CheckpointId> id; Index base = 0; std::uint64_t from = 0; };
 	std::map<NodeId, Checkpoints> checkpoints;
 	std::uint64_t compacted = 0;  // when every follower took both
@@ -277,14 +288,14 @@ int main(int argc, char** argv) {
 		for (auto& [id, n] : c.nodes) {
 			auto& w = *n.worker;
 			auto& k = checkpoints[id];
-			if (id == elected || k.taken == 2 || !w.ready()) { continue; }
+			if (k.taken == 2 || !w.ready()) { continue; }
 			if (k.id) {
 				if (w.checkpoint_active(*k.id)) { continue; }
 				check(w.base_index() > k.base, "node " + std::to_string(id) + "'s checkpoint " + std::to_string(k.taken + 1) + " compacts its log: base " + std::to_string(w.base_index()));
 				std::printf("node %llu checkpoint %u: base %llu, %llu-%llu ms into the window\n", (unsigned long long)id, k.taken + 1, (unsigned long long)w.base_index(),
 					(unsigned long long)(k.from - settle), (unsigned long long)(c.now - settle));
 				k.id.reset(); ++k.taken;
-				if (k.taken == 2 && std::all_of(c.nodes.begin(), c.nodes.end(), [&](const auto& m) { return m.first == elected || checkpoints[m.first].taken == 2; })) { compacted = c.now; }
+				if (k.taken == 2 && !compacted && std::all_of(c.nodes.begin(), c.nodes.end(), [&](const auto& m) { return m.first == elected || checkpoints[m.first].taken == 2; })) { compacted = c.now; }
 				continue;
 			}
 			const auto through = w.applied_index();
@@ -305,6 +316,13 @@ int main(int argc, char** argv) {
 		if (const auto& w = *c.node(elected).worker; !settle && c.now >= earliest && (w.lease_until(w.applied_index()) > c.now || c.now >= latest)) { settle = c.now; }
 		c.measuring = settle != 0;
 		c.tracing = c.measuring && c.now < settle + trace;
+		if (reading && c.measuring && c.now % 20 == 0) {
+			for (auto& [id, n] : c.nodes) {
+				if (id == elected || !n.worker->ready()) { continue; }
+				if (n.worker->try_submit(Read{Cluster::first_read + c.reads_asked}) == SubmitResult::Accepted) { ++c.reads_asked; }
+				c.drain(n);
+			}
+		}
 		if (checkpointing && c.measuring) { checkpoint(); }
 		c.pass();
 		changes += c.leader() != elected;
@@ -328,6 +346,11 @@ int main(int argc, char** argv) {
 		(long long)percentile(c.leader_left, 0.5), (unsigned long long)c.lapses, c.leader_left.size());
 	std::printf("follower lease left at a grant: %zu grants, min %lld, p50 %lld ms\n", c.grant_left.size(),
 		(long long)(c.grant_left.empty() ? 0 : *std::min_element(c.grant_left.begin(), c.grant_left.end())), (long long)percentile(c.grant_left, 0.5));
+	if (reading) {
+		std::printf("follower reads: %llu taken, %llu ready, rejected:", (unsigned long long)c.reads_asked, (unsigned long long)c.reads_ready);
+		for (const auto& [reason, count] : c.reads_rejected) { std::printf(" reason %d x %llu", int(reason), (unsigned long long)count); }
+		std::printf("\n");
+	}
 	std::printf("frames a follower refused while measuring: %llu with entries, %llu with a commit to learn, %llu other\n",
 		(unsigned long long)c.refused_entries, (unsigned long long)c.refused_commit, (unsigned long long)c.refused_other);
 	for (auto& [id, n] : c.nodes) {
@@ -337,6 +360,7 @@ int main(int argc, char** argv) {
 	}
 	if (checkpointing) {
 		check(compacted != 0, "each follower takes two checkpoints within " + std::to_string(checkpoint_bound) + " ms of the window's start");
+		check(checkpoints[elected].taken >= 1, "the leader takes a checkpoint in the window: " + std::to_string(checkpoints[elected].taken));
 	}
 	check(changes == 0 && c.leader() == elected, "node " + std::to_string(elected) + " leads throughout: " + std::to_string(changes) + " passes under another");
 	check(settle < latest, "node " + std::to_string(elected) + " holds its lease within eight of the slowest storage operations and 3 s of its election: at " + std::to_string(settle - start) + " ms");

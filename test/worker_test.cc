@@ -468,14 +468,17 @@ void partial_control_pack() {
 	auto directory = std::filesystem::current_path() / ".scratch" / ("worker-control-" + std::to_string(::getpid()));
 	std::filesystem::create_directories(directory); ::chmod(directory.c_str(), 0700);
 	struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
-	kronuz::journal::AdmissionLimits scarce{{1359, 100}, {1191, 3}, {0, 0}, 5, 3};  // the least that funds the election
+	// The least that funds the election: the new journal's 168 bytes and the continuation pack (183,
+	// journal:bef285c), the control pool the pack exactly.
+	const auto pack = Worker::continuation_pack(limits(), {}).logical_bytes;
+	kronuz::journal::AdmissionLimits scarce{{168 + pack, 100}, {pack, 3}, {0, 0}, 5, 3};
 	{
 		kronuz::journal::PosixIO io(directory, full_flush); Worker worker(io, configuration(), scarce, limits(), compact);
 		kronuz::journal::Identity identity{}; identity[0] = 'P'; worker.create(identity);
 		while (!worker.ready()) { worker.run_one({100, 100}); }
 		worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
 		for (unsigned turn = 0; turn < 30 && worker.committed() < 1; ++turn) { worker.run_one({100, 100}); worker.take_actions(); }
-		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < 1191, "election consumes protection when no unprotected bytes remain");
+		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < pack, "election consumes protection when no unprotected bytes remain");
 		auto used = worker.accounting()->used;
 		check(worker.try_submit(Tick{100, 100}) == SubmitResult::Accepted && worker.accounting()->used == used, "leader tick needs no campaign pack or storage growth under pressure");
 	}
@@ -2793,13 +2796,15 @@ void lease_slot() {
 		for (const auto& [to, r] : l.sent) { if (to == 2 && r.previous == 0 && r.entries.empty()) { keepalive = r; } }
 		check(keepalive && l.worker.busy(), "slot, leader: it sends 2 a keepalive while y persists");
 		if (keepalive) { check(answer(2, *keepalive, true, 0) == SubmitResult::Accepted, "slot, leader: the keepalive's answer is done, passing 2's held answer"); }
+		// 3's failure rewinds it to x, resent at its retry (rpc_timeout).
 		l.sent.clear(); l.hold = false;
-		for (unsigned t = 0; t < 40 && !(l.worker.committed() >= x && flight(2, x + 1) && flight(3, x + 1)); ++t) { l.turn(); }
+		for (unsigned t = 0; t < 40 && !(l.worker.committed() >= x && flight(2, x + 1) && flight(3, x + 1)); ++t) { l.now += 5; l.turn(); }
 		check(l.worker.committed() >= x, "slot, leader: once y persists 2's held success steps whole and x commits: " + std::to_string(l.worker.committed()));
 		check(flight(2, x + 1) && flight(3, x + 1), "slot, leader: and y goes to 2 and 3");
 		const auto from = [&](NodeId peer) { Index first = 0; for (const auto& [to, r] : l.sent) { if (to == peer && !r.entries.empty() && r.entries.back().index == x + 1) { first = r.entries.front().index; } } return first; };
 		check(from(2) == x + 1 && from(3) && from(3) <= x, "slot, leader: 2's success stepped (y alone to 2), 3's failure stepped (rewound: x again to 3): " +
 			std::to_string(from(2)) + ", " + std::to_string(from(3)));
+		l.respond_entries = true;  // the flight carrying the read's probe is answered, resent after rpc_timeout
 		for (unsigned t = 0; t < 40 && l.read_answers.empty(); ++t) { l.now += 5; l.turn(); }
 		check(l.read_answers.size() == 1 && l.read_answers[0].second.token == 77 && l.read_answers[0].second.result == ReadIndexReply::Ready && l.read_answers[0].first == 2,
 			"slot, leader: the read is answered Ready to 2 once a probe sent after it is acknowledged");
@@ -2913,7 +2918,10 @@ void lease_slot() {
 		check(r.submit(2, AppendRequest{1, 41, 0, 0, 1, 0, {entry(1, "a")}}, 100) == SubmitResult::Accepted, "slot, reads: entry 1 and commit 1 are taken");
 		r.settle();
 		check(r.worker.committed() == 1 && r.worker.applied_index() == 1, "slot, reads: entry 1 is committed and applied");
-		check(r.worker.try_submit(Read{7}) == SubmitResult::Accepted && r.worker.try_submit(Read{8}) == SubmitResult::Accepted, "slot, reads: two reads are submitted");
+		// Each retried while the Worker waits (maintenance due), as a host's readers do.
+		for (RequestId read : {RequestId{7}, RequestId{8}}) {
+			for (unsigned t = 0; t < 64 && r.worker.try_submit(Read{read}) != SubmitResult::Accepted; ++t) { r.turn(); }
+		}
 		r.drain();
 		check(r.read_requests.size() == 2, "slot, reads: both go to the leader: " + std::to_string(r.read_requests.size()));
 		if (r.read_requests.size() != 2) { return; }
@@ -2931,7 +2939,7 @@ void lease_slot() {
 		r.hold = false;
 		for (unsigned t = 0; t < 200 && r.last(51) != "2"; ++t) { r.turn(); }
 		check(r.last(51) == "2" && r.worker.last_index() == 2, "slot, reads: once the operation ends the held append steps whole: " + r.last(51));
-		r.hold = true;
+		r.settle(); r.hold = true;
 		for (unsigned t = 0; t < 64 && !(r.job && !r.worker.busy()); ++t) { r.turn(); }
 		check(r.submit(2, AppendRequest{1, 52, 2, 1, 1, 0, {entry(3, "c")}}, 300) == SubmitResult::Accepted && r.last(52) == "2", "slot, reads: an append adding 3 is held: " + r.last(52));
 		check(r.submit(2, ReadIndexResponse{2, eight.start, eight.token, ReadIndexReply::NotLeader, 0}, 310) == SubmitResult::Accepted && r.worker.term() == 1,

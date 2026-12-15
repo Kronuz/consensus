@@ -52,6 +52,7 @@ kronuz::journal::AdmissionLimits admission() { return {{4000, 100}, {2000, 3}, {
 class FaultIO final : public kronuz::journal::IO {
 public:
 	explicit FaultIO(const std::filesystem::path& directory) : backend(directory, full_flush) {}
+	// The next barrier fails: a directory sync, or a data sync, an append's one barrier (journal:bef285c).
 	bool fail_sync = false; unsigned syncs_until_failure = 0;
 	bool fail_read = false, read_failure_after = false, corrupt_payload_read = false;
 	std::size_t artifact_read_chunk = 65536;
@@ -73,9 +74,13 @@ public:
 	auto open_reclaim_candidate_read_only(std::string_view name) -> std::unique_ptr<kronuz::journal::File> override { return backend.open_reclaim_candidate_read_only(name); }
 	void open_existing_read_only_into(std::string_view name, kronuz::journal::File& destination) override { backend.open_existing_read_only_into(name, destination); }
 	bool open_reclaim_candidate_read_only_into(std::string_view name, kronuz::journal::File& destination) override { return backend.open_reclaim_candidate_read_only_into(name, destination); }
-	void sync_directory() override { if (fail_sync || (syncs_until_failure && --syncs_until_failure == 0)) { fail_sync = false; throw std::runtime_error("injected worker directory barrier failure"); } backend.sync_directory(); ++directory_syncs; }
+	void sync_directory() override { barrier("directory"); backend.sync_directory(); ++directory_syncs; }
+	void sync_data_files(std::span<kronuz::journal::File* const> files) override { barrier("data"); backend.sync_data_files(files); }
 	void flush_device() override { backend.flush_device(); }
 private:
+	void barrier(std::string_view kind) {
+		if (fail_sync || (syncs_until_failure && --syncs_until_failure == 0)) { fail_sync = false; throw std::runtime_error("injected worker " + std::string(kind) + " barrier failure"); }
+	}
 	class ReadFile final : public kronuz::journal::File {
 	public:
 		ReadFile(FaultIO& owner, std::unique_ptr<kronuz::journal::File> file) : owner_(owner), file_(std::move(file)) {}
@@ -1667,7 +1672,9 @@ void committed_membership_install() {
 
 void snapshot_install_admission() {
 	for (bool all_control_slots : {false, true}) {
-		SnapshotFixture fixture("install-admission-" + std::to_string(all_control_slots)); auto& worker = fixture.worker;
+		// With all control slots the control pool is the continuation pack, which a campaign holds whole.
+		auto capacity = SnapshotFixture::quota(); if (all_control_slots) { capacity.control_pool = Worker::continuation_pack(limits(), {}); }
+		SnapshotFixture fixture("install-admission-" + std::to_string(all_control_slots), SnapshotLimits{7, 100000}, capacity); auto& worker = fixture.worker;
 		auto context = fixture.context("image"); context.descriptor.through = 2;
 		auto id = worker.reserve_snapshot(context); if (!id) { continue; } validate_incoming(fixture, *id, "image");
 		if (all_control_slots) {  // the tick sends pre-votes; a grant then starts the campaign's persistence
@@ -2465,19 +2472,19 @@ void batch_turn_room() {
 }
 
 // A4: the continuation pack the control pool must fund is a campaigning Tick's three appends
-// (ballot 34, NoOp 43 and commit 34 bytes) at journal's append footprint, 24 + n + 336 bytes since
-// journal:015acdb (an owned manifest's bound, 4 bytes over the 332 before journal-clean-close).
-// With these limits an rpc_entries append (130 bytes, a 490-byte peak) stays below the sum.
+// (ballot 34, NoOp 43 and commit 34 bytes) at journal's append footprint, 24 + n bytes and no
+// entry since journal:bef285c (an append is its batch and one barrier: no manifest).
+// With these limits an rpc_entries append (130 bytes, a 154-byte peak) stays below the sum.
 void continuation_pack_size() {
 	const auto pack = Worker::continuation_pack(limits(), {});
-	check(pack == kronuz::journal::StorageResources{3 * 24 + 34 + 43 + 34 + 3 * 336, 3} && pack.logical_bytes == 1191,
-		"the continuation pack is 1191 bytes in 3 entries, not " + std::to_string(pack.logical_bytes) + " in " + std::to_string(pack.entries));
+	check(pack == kronuz::journal::StorageResources{3 * 24 + 34 + 43 + 34, 0} && pack.logical_bytes == 183,
+		"the continuation pack is 183 bytes in 0 entries, not " + std::to_string(pack.logical_bytes) + " in " + std::to_string(pack.entries));
 	SnapshotFixture::Directory directory("continuation-pack"); auto io = std::make_shared<FaultIO>(directory.path);
 	auto fits = [&](kronuz::journal::StorageResources pool) {
 		auto quota = admission(); quota.control_pool = pool;
 		return !throws([&] { Worker w(io, SnapshotFixture::fixed(), quota, limits(), compact, {4, 1}); });
 	};
-	check(fits({1191, 3}) && !fits({1190, 3}) && !fits({1191, 2}), "validate_configuration funds exactly that pack: 1191 bytes and 3 entries, not one less");
+	check(fits({183, 0}) && !fits({182, 0}) && !fits({182, 3}), "validate_configuration funds exactly that pack: 183 bytes, not one less");
 }
 
 

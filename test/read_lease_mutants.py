@@ -123,6 +123,12 @@ CASES = {
     "held-unstamped": ("worker:--lease-install", (W, "\t\tEvent event = std::move(held_.front()); held_.erase(held_.begin());", "\t\theld_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
     # A leader owing its checkpoint's cutover sends nothing while a maintenance operation is out.
     "cutover-no-heartbeat": ("worker:--lease-slot", (W, "if (cutover_debt_) { ingest(core_->lease_tick(current_time)); } else { submit(current_time, true); }", "if (!cutover_debt_) { submit(current_time, true); }")),
+    # B6: a held frame steps after the next checkpoint or source operation: it waits out a whole checkpoint preparation.
+    "held-after-preparation": ("worker:--lease-slot", [
+        (W, "\t\t\t// A held frame steps before the next checkpoint or source operation, which it would wait out.\n\t\t\tif (steps_held()) { return submit_held(); }\n", ""),
+        (W, "\t\t\tauto result = try_submit(current_time);\n\t\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle",
+            "\t\t\tif (steps_held()) { return submit_held(); }\n\t\t\tauto result = try_submit(current_time);\n\t\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle"),
+    ]),
     # Read frames take the slot: a follower's read answer waits, and a leader's read request displaces a held answer.
     "reads-held": ("worker:--lease-slot", (C, "\t\tif (auto request = std::get_if<ReadIndexRequest>(&message)) { return request->term <= hard_.term; }\n\t\tif (auto response = std::get_if<ReadIndexResponse>(&message)) { return response->term <= hard_.term; }\n", "")),
     # A read frame of a later term is stepped whole at its lease step, its term never persisted.

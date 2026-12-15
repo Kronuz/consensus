@@ -281,7 +281,7 @@ int main() {
 	int failed = 0;
 	try {
 #ifdef __linux__
-		LinuxCompletionQueue qualification(LinuxCompletionPolicy::RequireNative);
+		LinuxCompletionQueue qualification(CompletionPolicy::RequireNative);
 #endif
 		std::filesystem::create_directories(directory.parent_path());
 		if (!std::filesystem::create_directory(directory)) {

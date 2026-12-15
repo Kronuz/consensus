@@ -688,6 +688,8 @@ private:
 				if (result == SubmitResult::Fenced) { return TurnResult::Fenced; }
 				maintenance(); return fenced() ? TurnResult::Fenced : maintenance_io_ ? TurnResult::IOPending : capture_funding_pressure_ ? TurnResult::Pressure : TurnResult::Maintenance;
 			}
+			// A held frame steps before the next checkpoint or source operation, which it would wait out.
+			if (steps_held()) { return submit_held(); }
 			if (preparation_runnable() || source_runnable()) {
 				// Before freeze, sustained preparation cannot postpone protocol
 				// timers. Alternate an admitted timer opportunity with maintenance.
@@ -698,7 +700,6 @@ private:
 				}
 				maintenance(); return fenced() ? TurnResult::Fenced : maintenance_io_ ? TurnResult::IOPending : capture_funding_pressure_ ? TurnResult::Pressure : TurnResult::Maintenance;
 			}
-			if (steps_held()) { return submit_held(); }
 			auto result = try_submit(current_time);
 			return result == SubmitResult::Accepted ? TurnResult::Idle : result == SubmitResult::Pressure ? TurnResult::Pressure :
 				result == SubmitResult::Fenced ? TurnResult::Fenced : TurnResult::Blocked;

@@ -369,13 +369,13 @@ public:
 		catch (const std::exception& error) { fence(error.what(), result.actions); }
 		return result;
 	}
-	// Read leases: a Tick that drives nothing, while the Worker owes the Core's next persistence to a
-	// checkpoint's capture: the clock, and a leased leader's keepalives once its heartbeat is due
-	// (lease_heartbeat, as a busy Core's Tick).
+	// Read leases: a Tick that drives nothing, a busy Core's Tick and the one the Worker steps while it
+	// owes the Core's next persistence to a checkpoint's capture: the clock, and a leased leader's
+	// keepalives once its heartbeat is due (lease_heartbeat).
 	Actions lease_tick(Tick tick) {
 		Actions output;
 		if (retiring_ || role_ == Role::Fenced) { return output; }
-		try { if (clock(tick)) { lease_heartbeat(output); } }
+		try { lease_tick(tick, output); }
 		catch (const std::exception& error) { fence(error.what(), output); }
 		return output;
 	}
@@ -874,10 +874,11 @@ private:
 		if ((!held_ && tick.now < now_) || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return false; }
 		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay; return true;
 	}
+	void lease_tick(const Tick& tick, Actions& output) { if (clock(tick)) { lease_heartbeat(output); } }
 	void handle(Tick tick, Actions& output) {
+		if (busy()) { lease_tick(tick, output); return; }
 		if (!clock(tick)) { return; }
-		if (started_ && !busy()) { drive(output, true); }
-		else if (busy()) { lease_heartbeat(output); }
+		if (started_) { drive(output, true); }
 		if (!busy() && !staged_.empty()) { persist(StorageBatch{}, {}, output); }  // after drive's sends
 	}
 	void handle(Persisted completion, Actions& output) {

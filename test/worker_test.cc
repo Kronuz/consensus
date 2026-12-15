@@ -2981,6 +2981,54 @@ void lease_slot() {
 		c.hold_if = nullptr; c.settle();
 		check(!c.worker.checkpoint_active(*id) && c.worker.base_index() == through, "slot, cutover: the capture follows and the checkpoint completes: base " + std::to_string(c.worker.base_index()));
 	}
+	{
+		// A leader's checkpoint preparing, its operations one per turn: answers held while the leader
+		// persisted step at its first turn that can step a frame, before the next preparation
+		// operation, not after the checkpoint's last.
+		SlotNode g("lease-slot-preparation", 1048576, lease);
+		g.respond = true;
+		for (unsigned t = 0; t < 400 && (g.worker.role() != Role::Leader || g.worker.applied_index() < 1); ++t) { g.now += 5; g.turn(); }
+		check(g.worker.role() == Role::Leader && g.worker.applied_index() >= 1, "slot, preparation: 1 leads with its term's entry applied");
+		for (unsigned t = 0; t < 40; ++t) { g.now += 5; g.turn(); }
+		g.respond_entries = false; g.sent.clear(); g.now += 5;
+		check(g.worker.try_submit(Propose{1, "x"}) == SubmitResult::Accepted, "slot, preparation: x is proposed");
+		const auto flight = [&](NodeId peer, Index last) -> std::optional<AppendRequest> {
+			for (const auto& [to, r] : g.sent) { if (to == peer && !r.entries.empty() && r.entries.back().index == last) { return r; } }
+			return std::nullopt;
+		};
+		Index x = 0;
+		for (unsigned t = 0; t < 20 && !(x && flight(2, x) && flight(3, x)); ++t) { g.turn(); x = g.worker.last_index(); }
+		const auto f2 = flight(2, x), f3 = flight(3, x);
+		check(f2 && f3, "slot, preparation: x persists and its flights go to 2 and 3");
+		if (!f2 || !f3) { return; }
+		g.hold = true;
+		check(g.worker.try_submit(Propose{2, "y"}) == SubmitResult::Accepted, "slot, preparation: y is proposed");
+		for (unsigned t = 0; t < 4 && !g.job; ++t) { g.turn(); }
+		check(g.worker.busy() && g.job && g.worker.last_index() == x + 1, "slot, preparation: y persists while x's flights are out");
+		const auto answer = [&](NodeId from, const AppendRequest& r) {
+			return g.submit(from, AppendResponse{r.term, r.rpc, true, x, x + 1, r.read_probe, std::nullopt, r.start}, g.now);
+		};
+		check(answer(2, *f2) == SubmitResult::Accepted && answer(3, *f3) == SubmitResult::Accepted && g.worker.committed() < x,
+			"slot, preparation: both answers completing x's flights are held, x not committed");
+		const Index through = g.worker.applied_index();
+		auto id = g.worker.reserve_checkpoint(16);
+		check(bool(id), "slot, preparation: the leader reserves a checkpoint");
+		if (!id) { return; }
+		g.worker.attach_capture(*id, {9005, through, *g.worker.term_at(through), g.worker.epoch()}); g.worker.offer_application_chunk(*id, "image", true);
+		// The commit index when each checkpoint operation is issued.
+		std::vector<Index> commits; std::shared_ptr<kronuz::journal::IOOperation> seen;
+		g.hold_if = [&](const std::shared_ptr<kronuz::journal::IOOperation>& job) {
+			if (job != seen && std::dynamic_pointer_cast<kronuz::journal::StoreArtifactOperation>(job)) { commits.push_back(g.worker.committed()); }
+			seen = job; return false;
+		};
+		g.hold = false;
+		for (unsigned t = 0; t < 40 && commits.size() < 2; ++t) { g.now += 1; g.turn(); }
+		check(commits.size() == 2 && commits[1] >= x, "slot, preparation: y persists, then the held answers step and x commits before the checkpoint's second operation: commit " +
+			(commits.empty() ? std::string("none") : std::to_string(commits.front())) + " at its first, " + (commits.size() < 2 ? std::string("none") : std::to_string(commits[1])) + " at its second, x " + std::to_string(x));
+		g.hold_if = nullptr; g.respond_entries = true; g.settle();
+		check(!g.worker.checkpoint_active(*id) && g.worker.base_index() == through && g.worker.committed() >= x + 1,
+			"slot, preparation: the checkpoint completes and y commits: base " + std::to_string(g.worker.base_index()) + ", committed " + std::to_string(g.worker.committed()));
+	}
 }
 
 // Read leases during an install: the Core installs, so a frame has no lease part. A leader's append

@@ -283,6 +283,9 @@ int main(int argc, char** argv) {
 	std::map<NodeId, Checkpoints> checkpoints;
 	std::uint64_t compacted = 0;  // when every follower took both
 	const auto checkpoint_bound = 2 * 20 * persist_max;
+	// The leader's commit stall: how long its commit index stays put with entries above it, the
+	// longest while its own checkpoint is active.
+	Index stall_commit = 0; std::uint64_t stall_since = 0, stall_checkpoint = 0;
 	const auto window_end = [&] { return !checkpointing ? settle + 10000 : compacted ? std::max(settle, compacted) + 10000 : settle + checkpoint_bound; };
 	const auto checkpoint = [&] {
 		for (auto& [id, n] : c.nodes) {
@@ -326,6 +329,12 @@ int main(int argc, char** argv) {
 		if (checkpointing && c.measuring) { checkpoint(); }
 		c.pass();
 		changes += c.leader() != elected;
+		if (c.measuring) {
+			const auto& w = *c.node(elected).worker;
+			const auto& k = checkpoints[elected];
+			if (w.committed() != stall_commit || w.last_index() == w.committed()) { stall_commit = w.committed(); stall_since = c.now; }
+			else if (k.id && w.checkpoint_active(*k.id)) { stall_checkpoint = std::max(stall_checkpoint, c.now - stall_since); }
+		}
 	}
 	const auto end = c.now;
 	// The writes taken drain: every one commits and applies everywhere. Each of a write's four
@@ -359,6 +368,10 @@ int main(int argc, char** argv) {
 			(unsigned long long)w.term(), (unsigned long long)w.leader(), (unsigned long long)w.last_index(), (unsigned long long)w.committed(), (unsigned long long)w.applied_index(), int(w.busy()));
 	}
 	if (checkpointing) {
+		std::printf("leader commit stall while its checkpoint is active: max %llu ms\n", (unsigned long long)stall_checkpoint);
+		// A held answer steps at the leader's first turn that does not wait (read-lease.md, "The lease
+		// step"): through its checkpoint the commit stalls at most as long as one checkpoint takes.
+		check(stall_checkpoint <= 20 * persist_max, "the leader's commit stalls through its checkpoint at most twenty of the slowest storage operations: " + std::to_string(stall_checkpoint) + " ms");
 		check(compacted != 0, "each follower takes two checkpoints within " + std::to_string(checkpoint_bound) + " ms of the window's start");
 		check(checkpoints[elected].taken >= 1, "the leader takes a checkpoint in the window: " + std::to_string(checkpoints[elected].taken));
 	}

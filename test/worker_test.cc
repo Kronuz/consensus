@@ -2614,9 +2614,9 @@ struct SlotNode {
 	std::map<RequestId, RejectReason> rejected;
 	std::vector<Receive> responses;  // the peers' answers to what it sent, while `respond`
 	bool respond = false, respond_entries = true;  // answer appends with entries too
-	SlotNode(std::string name, std::size_t burst, const Timing& timing)
+	SlotNode(std::string name, std::size_t burst, const Timing& timing, std::size_t batch_bytes = 0)
 		: directory(std::move(name)), io(std::make_shared<FaultIO>(directory.path)),
-		  worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), timing, WorkerLimits{burst, 1, false, true}) {
+		  worker(io, SnapshotFixture::fixed(), SnapshotFixture::quota(), limits(), timing, WorkerLimits{burst, 1, false, true, batch_bytes, batch_bytes ? 64u : 0u}) {
 		kronuz::journal::Identity identity{}; identity[0] = 'S'; worker.create(identity);
 		for (unsigned t = 0; t < 100 && !worker.ready(); ++t) { turn(); }
 		worker.try_submit(Start{11}); drain();
@@ -3032,6 +3032,34 @@ void lease_slot() {
 	}
 }
 
+// D15 without leases: a follower's chain held while a checkpoint's capture holds the Core waits
+// for the capture to be durable; each turn until then moves the checkpoint, none steps the chain
+// only to hold it again (docs/mechanisms/read-lease.md, "How long a frame stays held").
+void held_chain_capture() {
+	const auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
+	SlotNode p("held-chain-capture", 1048576, Timing{}, 1048576);
+	check(p.submit(2, AppendRequest{1, 41, 0, 0, 1, 0, {entry(1, "a")}}, 100) == SubmitResult::Accepted, "held chain, capture: entry 1 and commit 1 are taken");
+	p.settle();
+	check(!p.worker.busy() && p.worker.applied_index() == 1, "held chain, capture: entry 1 is durable and applied");
+	auto id = p.worker.reserve_checkpoint(16);
+	check(bool(id), "held chain, capture: a checkpoint through 1 reserves its replacement");
+	if (!id) { return; }
+	p.worker.attach_capture(*id, {9006, 1, 1, p.worker.epoch()}); p.worker.offer_application_chunk(*id, "image", true);
+	for (unsigned t = 0; t < 64 && !p.worker.busy(); ++t) { p.turn(); }
+	check(p.worker.busy() && p.worker.checkpoint_active(*id), "held chain, capture: the capture holds the Core");
+	check(p.submit(2, AppendRequest{1, 42, 1, 1, 1, 0, {entry(2, "b")}}, 200) == SubmitResult::Accepted && p.last(42) == "none" && p.worker.last_index() == 1,
+		"held chain, capture: entry 2 is held unanswered: " + p.last(42));
+	// A turn that reports work left (Idle, runnable) while the chain is held and the Core busy stepped nothing.
+	unsigned spins = 0, turns = 0;
+	for (; turns < 200 && (p.worker.checkpoint_active(*id) || p.last(42) == "none"); ++turns) {
+		const bool held = p.last(42) == "none" && p.worker.busy();
+		if (p.turn() == TurnResult::Idle && p.worker.runnable() && held) { ++spins; }
+	}
+	check(spins == 0 && !p.worker.checkpoint_active(*id) && p.worker.base_index() == 1 && p.last(42) == "2" && p.worker.last_index() == 2,
+		"held chain, capture: the checkpoint completes, then entry 2 steps and is answered 2, no turn spinning: " + std::to_string(spins) + " of " + std::to_string(turns) +
+		" turns spun, base " + std::to_string(p.worker.base_index()) + ", answer " + p.last(42));
+}
+
 // Read leases during an install: the Core installs, so a frame has no lease part. A leader's append
 // is held unanswered, each later frame takes its place, and the held one steps whole once the image is
 // active, at turns ticking below its receipt: the vote guard runs from its receipt
@@ -3093,7 +3121,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-cover") { lease_cover(); std::cout << checks << " lease-cover checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-slot") { lease_slot(); std::cout << checks << " lease-slot checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--lease-install") { lease_install(); std::cout << checks << " lease-install checks, " << failures << " failures\n"; return failures ? 1 : 0; }
-		if (argc == 2 && std::string_view(argv[1]) == "--lease-held") { follower_batch_lease_guard(false); follower_batch_lease_guard(true); std::cout << checks << " lease-held checks, " << failures << " failures\n"; return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--lease-held") { follower_batch_lease_guard(false); follower_batch_lease_guard(true); held_chain_capture(); std::cout << checks << " lease-held checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--committed-membership") { committed_membership_install(); std::cout << checks << " committed membership checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--continuation-pack") { continuation_pack_size(); std::cout << checks << " continuation pack checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--turn-room") { batch_turn_room(); std::cout << checks << " turn room checks, " << failures << " failures\n"; return failures ? 1 : 0; }
@@ -3105,7 +3133,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--transfer-benchmark") { std::ofstream(std::filesystem::current_path() / ".scratch" / "snapshot-transfer-benchmark.csv") << "image_bytes,wall_s,cpu_s,wire_bytes,retained_frame_bytes,payload_buffer_capacity,process_maxrss_native,sender_payload_reads,receiver_payload_reads\n"; binary_transfer_integration(1048576, 0, true); binary_transfer_integration(67108864, 0, true); std::cout << checks << " benchmark checks, " << failures << " failures\n"; return failures ? 1 : 0; }
-		batch_turn_room(); follower_batching(); follower_batch_lease_guard(false); follower_batch_lease_guard(true); lease_cover(); lease_slot(); lease_install();
+		batch_turn_room(); follower_batching(); follower_batch_lease_guard(false); follower_batch_lease_guard(true); held_chain_capture(); lease_cover(); lease_slot(); lease_install();
 		completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } checkpoint_format_recovery(); legacy_source_export_rejection(); binary_channel_validation(); hostile_transfer_frames(); receiving_protocol(); worker_api_guards(); continuation_pack_size(); channel_dispatch_and_unstarted_result(); binary_transfer_codec(); for (std::size_t length : {std::size_t{0}, std::size_t{9}, std::size_t{65553}, std::size_t{1048576}}) { binary_transfer_integration(length); }
 		for (unsigned mode : {1u, 2u, 3u, 5u}) { binary_transfer_integration(65553, mode); }
 		windowed_snapshot_transfer();

@@ -112,7 +112,9 @@ CASES = {
     # The slot holds only while the Core persists, not while the Worker waits on its own storage.
     "hold-busy-only": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\tif (!timing_.lease_drift || !core_->busy()) { return false; }\n")),
     # A held frame steps while the Worker waits (its output, its storage): it is held again, and the host spins.
-    "held-while-waiting": ("worker:--lease-slot", (W, "!(timing_.lease_drift && waits(nullptr, false))", "true")),
+    "held-while-waiting": ("worker:--lease-slot", (W, "return !held_.empty() && !waits(nullptr, false);", "return !held_.empty();")),
+    # A D15 chain steps while the Worker waits: held again at once, each turn reports work and the loop spins (round 6's order).
+    "held-chain-ungated": ("worker:--lease-held", (W, "return !held_.empty() && !waits(nullptr, false);", "return !held_.empty() && !(timing_.lease_drift && waits(nullptr, false));")),
     # An application owed while a maintenance operation is out waits for it: no Tick, no send.
     "application-waits-maintenance": ("worker:--lease-slot", (W, "bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }",
                                                               "bool steps_application() const noexcept { return false; }")),

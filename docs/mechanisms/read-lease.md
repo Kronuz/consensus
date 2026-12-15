@@ -299,8 +299,12 @@ tighter bound would step the slot at each completion, before the Core takes its 
 
 With follower batching (D15) the leader's slot is D15's chain: appends with entries that continue
 it, while the Core persists and within the batch bounds, stepped as one Receive; a frame not done
-that does not chain is refused. Without `lease_drift` nothing here runs: the Worker refuses what it
-cannot step, and D15 holds its chain, as before.
+that does not chain is refused. Without `lease_drift` nothing else here runs: the Worker refuses
+what it cannot step, and D15 holds its chain. The chain steps by rule 4 too, at the first turn that
+does not wait: stepped while the Core persists, a checkpoint's capture included, it would be held
+again at once, a turn that steps nothing yet reports work left (`runnable()`), and the host's loop
+would spin. `worker_test --lease-held`'s "held chain, capture" row holds a chain through a
+follower's capture.
 
 Crashes. A follower that crashes with a batch outstanding acknowledged at most `D`, durable before
 the batch, so its restart from disk holds every entry it acknowledged, and nothing committed on an

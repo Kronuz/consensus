@@ -603,7 +603,10 @@ private:
 				if (steps_application()) { auto value = *application_; application_.reset(); ingest(core_->step(value)); return TurnResult::Completed; }
 				if (!maintenance_io_->done()) {
 					if (core_ && core_->busy()) { if (output_.empty()) { ingest(core_->step(current_time)); } }
-					else if (core_ && !persist_ && !completion_ && !application_ && output_.empty() && !cutover_debt_) { submit(current_time, true); }
+					else if (core_ && !persist_ && !completion_ && !application_ && output_.empty()) {
+						// A cutover owed: the capture persists first, so the Tick drives nothing but a leased leader's keepalives.
+						if (cutover_debt_) { ingest(core_->lease_tick(current_time)); } else { submit(current_time, true); }
+					}
 					return TurnResult::IOPending;
 				}
 				finish_maintenance_io(); return fenced() ? TurnResult::Fenced : TurnResult::Maintenance;
@@ -734,7 +737,7 @@ private:
 	}
 	// Holds a frame the Worker cannot step yet, one Receive per sender (docs/mechanisms/read-lease.md,
 	// "The lease step"). Read leases without follower batching: any frame, its lease part stepped, so
-	// its link reads on; a later one that replaces it (Core::replaces) takes its place. D15, while a
+	// its link reads on; a later one takes its place, the held one lost as on the wire. D15, while a
 	// batch persists: a leader's appends that continue the held chain within the bounds, stepped as
 	// one Receive; plan_event validated them.
 	bool hold(Receive& receive) {
@@ -742,9 +745,7 @@ private:
 		auto slot = std::find_if(held_.begin(), held_.end(), [&](const Receive& held) { return held.authenticated_peer == receive.authenticated_peer; });
 		if (!scheduling_.follower_batch_bytes || !scheduling_.follower_batch_entries) {
 			if (!timing_.lease_drift) { return false; }
-			if (slot == held_.end()) { held_.push_back(std::move(receive)); }
-			else if (Core::replaces(receive.message, slot->message)) { *slot = std::move(receive); }
-			else { return false; }
+			if (slot == held_.end()) { held_.push_back(std::move(receive)); } else { *slot = std::move(receive); }
 			return true;
 		}
 		auto append = std::get_if<AppendRequest>(&receive.message);
@@ -921,7 +922,7 @@ private:
 		const bool waiting = waits(proposal, maintenance_tick);
 		// Read leases: a frame the Worker cannot step now (it waits, or its sender's held frame is
 		// ahead of it) has its lease part stepped; one with nothing else left is done, any other takes
-		// its sender's slot or waits with the host (docs/mechanisms/read-lease.md, "The lease step").
+		// its sender's slot (docs/mechanisms/read-lease.md, "The lease step").
 		if (receive && timing_.lease_drift && (waiting || holds(receive->authenticated_peer))) {
 			if (!ready() || !output_.empty()) { return SubmitResult::Busy; }
 			try {

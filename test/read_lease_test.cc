@@ -1039,29 +1039,27 @@ void lease_table() {
 		check(!v.done && acked(v) == "0", "witness: a keepalive, which would drop the bound to 0, is answered 0 and held: " + acked(v));
 	}
 	{
-		// Any later append of the held one's term replaces it, covering it or not.
-		const AppendRequest held{1, 10, 2, 1, 2, 0, {entry(3, "c")}, 0, 22, {}};
-		const auto later = [&](auto change) { AppendRequest r = held; r.rpc = 11; change(r); return r; };
-		check(Core::replaces(later([](AppendRequest&) {}), held), "replaces: a resend replaces the held append");
-		check(Core::replaces(later([&](AppendRequest& r) { r.previous = 1; r.entries = {entry(2, "b"), entry(3, "c"), entry(4, "d")}; }), held), "replaces: one from below through past it replaces it");
-		check(Core::replaces(later([&](AppendRequest& r) { r.previous = 3; r.entries = {entry(4, "d")}; }), held), "replaces: the next flight, past it, replaces it");
-		check(Core::replaces(later([](AppendRequest& r) { r.entries.clear(); }), held), "replaces: a heartbeat at its previous replaces it");
-		check(Core::replaces(later([](AppendRequest& r) { r.commit = 1; }), held), "replaces: one with a lower commit replaces it");
-		check(Core::replaces(later([](AppendRequest& r) { r.previous = 0; r.previous_term = 0; r.commit = 0; r.entries.clear(); }), held), "replaces: a keepalive replaces it");
-		AppendRequest probed = held; probed.read_probe = 5;
-		check(Core::replaces(later([](AppendRequest&) {}), probed), "replaces: one without the held read probe replaces it");
-		check(!Core::replaces(later([](AppendRequest& r) { r.term = 2; }), held), "replaces: one of another term does not");
-		const AppendResponse answer{1, 20, true, 3, 4, 0, std::nullopt, 22};
-		check(Core::replaces(AppendResponse{1, 21, true, 3, 4, 0, std::nullopt, 22}, answer) && Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, answer),
-			"replaces: a later success acknowledging as much replaces a held answer");
-		check(!Core::replaces(AppendResponse{1, 21, true, 2, 3, 0, std::nullopt, 22}, answer), "replaces: one acknowledging less does not");
-		check(!Core::replaces(AppendResponse{1, 21, false, 0, 3, 0, std::nullopt, 22}, answer), "replaces: a failure does not");
-		check(!Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, AppendResponse{1, 19, false, 0, 3, 0, std::nullopt, 22}), "replaces: nothing replaces a held failure");
-		check(!Core::replaces(AppendResponse{2, 21, true, 4, 5, 0, std::nullopt, 22}, answer), "replaces: an answer of another term does not");
-		AppendResponse probed_answer = answer; probed_answer.read_probe = 7;
-		check(!Core::replaces(AppendResponse{1, 21, true, 4, 5, 0, std::nullopt, 22}, probed_answer), "replaces: a held answer's read probe must ride on");
-		check(!Core::replaces(PreVoteRequest{2, 2, 1}, PreVoteRequest{2, 2, 1}) && !Core::replaces(held, answer) && !Core::replaces(answer, held) &&
-			!Core::replaces(TimeoutNow{1, 2, 3}, held) && !Core::replaces(VoteRequest{2, 3, 1}, held), "replaces: no other frame replaces one");
+		// A frame whose full step needs no storage is stepped whole at its lease step, done, in every
+		// persist state; one of a later term raises the term, which persists, and is not.
+		auto s = durable();
+		s.core->step(Receive{2, append(2, 2, 1, {entry(3, "c")}), {}, 200});
+		check(s.core->busy(), "storage-free: entry 3 persists");
+		const auto whole = [&](Message message, std::uint64_t at, NodeId from) { return s.core->lease_step(Receive{from, std::move(message), {}, at}); };
+		auto v = whole(PreVoteRequest{2, 3, 1}, 210, 3);
+		auto pre = find<PreVoteResponse>(v.actions);
+		check(v.done && pre && !pre->granted && pre->request_term == 2, "storage-free: a pre-vote is answered at once, refused by the vote guard, and done");
+		v = whole(ReadIndexRequest{1, 33, 5}, 220, 3);
+		auto refused = find<ReadIndexResponse>(v.actions);
+		check(v.done && refused && refused->result == ReadIndexReply::NotLeader && refused->token == 5, "storage-free: a read index request at a follower is refused NotLeader at once, done");
+		v = whole(ReadIndexResponse{1, 11, 9, ReadIndexReply::Ready, 1}, 230, 2);
+		check(v.done && v.actions.empty(), "storage-free: an answer to no read of this node is stepped whole, done");
+		v = whole(ReadIndexRequest{2, 33, 6}, 240, 3);
+		check(!v.done && v.actions.empty(), "storage-free: a read index request of a later term is not done");
+		v = whole(ReadIndexResponse{2, 11, 9, ReadIndexReply::NotLeader, 0}, 250, 2);
+		check(!v.done && v.actions.empty(), "storage-free: a read index answer of a later term is not done");
+		v = whole(TimeoutNow{1, 2, 7}, 260, 2);
+		check(!v.done && v.actions.empty(), "storage-free: a TimeoutNow is not");
+		check(s.core->term() == 1 && s.core->last_index() == 3 && s.core->busy(), "storage-free: no lease step changed the term or the log");
 	}
 }
 
@@ -1103,6 +1101,29 @@ void leader_answers() {
 	check(done(2, AppendResponse{0, 1, false, 0, 1, 0, std::nullopt, 0}), "leader: a superseded failure is done");
 	check(done(9, AppendResponse{0, 1, true, x, x + 1, 0, std::nullopt, 0}), "leader: an answer from a peer it does not replicate to is done");
 	check(core.busy() && core.committed() < x, "leader: no lease step commits: " + c.state(1));
+	// A read index request needs no storage: stepped whole at its lease step, done. While the leader
+	// persists (here x's commit, 2's flight retired) its probe waits for the drive after the persist.
+	auto d = three();
+	auto& lead = d.core(1);
+	d.isolated = {2, 3};
+	d.host(1).hold_disk = true;
+	d.propose(1, "x");
+	const Index w = lead.last_index();
+	d.step(1, Tick{d.clock(1), d.host(1).delay});
+	d.complete_disk(1);
+	std::optional<AppendRequest> to2;
+	for (const auto& f : d.sent) { auto r = std::get_if<AppendRequest>(&f.message); if (f.from == 1 && f.to == 2 && r && !r->entries.empty() && r->entries.back().index == w) { to2 = *r; } }
+	check(bool(to2), "read: x's flight to 2 went");
+	if (!to2) { return; }
+	d.step(1, Receive{2, AppendResponse{to2->term, to2->rpc, true, w, w + 1, to2->read_probe, std::nullopt, to2->start}, {}, d.clock(1)});
+	check(lead.busy() && lead.committed() < w, "read: 2's answer retires its flight; x's commit persists");
+	auto read = lead.lease_step(Receive{2, ReadIndexRequest{lead.term(), 5, 77}, {}, d.clock(1)});
+	check(read.done && read.actions.empty(), "read: a read index request is admitted and done, and sends nothing while 1 persists: " + std::to_string(read.actions.size()) + " actions");
+	d.host(1).hold_disk = false; d.complete_disk(1); d.isolated.clear();
+	d.run_until(d.now + 300);
+	bool ready = false;
+	for (const auto& f : d.sent) { auto r = std::get_if<ReadIndexResponse>(&f.message); ready |= f.from == 1 && f.to == 2 && r && r->token == 77 && r->result == ReadIndexReply::Ready && r->index > 0 && r->index < w; }
+	check(ready, "read: after the persist its probe goes and the read is answered Ready at the commit it arrived to (below x): " + d.state(1));
 }
 
 // The crash model (A3): 2's disk holds its batch while 3 is cut off; 2's answers acknowledge only

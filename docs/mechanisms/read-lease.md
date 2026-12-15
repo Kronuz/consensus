@@ -152,32 +152,36 @@ whole cycle, past `l_L` at 300-600 ms persists.
 So with a lease one rule, in `Worker::submit_retained`, decides every frame the Worker cannot step
 now, because it waits or because its sender's held frame is ahead of it:
 
-1. Its lease part is stepped at once (`Core::lease_step`, with an empty output batch).
+1. Its lease part is stepped at once (`Core::lease_step`, with an empty output batch). A frame whose
+   full step needs no storage is stepped whole there: a pre-vote (answered, never changing the
+   term), and a read's index request or its answer in a term at or below the node's (one of a later
+   term raises the term, which persists).
 2. A frame with nothing else left is done: Accepted, and it holds nothing.
-3. Any other is held: Accepted into its sender's slot, one frame per connection, when the slot is
-   empty or holds a frame it replaces (`Core::replaces`, below). Its connection reads on.
-4. Otherwise it is refused: `Busy`, the host keeps it, and its connection waits.
-5. The Worker steps a held frame whole at its first turn that can step a frame (`submit_held`).
+3. Any other is held: Accepted into its sender's slot, one frame per connection, replacing the frame
+   there, whatever the kinds. Its connection reads on.
+4. The Worker steps a held frame whole at its first turn that can step a frame (`submit_held`).
    Refused there for storage (`Pressure`), it is dropped, as if lost on the wire.
 
-A frame that arrives while the Worker's output still waits for the host is refused: the host takes
-the output first, and the lease step's answer joins an empty batch.
+A frame is refused (`Busy`, the host keeps it and its connection waits) only while the Worker is
+not ready or its output still waits for the host: the host takes the output first, and the lease
+step's answer joins an empty batch.
 
-What replaces the held frame (`Core::replaces`), from its sender:
+A replaced frame was never stepped whole, so dropping it is a message lost on the wire: its lease
+part was stepped at its arrival, and its sender recovers as from any loss. So a held frame never
+holds its connection while the Worker waits, for a persist or for a checkpoint's seconds, and the
+newest frame of each sender is the one stepped. What a drop costs, by the dropped frame:
 
-- An append of the held append's term, covering it or not. The held one was never stepped whole, so
-  dropping it is a message lost on the wire: its lease part was stepped at its arrival, and its
-  leader resends what it hears nothing about after `rpc_timeout`. So the leader's newest append
-  always takes the slot, and a held frame never holds its connection while the Worker waits, for a
-  persist or for a checkpoint's seconds.
-- An answer that covers the held answer: both successes in one term, acknowledging as much, with
-  the held one's read probe if it had one. It retires every flight the held one would; a dropped
-  completing answer would cost the leader an `rpc_timeout`.
+| Dropped | Its sender recovers |
+| --- | --- |
+| An append (entries, a commit to learn) | the leader resends after `rpc_timeout`; a newer append of its term carries the commit, and the log check the newer one fails rewinds it |
+| A completing success | the leader's flight times out after `rpc_timeout` and is resent |
+| A failure | the newer answer from the same peer tells the leader where it stands |
+| A TimeoutNow | the transfer aborts; with a TimeoutNow out the leader steps down (Lifecycle) |
+| A vote or pre-vote answer, an InstallRequest, Gone | the next election timeout, install retry or leader change |
 
-Nothing else replaces a held frame. An append of another term from the same sender (it re-elected)
-or another kind (a TimeoutNow, an InstallRequest, a vote) waits with the host behind the held one:
-none carries a lease part the Worker answers at once (a term not yet durable has none), and a
-TimeoutNow ends the term's leases.
+Read frames, the ones a host sends most often, never drop anything: they are done at the lease
+step. A leader admits a read at its lease step and sends its probe at the next drive; while it
+persists it sends nothing else.
 
 `D` is the durable log's last index this log shares. No answer acknowledges past it: an answer at
 arrival acknowledges `min(v, D)`, where `v` is what the frame verifies (its `previous` plus the
@@ -193,7 +197,7 @@ batch replacing the log from `f`) and the whole answer after the batch persists.
 | Maintenance | a maintenance operation's IO (reclaim, compaction), maintenance or a timer owed, a completion or application to step; the Core idle | the last index |
 | Checkpoint preparing | the checkpoint's IO up to its cutover (application, verification); the Core idle | the last index |
 | Checkpoint captured | the capture's persistence, from the cutover through its bundle and publication: the Core busy, no log mutation | the last index |
-| Install persisting | the Core's install | none: no lease part, so every frame is held, an append replacing one of its term, and answered after |
+| Install persisting | the Core's install | none: no lease part, so every frame is held, each later one replacing it, and answered after |
 
 A compacted follower (a checkpoint's base above 0) steps the same frames in each state: a frame whose
 `previous` lies below the base is refused with the base at its lease step, as its full step would.
@@ -211,8 +215,9 @@ A follower's frames from its leader, in a term already durable:
 | A later append of the held one's term, covering it or not (the next flight, a heartbeat past it) | (nothing held) | as its kind; not done, it replaces the held one, dropped | the same | the dropped one was never stepped whole: a message lost, resent after `rpc_timeout` |
 | Append failing the log check: past the log, a term mismatch | stepped: the refusal answered at once | without entries the refusal answered at once, with entries nothing (a held frame may extend the log); held | the same | a refusal acknowledges nothing |
 | Append below the base: `previous` under it, or at it with another term | stepped: the refusal with the base answered at once | without entries the refusal answered at once, done (its full step adds the same refusal, and the base only rises); with entries nothing, held | the same | a refusal acknowledges nothing |
-| A later frame of a connection whose frame is held | the Worker idle otherwise: as if it waited, so done, replacing, or refused until the held frame steps at the next turn | as its kind | the same | link order: only a done frame passes the held one, and its whole step is its lease part |
-| Any other: a vote, pre-vote, TimeoutNow, InstallRequest, ReadIndexResponse, Gone, a frame of a term not yet durable or from another sender | stepped | no lease part; held, or refused when its slot holds another | the same | answered by its full step only |
+| A later frame of a connection whose frame is held | the Worker idle otherwise: as if it waited, so done or replacing until the held frame steps at the next turn | as its kind | the same | link order: only a done frame passes the held one, and its whole step is its lease part; a frame replaced is lost |
+| A pre-vote; a ReadIndexResponse or ReadIndexRequest of a term at or below the node's | stepped | stepped whole: answered (a pre-vote by the vote guard), a read's answer recorded (ReadReady once applied) or refused; done | the same | needs no storage |
+| Any other: a vote, TimeoutNow, InstallRequest, Gone, a read frame of a later term, a frame of a term not yet durable (an append of it too, which has no lease part) | stepped | no lease part; held, replacing the held one | the same | answered by its full step only |
 
 The grant rides on every append and is taken at the lease step, whatever the frame's verdict, as is
 the vote guard's contact. A witness steps the same frames, but one that changes its truncation
@@ -230,8 +235,9 @@ a credit anchors at the send of a frame the peer answered):
 | A failure for a flight in flight | stepped: credited, rewound, resent | credited; held |
 | A superseded success acking no probe and nothing new, a superseded failure, an answer from a peer it no longer replicates to | stepped | credited; done |
 | Another superseded success | stepped: acknowledged | credited; held |
-| A later success covering the held answer | (nothing held) | credited; replaces it |
-| Any other: a vote, pre-vote, ReadIndexRequest, SnapshotResponse, InstallRequestResponse, a frame of another term | stepped | no lease part; held, or refused when its slot holds another |
+| A later answer from the held one's sender, a success or a failure | (nothing held) | credited; replaces it |
+| A pre-vote; a ReadIndexRequest of a term at or below its own | stepped | stepped whole: refused, or the read admitted, its probe sent at the next drive; done |
+| Any other: a vote, SnapshotResponse, InstallRequestResponse, a frame of another term | stepped | no lease part; held, replacing the held one |
 
 What a leader sends while it waits. With its own batch or a commit persisting: a keepalive to every
 peer each heartbeat (`lease_heartbeat`; `next_deadline()` reports the heartbeat), the snapshot
@@ -247,6 +253,7 @@ the Worker owes:
 | Nothing | idle | a maintenance Tick: `drive` as usual |
 | An application | idle | the application at once (it needs no storage); a maintenance Tick at the next turn |
 | A persist, a completion, or a checkpoint's captured persistence | busy | a Tick: a leader's keepalives each heartbeat |
+| A checkpoint's cutover: from its application's seal to its capture, the capture persists first | idle | `Core::lease_tick`: the clock and a leader's keepalives each heartbeat (`lease_heartbeat`), nothing of `drive` |
 | Output the host has not taken | either | nothing until the host takes it |
 
 An owed application left to wait out the operation would hold every Tick with it: a leader would
@@ -256,16 +263,15 @@ frames carried, which its lease needs (`applied >= C_q`). `runnable()` reports i
 
 So anchors and grants age by a heartbeat and a round trip, not by a persist or a checkpoint:
 `test/append_overlap_test.cc` holds every storage operation 300-600 ms under a write every 20 ms,
-and its `checkpoint` arm has both followers take a checkpoint while the writes flow.
+its `checkpoint` arm has every node, the leader too, take checkpoints while the writes flow, and its
+`reads` arm has each follower read every 20 ms.
 
 The slot, per connection:
 
-| Slot \ event | A done frame | A frame not done that replaces F | Another frame not done | A turn that can step a frame | Crash |
+| Slot \ event | A done frame | A frame not done | The Worker not ready, or its output waiting | A turn that can step a frame | Crash |
 | --- | --- | --- | --- | --- | --- |
-| Empty | Accepted | (none) | held, Accepted | nothing | nothing |
-| Holding an append F | Accepted; F stays | an append of F's term: held, Accepted; F dropped | refused (`Busy`) | F stepped whole; refused for storage, dropped | F lost, as on the wire |
-| Holding an answer F | Accepted; F stays | an answer covering F: held, Accepted; F dropped | refused (`Busy`) | the same | the same |
-| Holding another frame F | Accepted; F stays | (none) | refused (`Busy`) | the same | the same |
+| Empty | Accepted | held, Accepted | refused (`Busy`) | nothing | nothing |
+| Holding a frame F, any kind | Accepted; F stays | held, Accepted; F dropped | refused (`Busy`) | F stepped whole; refused for storage, dropped | F lost, as on the wire |
 
 With follower batching (D15) the leader's slot is D15's chain: appends with entries that continue
 it, while the Core persists and within the batch bounds, stepped as one Receive; a frame not done
@@ -303,24 +309,28 @@ The control frame bound grows from 76 to 108 bytes.
   every lease; a follower crashing mid-persist acknowledged none of it; a persisting leader holds
   the answers that complete its flights, credited at arrival, and steps them whole one per persist
   end. `lease-table` checks the follower table row by row in each persist state (answer and done),
-  at base 0 and at a compacted base, a witness's keepalive, and `Core::replaces`; `leader-answers`
-  checks the leader table; `guards` checks the clock of a frame's lease step and of its full step.
+  at base 0 and at a compacted base, a witness's keepalive, and the frames stepped whole (a
+  pre-vote, read frames; one of a later term not); `leader-answers` checks the leader table and a
+  read admitted while persisting; `guards` checks the clock of a frame's lease step and of its full
+  step.
 - `worker_test --lease-cover`, `--lease-slot` and `--lease-install`: the slot by value. A held
-  append gives way to any later append of its term, covering it or not, and not to a frame of
-  another term or kind; the slot holds while the Worker waits on its own storage with the Core idle,
+  frame gives way to any later frame not done from its sender: an append of its term or another, a
+  TimeoutNow, an answer of either outcome; read frames and pre-votes are stepped whole at once and
+  pass it; the slot holds while the Worker waits on its own storage with the Core idle,
   while a checkpoint prepares and while its capture holds the Core (a redundant held resend gives
   way to the next flight, and a keepalive behind it is answered at once); a done frame frees its
   link, a compacted follower's keepalive included; another sender takes its own slot; only a done
   frame passes a held one; a held frame waits while the Worker's output does and steps whole once
   the Worker can; a persisting leader holds answers the same way; a leader whose maintenance
   operation starts with an application owed steps it at once, then sends each peer an append each
-  heartbeat and holds its lease while the operation is outstanding; during an install a held
-  append steps whole once the image is active, and the vote guard runs from its receipt.
+  heartbeat and holds its lease while the operation is outstanding, and so does a leader owing its
+  checkpoint's cutover; during an install a held append steps whole once the image is active, at
+  turns ticking below its receipt, and the vote guard runs from its receipt.
 - `test/append_overlap_test.cc` (`consensus_append_overlap_test [min max]`): three Workers on
   faultfs, every storage operation (persists and maintenance) held 300-600 ms, steady writes,
   measured 10 s from the leader's first lease: every append without entries answered on arrival,
   the leader's lease never lapsing and aging by less than three heartbeats, a follower's lease
   left after every grant, and every write taken applied everywhere once the writes stop. Its
-  `checkpoint` arm has each follower take two checkpoints in the window, the second from a
-  compacted log, and measures 10 s past them.
+  `checkpoint` arm has every node take two checkpoints in the window, the second from a compacted
+  log, and measures 10 s past the followers'; its `reads` arm has each follower read every 20 ms.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

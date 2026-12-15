@@ -95,16 +95,6 @@ CASES = {
     # The lease step (follower): a frame below the base without entries is held, not done: at a
     # compacted follower a keepalive holds its link, or displaces a held flight.
     "compacted-keepalive-held": ("lease-table", (C, "\t\t\treturn request.entries.empty();\n", "\t\t\treturn false;\n")),
-    # Replaces: only a covering append replaces a held one: the next flight waits out a checkpoint.
-    "append-replaces-covering": ("worker:--lease-slot", (C, "\t\t\treturn l && l->term == h->term;\n",
-        "\t\t\treturn l && l->term == h->term && l->previous <= h->previous && l->previous + l->entries.size() >= h->previous + h->entries.size() &&\n"
-        "\t\t\t\tl->commit >= h->commit && (!h->read_probe || h->read_probe == l->read_probe);\n")),
-    # Replaces: an append of another term replaces the held one.
-    "append-replaces-any-term": ("lease-table", (C, "\t\t\treturn l && l->term == h->term;\n", "\t\t\treturn l;\n")),
-    # Replaces: no answer replaces a held one: a resend's answer holds its link.
-    "answer-cover-off": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return false;")),
-    # Replaces: any answer replaces a held one, acknowledging less or failing.
-    "answer-cover-any": ("lease-table", (C, "return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);", "return h && l;")),
     # A persisting leader asks for no Tick.
     "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
     # A peer whose flight is out hears no keepalive.
@@ -126,10 +116,22 @@ CASES = {
     # An application owed while a maintenance operation is out waits for it: no Tick, no send.
     "application-waits-maintenance": ("worker:--lease-slot", (W, "bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }",
                                                               "bool steps_application() const noexcept { return false; }")),
-    # A held frame never gives way: a later append of its term holds its link.
-    "held-uncovered": ("worker:--lease-cover", (W, "else if (Core::replaces(receive.message, slot->message))", "else if (false)")),
-    # Any later frame replaces the held one, of another term or kind.
-    "held-any": ("worker:--lease-cover", (W, "else if (Core::replaces(receive.message, slot->message))", "else if (true)")),
+    # The slot holds a frame of one kind only: a failure behind a held success waits with the host.
+    "held-same-kind": ("worker:--lease-slot", (W, "if (slot == held_.end()) { held_.push_back(std::move(receive)); } else { *slot = std::move(receive); }",
+        "if (slot == held_.end()) { held_.push_back(std::move(receive)); } else if (slot->message.index() == receive.message.index()) { *slot = std::move(receive); } else { return false; }")),
+    # A held frame steps whole with no receipt: the vote guard runs from the turn's Tick (B3).
+    "held-unstamped": ("worker:--lease-install", (W, "\t\tEvent event = std::move(held_.front()); held_.erase(held_.begin());", "\t\theld_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
+    # A leader owing its checkpoint's cutover sends nothing while a maintenance operation is out.
+    "cutover-no-heartbeat": ("worker:--lease-slot", (W, "if (cutover_debt_) { ingest(core_->lease_tick(current_time)); } else { submit(current_time, true); }", "if (!cutover_debt_) { submit(current_time, true); }")),
+    # Read frames take the slot: a follower's read answer waits, and a leader's read request displaces a held answer.
+    "reads-held": ("worker:--lease-slot", (C, "\t\tif (auto request = std::get_if<ReadIndexRequest>(&message)) { return request->term <= hard_.term; }\n\t\tif (auto response = std::get_if<ReadIndexResponse>(&message)) { return response->term <= hard_.term; }\n", "")),
+    # A read frame of a later term is stepped whole at its lease step, its term never persisted.
+    "reads-any-term": ("lease-table", (C, "\t\tif (auto request = std::get_if<ReadIndexRequest>(&message)) { return request->term <= hard_.term; }\n\t\tif (auto response = std::get_if<ReadIndexResponse>(&message)) { return response->term <= hard_.term; }\n",
+        "\t\tif (std::holds_alternative<ReadIndexRequest>(message) || std::holds_alternative<ReadIndexResponse>(message)) { return true; }\n")),
+    # A pre-vote takes the slot instead of its answer at once.
+    "prevote-held": ("worker:--lease-slot", (C, "\t\tif (std::holds_alternative<PreVoteRequest>(message)) { return true; }\n", "")),
+    # A read admitted while the leader persists sends its probe at once: the drive runs while busy.
+    "admit-probes-busy": ("leader-answers", (C, "if (!busy() && peer.flights.empty() && needed) { replicate(id, peer, output, needed); }", "if (peer.flights.empty() && needed) { replicate(id, peer, output, needed); }")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

@@ -348,9 +348,10 @@ public:
 	// Read leases: the part of a frame the lease reads, stepped when the host cannot hand the frame
 	// over yet (the Worker waits: a persistence outstanding, its own storage): at a follower its
 	// leader's append (contact, grant, an answer for what its durable log holds), at a leader an
-	// answer (CheckQuorum, echo, anchor). `done`: nothing of the frame is left for its step
-	// (docs/mechanisms/read-lease.md, "The lease step"). The frame is not moved; stepping it again
-	// changes nothing.
+	// answer (CheckQuorum, echo, anchor). A frame whose full step needs no storage (a pre-vote, a
+	// read's index or its answer, in a term at or below this node's) is stepped whole. `done`:
+	// nothing of the frame is left for its step (docs/mechanisms/read-lease.md, "The lease step").
+	// The frame is not moved; stepping it again changes nothing.
 	struct LeaseStep { Actions actions; bool done = false; };
 	LeaseStep lease_step(const Receive& receive) {
 		LeaseStep result;
@@ -363,21 +364,20 @@ public:
 			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
 				result.done = credit_answer(receive.authenticated_peer, *response);
 			}
+			else if (!resting_ && storage_free(receive.message)) { step_storage_free(receive.authenticated_peer, receive.message, result.actions); result.done = true; }
 		}
 		catch (const std::exception& error) { fence(error.what(), result.actions); }
 		return result;
 	}
-	// Read leases: `later`, from the sender of a frame the host holds, takes the held one's place
-	// (read-lease.md, "The lease step"): an append of the held append's term, covering it or not (the
-	// held one, never stepped whole, is a message lost, resent after rpc_timeout); or, both successes
-	// in one term, an answer acknowledging as much and the held one's read probe.
-	static bool replaces(const Message& later, const Message& held) {
-		if (auto h = std::get_if<AppendRequest>(&held)) {
-			auto l = std::get_if<AppendRequest>(&later);
-			return l && l->term == h->term;
-		}
-		auto h = std::get_if<AppendResponse>(&held), l = std::get_if<AppendResponse>(&later);
-		return h && l && l->term == h->term && h->success && l->success && l->matched >= h->matched && (!h->read_probe || h->read_probe == l->read_probe);
+	// Read leases: a Tick that drives nothing, while the Worker owes the Core's next persistence to a
+	// checkpoint's capture: the clock, and a leased leader's keepalives once its heartbeat is due
+	// (lease_heartbeat, as a busy Core's Tick).
+	Actions lease_tick(Tick tick) {
+		Actions output;
+		if (retiring_ || role_ == Role::Fenced) { return output; }
+		try { if (clock(tick)) { lease_heartbeat(output); } }
+		catch (const std::exception& error) { fence(error.what(), output); }
+		return output;
 	}
 	// The closed state, when this replica can close now: started, not fenced or retiring,
 	// nothing persisting or out for application, applied at the commit index and a checkpoint
@@ -868,10 +868,14 @@ private:
 	// Condition (1) (docs/mechanisms/lazy-noop.md): the lone voter whose durable commit is its last
 	// index holds every committed entry, committed; and the NoOp fits beside a write in one batch.
 	bool defers_noop(Index commit, Index last) const { return lone_voter() && commit == last && retained_.batch_entries >= 2; }
+	// A Tick's clock: with read leases one earlier than a frame stepped since still counts, at the
+	// Core's clock; false for a Tick to ignore.
+	bool clock(const Tick& tick) {
+		if ((!held_ && tick.now < now_) || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return false; }
+		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay; return true;
+	}
 	void handle(Tick tick, Actions& output) {
-		if ((!held_ && tick.now < now_) || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return; }
-		// With read leases a Tick earlier than a frame stepped since still drives, at the Core's clock.
-		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay;
+		if (!clock(tick)) { return; }
 		if (started_ && !busy()) { drive(output, true); }
 		else if (busy()) { lease_heartbeat(output); }
 		if (!busy() && !staged_.empty()) { persist(StorageBatch{}, {}, output); }  // after drive's sends
@@ -1260,9 +1264,10 @@ private:
 		reads_.push_back(std::move(read));  // counted while a voter
 		// Preserve data/probe correlation. Later reads queue behind the oldest
 		// pending probe; each quorum observation must follow its admission.
+		// A read admitted while persisting (a lease step) sends its probe at the next drive.
 		for (auto& [id, peer] : peers_) {
 			auto needed = needed_probe(id);
-			if (peer.flights.empty() && needed) { replicate(id, peer, output, needed); }
+			if (!busy() && peer.flights.empty() && needed) { replicate(id, peer, output, needed); }
 		}
 		ready_reads(output);
 	}
@@ -1446,10 +1451,7 @@ private:
 		if (!std::visit([&](const auto& message) { return valid(message); }, receive.message)) { return; }
 		// A pre-vote request names the term its sender would campaign at: answered without
 		// changing this node's term or ballot (Track C, D7).
-		if (auto request = std::get_if<PreVoteRequest>(&receive.message)) {
-			bool grant = request->term > hard_.term && !heard_from_leader() && log_up_to_date(request->last_index, request->last_term);
-			output.emplace_back(Send{receive.authenticated_peer, PreVoteResponse{hard_.term, request->term, grant}}); return;
-		}
+		if (auto request = std::get_if<PreVoteRequest>(&receive.message)) { answer_prevote(receive.authenticated_peer, *request, output); return; }
 		// Gone ends its sender's leadership in its own term only, as LeaderGone; it never raises a term.
 		if (auto gone = std::get_if<Gone>(&receive.message)) {
 			if (role_ == Role::Follower && leader_ == receive.authenticated_peer && gone->term == hard_.term) { leader_lost(output); }
@@ -1486,6 +1488,26 @@ private:
 		}
 		if (prevote_ && prevotes_.size() >= quorum() && role_ != Role::Leader && !busy()) { campaign(output); }
 		if (std::exchange(timed_out_, false) && role_ == Role::Follower && !busy()) { campaign(output, true); }
+	}
+	void answer_prevote(NodeId source, const PreVoteRequest& request, Actions& output) {
+		bool grant = request.term > hard_.term && !heard_from_leader() && log_up_to_date(request.last_index, request.last_term);
+		output.emplace_back(Send{source, PreVoteResponse{hard_.term, request.term, grant}});
+	}
+	// Read leases: frames whose full step needs no storage, so a lease step steps them whole: a
+	// pre-vote (answered, never changing the term), a read's index request or its answer in a term
+	// at or below this node's (one of a later term raises the term, which persists).
+	bool storage_free(const Message& message) const {
+		if (std::holds_alternative<PreVoteRequest>(message)) { return true; }
+		if (auto request = std::get_if<ReadIndexRequest>(&message)) { return request->term <= hard_.term; }
+		if (auto response = std::get_if<ReadIndexResponse>(&message)) { return response->term <= hard_.term; }
+		return false;
+	}
+	void step_storage_free(NodeId source, const Message& message, Actions& output) {
+		StorageBatch unused;
+		if (auto request = std::get_if<PreVoteRequest>(&message)) { answer_prevote(source, *request, output); return; }
+		if (auto request = std::get_if<ReadIndexRequest>(&message)) { receive_message(source, *request, unused, output); }
+		if (auto response = std::get_if<ReadIndexResponse>(&message)) { receive_message(source, *response, unused, output); }
+		ready_reads(output);
 	}
 	bool valid(const VoteRequest& request) const { return request.term > 0 && request.last_index < maximum && request.last_term <= request.term && ((request.last_index == 0) == (request.last_term == 0)); }
 	bool valid(const PreVoteRequest& request) const { return valid(VoteRequest{request.term, request.last_index, request.last_term}); }

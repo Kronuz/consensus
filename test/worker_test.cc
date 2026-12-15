@@ -467,14 +467,17 @@ void partial_control_pack() {
 	auto directory = std::filesystem::current_path() / ".scratch" / ("worker-control-" + std::to_string(::getpid()));
 	std::filesystem::create_directories(directory); ::chmod(directory.c_str(), 0700);
 	struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
-	kronuz::journal::AdmissionLimits scarce{{1359, 100}, {1191, 3}, {0, 0}, 5, 3};  // the least that funds the election
+	// The least that funds the election: the new journal's 168 bytes and the continuation pack (183,
+	// journal:bef285c), the control pool the pack exactly.
+	const auto pack = Worker::continuation_pack(limits(), {}).logical_bytes;
+	kronuz::journal::AdmissionLimits scarce{{168 + pack, 100}, {pack, 3}, {0, 0}, 5, 3};
 	{
 		kronuz::journal::PosixIO io(directory, full_flush); Worker worker(io, configuration(), scarce, limits(), compact);
 		kronuz::journal::Identity identity{}; identity[0] = 'P'; worker.create(identity);
 		while (!worker.ready()) { worker.run_one({100, 100}); }
 		worker.try_submit(Start{}); worker.try_submit(Tick{100, 100});
 		for (unsigned turn = 0; turn < 30 && worker.committed() < 1; ++turn) { worker.run_one({100, 100}); worker.take_actions(); }
-		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < 1191, "election consumes protection when no unprotected bytes remain");
+		check(worker.role() == Role::Leader && worker.accounting()->control_available.logical_bytes < pack, "election consumes protection when no unprotected bytes remain");
 		auto used = worker.accounting()->used;
 		check(worker.try_submit(Tick{100, 100}) == SubmitResult::Accepted && worker.accounting()->used == used, "leader tick needs no campaign pack or storage growth under pressure");
 	}

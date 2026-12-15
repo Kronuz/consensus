@@ -2845,8 +2845,8 @@ void lease_slot() {
 	}
 	{
 		// A checkpoint preparing, its operations between turns and the Core idle: a resend held while
-		// its original persisted is redundant once the original completes, and stays held. The next
-		// flight takes its place and a keepalive behind it is answered, both at once.
+		// its original persisted steps whole once the original completes, before the checkpoint's next
+		// operation. The next flight and a keepalive behind it are answered at once.
 		SlotNode p("lease-slot-checkpoint", 16, lease);
 		check(p.submit(2, AppendRequest{1, 41, 0, 0, 1, 0, {entry(1, "a")}}, 100) == SubmitResult::Accepted, "slot, checkpoint: entry 1 and commit 1 are taken");
 		p.settle();
@@ -2862,15 +2862,15 @@ void lease_slot() {
 		p.worker.attach_capture(*id, {9001, 1, 1, p.worker.epoch()}); p.worker.offer_application_chunk(*id, "image", true);
 		kronuz::journal::drive_synchronously(*p.job); p.job.reset();  // entry 2's persist ends
 		for (unsigned t = 0; t < 16 && !(p.job && p.last(42) == "2"); ++t) { p.turn(); }
-		check(p.job && !p.worker.busy() && p.worker.checkpoint_active(*id) && p.last(42) == "2" && p.answered[43].size() == 1,
-			"slot, checkpoint: entry 2's whole answer went, a checkpoint operation is outstanding with the Core idle, the redundant resend still held: " + p.last(42));
+		check(p.job && !p.worker.busy() && p.worker.checkpoint_active(*id) && p.last(42) == "2" && p.answered[43].size() == 2 && p.last(43) == "2",
+			"slot, checkpoint: entry 2's whole answer went, the held resend stepped whole before the checkpoint operation now outstanding with the Core idle: " + p.last(42) + ", " + p.last(43));
 		const bool flight = p.submit(2, AppendRequest{1, 44, 2, 1, 1, 0, {entry(3, "c")}}, 300) == SubmitResult::Accepted;
-		check(flight && p.last(44) == "2", "slot, checkpoint: the next flight is answered 2 at once and takes the resend's place: " + p.last(44));
+		check(flight && p.last(44) == "2", "slot, checkpoint: the next flight is answered 2 at once: " + p.last(44));
 		const bool keepalive = flight && p.submit(2, AppendRequest{1, 45, 0, 0, 0, 0, {}}, 310) == SubmitResult::Accepted;
 		check(keepalive && p.last(45) == "0", "slot, checkpoint: a keepalive behind it is answered at once: " + p.last(45));
 		p.settle();
 		check(!p.worker.checkpoint_active(*id) && p.worker.base_index() == 1, "slot, checkpoint: the checkpoint completes: base " + std::to_string(p.worker.base_index()));
-		check(p.last(44) == "3" && p.worker.last_index() == 3 && p.answered[43].size() == 1, "slot, checkpoint: the flight steps whole, the resend it replaced never: " + p.last(44));
+		check(p.last(44) == "3" && p.worker.last_index() == 3 && p.answered[43].size() == 2, "slot, checkpoint: the flight steps whole, the resend once: " + p.last(44));
 	}
 	{
 		// A checkpoint's capture holds the Core from its cutover to its publication: the same.
@@ -3021,11 +3021,12 @@ void lease_slot() {
 			if (job != seen && std::dynamic_pointer_cast<kronuz::journal::StoreArtifactOperation>(job)) { commits.push_back(g.worker.committed()); }
 			seen = job; return false;
 		};
-		g.hold = false;
+		g.hold = false; g.respond_entries = true;
 		for (unsigned t = 0; t < 40 && commits.size() < 2; ++t) { g.now += 1; g.turn(); }
 		check(commits.size() == 2 && commits[1] >= x, "slot, preparation: y persists, then the held answers step and x commits before the checkpoint's second operation: commit " +
 			(commits.empty() ? std::string("none") : std::to_string(commits.front())) + " at its first, " + (commits.size() < 2 ? std::string("none") : std::to_string(commits[1])) + " at its second, x " + std::to_string(x));
-		g.hold_if = nullptr; g.respond_entries = true; g.settle();
+		g.hold_if = nullptr;
+		for (unsigned t = 0; t < 200 && (g.worker.checkpoint_active(*id) || g.worker.committed() <= x); ++t) { g.now += 5; g.turn(); }
 		check(!g.worker.checkpoint_active(*id) && g.worker.base_index() == through && g.worker.committed() >= x + 1,
 			"slot, preparation: the checkpoint completes and y commits: base " + std::to_string(g.worker.base_index()) + ", committed " + std::to_string(g.worker.committed()));
 	}

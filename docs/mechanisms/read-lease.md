@@ -204,6 +204,10 @@ batch replacing the log from `f`) and the whole answer after the batch persists.
 | Checkpoint captured | the capture's persistence, from the cutover through its bundle and publication: the Core busy, no log mutation | the last index |
 | Install persisting | the Core's install | none: no lease part, so every frame is held, each later one replacing it, and answered after |
 
+A state's column applies while the Worker waits (`waits()`). While a checkpoint or source operation
+is out and the Worker owes nothing (no maintenance due, the Core idle), it does not wait: a frame is
+stepped whole, as when idle, and its batch persists after the operation.
+
 A compacted follower (a checkpoint's base above 0) steps the same frames in each state: a frame whose
 `previous` lies below the base is refused with the base at its lease step, as its full step would.
 

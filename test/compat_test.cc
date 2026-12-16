@@ -33,6 +33,8 @@
 #include "consensus/storage.h"
 #include "consensus/transport/codec.h"
 #include "consensus/worker.h"
+#include "completion/posix.h"
+#include "journal/journal.h"
 
 #include <cstdio>
 #include <filesystem>

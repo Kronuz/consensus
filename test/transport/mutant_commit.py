@@ -179,6 +179,13 @@ MUTANTS = {
     "leads-ignores-leader-sync": ("test/transport/groups_test.cc",
                                   "leads = kept || stalled >= 1'000 || led >= 1'000;",
                                   "leads = kept || stalled >= 1'000;"),
+    # consensus-compat A4 (docs/mechanisms/hello.md, Refusals; node_hello_test, hello_test, compat_test)
+    "accept-disjoint-wire": (T + "node_hello.h", "\tif (!negotiate_wire(remote, local))\n", "\tif (false)\n"),
+    "accept-longer-hello": (T + "hello.h", "\tif (bytes.size() > size)\n", "\tif (false)\n"),
+    "accept-reserved-flag": (T + "node_hello.h", "\tif (flags & ~hello_refused)\n", "\tif (false)\n"),
+    "accept-other-version": (T + "hello.h", "\tif (!kronuz::journal::judge(format, bytes))\n", "\tif (!format.version(bytes))\n"),
+    "ignore-write-version": ("include/consensus/membership.h", "\tif (needed > version) {", "\tif (false) {"),
+    "storage-skips-judge": ("include/consensus/storage.h", "\t\tkronuz::journal::judge(batch_format, bytes);\n", ""),
 }
 
 

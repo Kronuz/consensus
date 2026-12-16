@@ -26,11 +26,35 @@ Little-endian, 180 bytes:
 | 92 | 8 | `wire_min`, `wire_max` (u32 each): the host transport's frame versions |
 | 100 | 80 | the node's `Limits`, u64 each: voters, command_bytes, log_bytes, log_entries, control_entries, rpc_bytes, rpc_entries, reads, uncommitted_entries, members |
 
-`decode_node_hello` refuses a hello of another size or magic (DTHL0002 included), node 0, an
-unknown lane, a reserved flag, a reason without the refusal flag, a zero cluster or connection
-id, an empty or inverted version range, an RPC version above 9999, a limit past `size_t`, and
-limits that fail `validate_limits` (the one rule a group's own limits pass, so a zero or inverted
-limit never reaches a leader). The connection then closes before any frame.
+`DTHL0003` and its 180 bytes are permanent for the major. `read_hello` reads exactly 180 bytes,
+so no later hello can be longer, and the flag bits past bit 0 stay reserved and refused. Later
+handshake data goes in a frame after the hellos, sent only at a negotiated wire version that
+defines it.
+
+## Refusals
+
+`decode_node_hello` reads the magic as a family, `DTHL`, and a four-digit version apart
+(`node_hello_format`, journal's `Format`), before the size, since another version may have
+another size. Each refusal of a hello this build does not speak names what it found:
+
+| Hello | Refused as | Message |
+|---|---|---|
+| another version, `DTHL0004` or `DTHL0002` | `kronuz::journal::Unsupported` | `unsupported DTHL0004: this build reads DTHL0003 through DTHL0003` |
+| longer, 181 bytes | `HelloRefused` | `node hello: 181 bytes, DTHL0003 is 180` |
+| a reserved flag bit | `HelloRefused` | `node hello: reserved flag bits 2` |
+| wire versions sharing none | `WireVersionRefused`, a `HelloRefused` | `node hello: wire versions 2-3 share none with 1-1` |
+
+None is a `Corruption`. Bytes that are no `DTHL` hello, a shorter one, node 0, an unknown lane, a
+reason without the refusal flag, a zero cluster or connection id, an empty or inverted version
+range, an RPC version above 9999, a limit past `size_t`, and limits that fail `validate_limits`
+(the one rule a group's own limits pass, so a zero or inverted limit never reaches a leader) are
+`Corruption`. Either way the connection closes before any frame; `LinkStats::version_refused`
+counts each named refusal, at the dialer, the acceptor's read and its reply.
+
+Peers' hello, `DTHL0001` (120 bytes, `include/consensus/transport/hello.h`), follows the same rule
+through the same `judge_hello`: another version is `unsupported DTHL0002: this build reads DTHL0001
+through DTHL0001`, a 121-byte one `peer hello: 121 bytes, DTHL0001 is 120`. It has no flags or
+version ranges.
 
 ## The boot check
 
@@ -74,12 +98,49 @@ meets a held link of another boot, three when the check refuses that boot), none
 
 ## Versions
 
-- **Wire.** Each end speaks `wire_min` to `wire_max` (this build: 1, `wire_version`). Ranges that
-  share no version are refused: `check_node_hello` throws `WireVersionRefused`, naming both
-  ranges, and `LinkStats::version_refused` counts it. Nothing crosses that connection.
-- **RPC lane.** The lane runs at `min(max_a, max_b)` when that is at least `max(min_a, min_b)`;
-  otherwise it is off on that connection and its calls end `protocol_not_supported`, while group
-  frames still flow (rpc-lane design T1).
+Both ranges negotiate by one rule, `negotiate`: the highest version both hold, `min(max_a, max_b)`
+when that is at least `max(min_a, min_b)`, else 0.
+
+- **Wire.** Each end speaks `wire_min` to `wire_max` (this build: `wire_floor` 1 to
+  `wire_version` 1). `negotiate_wire` gives the connection's version, kept on `Link::wire` as the
+  RPC lane's is on `Link::rpc` (`HostTransport::wire(loop, node, lane)` reads it). A 1.0 node
+  links to a peer speaking 1-2 at version 1. Ranges that share none are refused:
+  `check_node_hello` throws `WireVersionRefused`, naming both ranges. Nothing crosses that
+  connection.
+- **RPC lane.** `negotiate_rpc`: the lane runs at the negotiated version, or, at 0, it is off on
+  that connection and its calls end `protocol_not_supported`, while group frames still flow
+  (rpc-lane design T1).
+
+## The floor never rises
+
+`wire_floor` and `rpc_floor` are release 1's lowest versions, 1 each, and the defaults of
+`LinkOptions::wire_min` and `rpc_min`. They stay there for the whole major. After release 1, a
+change to DTC2 or rpc-lane bytes raises `wire_max` or `rpc_max` and keeps every older encoder and
+decoder, so a node restarted on a newer build still links to every older one and they speak the
+older version; Xapiand restarts nodes one at a time. A build that dropped an older version would
+raise its floor, which this rule forbids within the major.
+
+## The write-version knob
+
+consensus carries no feature level: the cluster level belongs to the host (Xapiand's cluster
+record; for Detent, its authority group's state). The one knob is the encoding version of the
+replicated entries consensus authors, a Configuration entry's membership (`RFTM`):
+`encode_membership(m, version)` writes the lowest version that carries `m`, at most `version`,
+which defaults to `membership_version`, this build's newest (2). Version 1 has no limits;
+version 2 carries them (R16). A host whose peers do not all read version 2 sets the knob to 1,
+and a membership with limits is then refused before any byte is written (`limits need version 2,
+the host writes 1`). Every version stays readable, so an entry written at 1 decodes to the same
+membership on a build that reads both.
+
+## Stored versions
+
+The records consensus stores keep every magic from release 1, and each is read as a family and a
+version apart (`storage_detail`'s formats): `RFTINIT` 1-2 (the founding record), `RFTJOIN` 1 (a
+joiner's), `RFTBTCH` 1-2 (a batch; 2 holds a Configuration entry) and `RFTHARD` 2 (a shared
+group's closed hard state). Recovery judges each record's version before it reads anything else,
+so an unknown one is `kronuz::journal::Unsupported`, naming the version found and the window read
+(`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The journal replays the
+batches before it writes anything, so the refusal leaves the directory byte-identical.
 
 ## Limits and `PeerLimits`
 
@@ -103,11 +164,20 @@ once a checkpoint covers it (Core's `peer_wire_limits`, M8).
 
 | Case | What it shows | Control |
 |---|---|---|
-| `codec` | the limits and wire range round-trip; zero or inverted limits and `wire_min` 0 refused; disjoint wire ranges refused as `WireVersionRefused` | |
+| `codec` | the limits and wire range round-trip; zero or inverted limits and `wire_min` 0 refused; disjoint wire ranges refused as `WireVersionRefused` | `accept-disjoint-wire` |
 | `leader` | host 3's hello carries a 64 KiB command limit; host 1 reports it for incarnation 3 before that source's first frame; a leader fed the report commits a 512 KiB entry on 1 and 2 and sends no append carrying it to 3 | `hello-limits-ignored` (`test/transport/rpc_mutants.py`) |
-| `version` | a host speaking only wire version 2 never connects to one speaking 1: refusals counted, no link, no frame; a 1 MiB `maximum_frame` for 2 MiB `rpc_bytes` refused | |
+| `version` | a host speaking only wire version 2 never connects to one speaking 1: refusals counted, no link, no frame; a 1.0 host (the defaults, at the floor) links to a peer of 1-2 with `Link::wire` 1 on both ends and no refusal; a 1 MiB `maximum_frame` for 2 MiB `rpc_bytes` refused | `accept-disjoint-wire` |
 
 `test/transport/node_hello_test.cc` checks the bytes field by field and each malformed field;
+`DTHL0004`, `DTHL0002` and `DTHL0001` refused as `Unsupported` naming both magics, a 181-byte hello
+and each of the 31 reserved flag bits as `HelloRefused`; Peers' `DTHL0002`, `DTHL0004` and a
+121-byte hello the same way; `negotiate_wire` over overlapping and disjoint ranges; and the floor
+(mutants `accept-longer-hello`, `accept-reserved-flag`, `accept-disjoint-wire`,
+`accept-other-version`, `test/transport/mutant_commit.py`). `test/compat_test.cc` checks the knob
+by value (`write_version`; mutant `ignore-write-version`) and, on a real directory, a store holding
+`RFTBTCH3`, `RFTBTCH0`, `RFTINIT3` or `RFTJOIN2` refused as `Unsupported` with every file
+byte-identical, beside a store of known versions that recovers (`unknown_storage_versions`;
+mutant `storage-skips-judge`).
 `fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos (as does `fuzz/fuzz_decoders.cc` case
 9). `admission_nodes_test boot` checks the boot, in two orders: a copy's boot refused both ways (node
 2's call first and alone, so its dial hears the reason; then node 1's dial held so it lands first:

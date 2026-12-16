@@ -175,6 +175,14 @@ certificate for the key has it. A renewed certificate for a pinned key is the no
 operator step, and a new key under a pinned node's name is refused (`repinned`, or `unpinned`
 under pre-approved pins). The pin costs one SHA-256 of about 91 bytes per handshake.
 
+The bytes hashed are the SubjectPublicKeyInfo as OpenSSL encodes the decoded key
+(`i2d_PUBKEY`), not the certificate's own bytes. A canonical certificate's are the same. A
+re-encoded key fails closed: an RSA key whose parameters omit the NULL, or one EC key written
+compressed in one certificate and uncompressed in another, pins differently from a hash of the
+certificate's bytes, so a certificate renewed in another point format is refused as a new key.
+Two different keys never share a pin. A pin computed outside Detent over the raw SPKI bytes
+matches only for canonical encodings.
+
 `NodePins` keeps the CAs it verifies against. At authentication, and again when a connection's
 hellos are done, before it becomes a link, the peer's leaf and the chain it sent are verified
 against them at that moment (`verifies`): an expired certificate, or one a reload no longer
@@ -193,7 +201,9 @@ certificate is not the local voter's key, and `authenticated_voter` names a veri
 leaf's `key_pin`. A voter that renews its certificate for the same key keeps its identity with no
 configuration change; a certificate the CA signs for another key, under any name, matches no pin
 and is refused (`unknown voter certificate`). A new key is a new pin in every voter's
-configuration.
+configuration. Peers has no reload: a voter takes a renewed certificate, or another voter's new
+pin, only at a restart. During a rolling change, the voters that still hold the old pin refuse the
+rotated voter until each restarts with the new one.
 
 ## Refusals
 

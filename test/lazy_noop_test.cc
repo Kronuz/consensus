@@ -377,11 +377,16 @@ void closed_hard() {
 	const auto c = config(1, {1});
 	auto bytes = encode_closed_hard(h, c);
 	check(bytes.size() == 40 && decode_closed_hard(bytes, c) == h, "RFTHARD2 round-trips in 40 bytes");
+	// Byte 7 is the version digit: '2' flipped is RFTHARD3, unsupported by name; any other
+	// flipped byte is Corruption.
 	for (std::size_t i = 0; i < bytes.size(); ++i) {
 		auto damaged = bytes; damaged[i] ^= 1;
-		bool refused = false;
-		try { decode_closed_hard(damaged, c); } catch (const kronuz::journal::Corruption&) { refused = true; }
-		check(refused, "a damaged byte is refused");
+		std::string refusal;
+		try { decode_closed_hard(damaged, c); refusal = "decoded"; }
+		catch (const kronuz::journal::Unsupported& e) { refusal = "Unsupported " + e.family() + " " + std::to_string(e.found()); }
+		catch (const kronuz::journal::Corruption&) { refusal = "Corruption"; }
+		const std::string expected = i == 7 ? "Unsupported RFTHARD 3" : "Corruption";
+		check(refusal == expected, "flipped byte " + std::to_string(i) + ": expected " + expected + ", got " + refusal);
 	}
 	auto other_cluster = c, other_configuration = c, other_voters = config(1, {1, 2}), other_local = config(2, {2});
 	other_cluster.cluster[0] = 'M'; other_configuration.configuration[0] = 'Y';

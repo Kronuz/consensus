@@ -778,9 +778,11 @@ private:
 	}
 	const Entry& log_entry(Index index) const { return entries_.at(log_offset(index)); }
 	Term log_term(Index index) const { return index == base_index_ ? base_term_ : log_entry(index).term; }
+	// A received entry holding an unknown RFTM version is a refused frame, like damaged bytes.
 	bool valid_entry(const Entry& entry) const {
-		return entry.index != 0 && entry.index != maximum && entry.term != 0 &&
-			retained_detail::payload_valid(entry.kind, entry.payload, retained_.command_bytes);
+		if (entry.index == 0 || entry.index == maximum || entry.term == 0) { return false; }
+		try { return retained_detail::payload_valid(entry.kind, entry.payload, retained_.command_bytes); }
+		catch (const kronuz::journal::Unsupported&) { return false; }
 	}
 	std::uint64_t deadline(std::uint64_t delay) const { return delay > maximum - now_ ? maximum : now_ + delay; }
 	void reset_election() { election_deadline_ = deadline(election_delay_); }

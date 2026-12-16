@@ -191,6 +191,12 @@ MUTANTS = {
     "worker-drops-write-version": ("include/consensus/worker.h", "\t\tcore_->write_version(write_version_);\n", ""),
     "checkpoint-skips-judge": ("include/consensus/checkpoint.h", "\tkronuz::journal::judge(checkpoint_format, bytes);\n", ""),
     "closed-skips-judge": ("include/consensus/core.h", "\tkronuz::journal::judge(closed_detail::format, bytes);\n", ""),
+    "membership-skips-judge": ("include/consensus/membership.h", "{ unsupported_membership(version); }",
+                               "{ throw Corruption(\"membership version\"); }"),
+    "core-throws-unknown-membership": ("include/consensus/core.h", "catch (const kronuz::journal::Unsupported&) { return false; }",
+                                       "catch (const kronuz::journal::Corruption&) { return false; }"),
+    "codec-passes-unsupported": (T + "codec.h", "\t\t\t\t} catch (const kronuz::journal::Unsupported &error) {\n\t\t\t\t\tthrow Corruption(",
+                                 "\t\t\t\t} catch (const kronuz::journal::Corruption &error) {\n\t\t\t\t\tthrow Corruption("),
 }
 
 

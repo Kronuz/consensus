@@ -152,6 +152,17 @@ so an unknown one is `kronuz::journal::Unsupported`, naming the version found an
 (`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The journal replays the
 batches before it writes anything, so the refusal leaves the directory byte-identical.
 
+A membership (`RFTM` 1-2) is stored inside those records: in a batch's Configuration entry, a
+checkpoint bundle and a closed state. Its version is a 64-bit word after the family, and
+`decode_membership` judges it first: another version that fits 32 bits is `Unsupported`, named in
+as many digits as it takes (`unsupported RFTM3: this build reads RFTM1 through RFTM2`), and a
+larger word is `Corruption`. Recovery lets the refusal through (`retained_detail::payload_valid`
+returns false only for damaged bytes), so a store holding one is refused like any unknown record.
+A received append carrying one is a refused frame, as damaged bytes are: the transport's codec
+throws `Corruption` naming it (`control entry: unsupported RFTM3: ...`), and the Core drops an
+append another transport hands it (`Core::valid_entry`). The knob keeps a peer from writing a
+version a member does not read, so such an entry is a misconfigured host, not a reason to stop.
+
 ## Limits and `PeerLimits`
 
 A host states its node's limits in `LinkOptions::limits`; its hellos carry them. The host
@@ -188,11 +199,16 @@ by value (`write_version`; mutant `ignore-write-version`), through a leading Cor
 an entry at knob 1 is RFTM 1 and applies to the membership proposed, limits refused at 1 and
 written at 2, a knob below the committed version raised to it; mutant `core-ignores-write-version`)
 and a Worker that opens its Core under the knob set before (mutant `worker-drops-write-version`),
-`RFTCLOS2`, `RFTCLOS0`, `RFTBCKP4` and `RFTBCKP9` refused as `Unsupported` before their size is read
-(`stored_versions`; mutants `closed-skips-judge`, `checkpoint-skips-judge`) and, on a real directory, a store holding
-`RFTBTCH3`, `RFTBTCH0`, `RFTINIT3` or `RFTJOIN2` refused as `Unsupported` with every file
+`RFTCLOS2`, `RFTCLOS0`, `RFTBCKP4` and `RFTBCKP9` refused as `Unsupported` before their size is read,
+RFTM versions 0, 3, 12 and 2^32-1 as `Unsupported` and 2^32 as `Corruption`
+(`stored_versions`; mutants `closed-skips-judge`, `checkpoint-skips-judge`, `membership-skips-judge`), and, on a real directory, a store holding
+`RFTBTCH3`, `RFTBTCH0`, `RFTINIT3`, `RFTJOIN2` or a batch whose Configuration entry is RFTM 3 refused as `Unsupported` with every file
 byte-identical, beside a store of known versions that recovers (`unknown_storage_versions`;
-mutant `storage-skips-judge`).
+mutant `storage-skips-judge`). A follower handed that entry in an append persists nothing and
+throws nothing, where version 1 persists, and the codec refuses its frame by name
+(`received_membership_versions`; mutants `core-throws-unknown-membership`,
+`codec-passes-unsupported`). `test/lazy_noop_test.cc` (`closed_hard`) flips each byte of
+`RFTHARD2`: the version digit is `Unsupported` RFTHARD 3, every other byte `Corruption`, by value.
 `fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos, taking `HelloRefused` and
 `Unsupported` as outcomes beside `Corruption` (as does `fuzz/fuzz_decoders.cc` case
 9). `admission_nodes_test boot` checks the boot, in two orders: a copy's boot refused both ways (node

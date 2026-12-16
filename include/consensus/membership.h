@@ -173,14 +173,23 @@ inline std::string encode_membership(const Membership& m, std::uint32_t version 
 	}
 	return bytes;
 }
+// RFTM's version is a 64-bit word: another one that fits 32 bits is kronuz::journal::Unsupported,
+// named in as many digits as it takes; a larger word is Corruption.
+[[noreturn]] inline void unsupported_membership(std::uint64_t version) {
+	if (version > std::numeric_limits<std::uint32_t>::max()) { throw kronuz::journal::Corruption("membership version"); }
+	unsigned digits = 1;
+	for (auto rest = version; rest >= 10; rest /= 10) { ++digits; }
+	throw kronuz::journal::Unsupported({"RFTM", digits, 1, membership_version}, static_cast<std::uint32_t>(version));
+}
 // Structural: bounded by the ceilings; the core checks a membership against the limits in force.
+// kronuz::journal::Unsupported for another RFTM version, judged before anything else is read.
 inline Membership decode_membership(std::string_view bytes) {
 	using kronuz::journal::Corruption;
 	using kronuz::journal::get64;
 	if (!bytes.starts_with("RFTM")) { throw Corruption("membership magic"); }
 	bytes.remove_prefix(4);
 	const auto version = get64(bytes);
-	if (version != 1 && version != 2) { throw Corruption("membership version"); }
+	if (version != 1 && version != 2) { unsupported_membership(version); }
 	const auto count = get64(bytes);
 	if (count > ceilings.members || count > bytes.size() / 24) { throw Corruption("membership count"); }
 	Membership m;

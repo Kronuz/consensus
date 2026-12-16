@@ -230,6 +230,44 @@ void stored_versions() {
 	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_checkpoint(renamed(bundle, "RFTBCKP4"), c, 4, application); }, "unsupported RFTBCKP4: this build reads RFTBCKP1 through RFTBCKP3"), "RFTBCKP4 refused as unsupported");
 	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_checkpoint(renamed(bundle, "RFTBCKP9") + std::string(1 << 20, 'x'), c, 4, application); }, "unsupported RFTBCKP9"), "RFTBCKP9, past any bundle's bound, refused as unsupported before its size");
 	check(refuses<kronuz::journal::Corruption>([&] { (void)decode_checkpoint(renamed(bundle, "XFTBCKP3"), c, 4, application); }, "unsupported or oversized checkpoint bundle"), "another family is Corruption");
+	// RFTM's version is a 64-bit word after its family: each one that fits 32 bits is named.
+	const auto membership = fixed_membership(c);
+	const auto rftm = encode_membership(membership);
+	auto versioned = [&](std::uint64_t version) { auto bytes = rftm; for (unsigned i = 0; i < 8; ++i) { bytes[4 + i] = static_cast<char>(version >> (i * 8)); } return bytes; };
+	check(decode_membership(versioned(1)) == membership, "RFTM version 1 decodes");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_membership(versioned(3)); }, "unsupported RFTM3: this build reads RFTM1 through RFTM2"), "RFTM version 3 refused as unsupported");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_membership(versioned(0)); }, "unsupported RFTM0: this build reads RFTM1 through RFTM2"), "RFTM version 0 refused as unsupported");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_membership(versioned(12)); }, "unsupported RFTM12: this build reads RFTM01 through RFTM02"), "RFTM version 12 refused as unsupported, in two digits");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_membership(versioned(0xffffffffull)); }, "unsupported RFTM4294967295"), "the largest 32-bit RFTM version refused as unsupported");
+	check(refuses<kronuz::journal::Corruption>([&] { (void)decode_membership(versioned(0x100000000ull)); }, "membership version"), "an RFTM version word past 32 bits is Corruption");
+	check(refuses<kronuz::journal::Corruption>([&] { (void)decode_membership("XFTM" + rftm.substr(4)); }, "membership magic"), "another family is Corruption");
+}
+
+// A received Configuration entry at an unknown RFTM version is a refused frame: the follower
+// persists nothing and throws nothing; the same entry at version 1 persists.
+void received_membership_versions() {
+	FixedConfiguration c; c.local = 2; c.voters = {1, 2}; c.cluster[0] = 'R'; c.configuration[0] = 'M';
+	Membership learner = fixed_membership(c); learner.members.push_back({learner.next_incarnation, 9, MemberRole::Learner}); ++learner.next_incarnation;
+	const auto known = encode_membership(learner, 1);
+	auto unknown = known; unknown[4] = 3;
+	auto persisted = [&](const std::string& payload) {
+		Core core(c, Solo::founding(c), Limits{}, Timing{20, 40, 100, 200, 60000});
+		core.step(Tick{100, 100}); core.step(Start{});
+		const auto actions = core.step(Receive{1, AppendRequest{1, 50, 0, 0, 0, 0, {Entry{1, 1, EntryKind::Configuration, payload}}}});
+		for (const auto& a : actions) {
+			if (auto p = std::get_if<Persist>(&a); p && p->batch.log) { return p->batch.log->entries.size() == 1 && p->batch.log->entries[0].payload == payload; }
+		}
+		return false;
+	};
+	check(persisted(known), "a received Configuration entry at RFTM version 1 persists");
+	std::string outcome;
+	try { outcome = persisted(unknown) ? "persisted" : "refused"; } catch (const std::exception& error) { outcome = std::string("threw: ") + error.what(); }
+	check(outcome == "refused", ("a received Configuration entry at RFTM version 3 is a refused frame, got: " + outcome).c_str());
+	// The transport's codec refuses that frame whole, naming the version.
+	const auto frame = [](const std::string& payload) { return transport::encode(AppendRequest{1, 50, 0, 0, 0, 0, {Entry{1, 1, EntryKind::Configuration, payload}}}); };
+	check(std::get<AppendRequest>(transport::decode(frame(known))).entries.at(0).payload == known, "a frame carrying RFTM version 1 decodes");
+	check(refuses<kronuz::journal::Corruption>([&] { (void)transport::decode(frame(unknown)); }, "control entry: unsupported RFTM3: this build reads RFTM1 through RFTM2"),
+		"a frame carrying RFTM version 3 is refused as Corruption naming it");
 }
 
 // Every regular file under `dir`, by name, with its bytes.
@@ -249,6 +287,8 @@ void unknown_storage_versions() {
 	const kronuz::journal::AdmissionLimits admission{{4000, 100}, {2000, 3}, {1000, 4}, 5, 3};
 	const kronuz::journal::PosixIOOptions full{kronuz::journal::FlushMode::full};
 	const auto known_batch = encode_storage_batch(StorageBatch{HardState{1, 1, 0}, std::nullopt});
+	auto rftm3 = encode_membership(fixed_membership(c)); rftm3[4] = 3;
+	const auto rftm3_batch = encode_storage_batch(StorageBatch{HardState{1, 1, 0}, LogMutation{1, {{1, 1, EntryKind::Configuration, rftm3}}}});
 	auto renamed = [](std::string bytes, const char* magic) { bytes.replace(0, 8, magic, 8); return bytes; };
 	struct Case { const char* name; std::vector<std::string> records; const char* expect; };
 	const std::vector<Case> cases{
@@ -257,6 +297,7 @@ void unknown_storage_versions() {
 		{"RFTBTCH0", {encode_initialization(c), renamed(known_batch, "RFTBTCH0") + "longer"}, "unsupported RFTBTCH0: this build reads RFTBTCH1 through RFTBTCH2"},
 		{"RFTINIT3", {renamed(encode_initialization(c), "RFTINIT3") + std::string(64, 'x')}, "unsupported RFTINIT3: this build reads RFTINIT1 through RFTINIT2"},
 		{"RFTJOIN2", {renamed(encode_initialization(c), "RFTJOIN2")}, "unsupported RFTJOIN2: this build reads RFTJOIN1 through RFTJOIN1"},
+		{"RFTM3", {encode_initialization(c), rftm3_batch}, "unsupported RFTM3: this build reads RFTM1 through RFTM2"},
 	};
 	for (const auto& test : cases) {
 		auto directory = std::filesystem::current_path() / ".scratch" / ("compat-" + std::string(test.name) + "-" + std::to_string(::getpid()));
@@ -313,6 +354,7 @@ int main(int argc, char** argv) {
 	try { unknown_storage_versions(); } catch (const std::exception& error) { check(false, error.what()); }
 	try { core_write_version(); } catch (const std::exception& error) { check(false, error.what()); }
 	try { stored_versions(); } catch (const std::exception& error) { check(false, error.what()); }
+	try { received_membership_versions(); } catch (const std::exception& error) { check(false, error.what()); }
 	std::printf("%d compatibility checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

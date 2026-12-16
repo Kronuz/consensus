@@ -321,6 +321,8 @@ public:
 		return !store_.accounting() || !initialization_.empty() || maintenance_due() || persist_ || application_ || completion_ ||
 			activation_completion_ || (timer_blocked_ && !cutover_debt_) || preparation_runnable() || source_runnable() || steps_held();
 	}
+	// Receives held now, one per sender (a batched run of one sender's appends counts once).
+	std::size_t held() const noexcept { return held_.size(); }
 	Index base_index() const noexcept { return core_ ? core_->base_index() : 0; }
 	LogBoundary base_boundary() const noexcept { return core_ ? core_->base_boundary() : LogBoundary{}; }
 	auto storage_frontier() const { return store_.frontier(); }

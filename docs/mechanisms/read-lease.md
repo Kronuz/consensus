@@ -70,7 +70,7 @@ drives heartbeats, CheckQuorum and elections. A frame's time moves the clock wit
 `next_deadline()` keeps every deadline the last drive did not pass: one a frame passed is due at
 once. Without a lease `Receive::at` is ignored and only Ticks move the clock, as before. A Worker
 that holds a follower's appends while a batch persists (D15) steps them at the newest receipt
-among them.
+among them; `Worker::held()` reports how many Receives it holds now (one per sender).
 
 The clock must be monotonic and count system suspend, with a rate within `rho` of real time:
 

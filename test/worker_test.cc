@@ -1491,11 +1491,18 @@ std::pair<std::uint64_t, std::set<Token>> follower_appends(std::size_t batch_byt
 	Receive b{2, AppendRequest{1, 42, 1, 1, 0, 0, {{2, 1, EntryKind::Command, "b"}}}};
 	Receive c{2, AppendRequest{1, 43, 2, 1, 0, 0, {{3, 1, EntryKind::Command, "c"}}}};
 	const auto before = worker.storage_frontier().sequence;
+	check(worker.held() == 0, "nothing is held before an append arrives");
 	check(worker.try_submit(a) == SubmitResult::Accepted && worker.busy(), "the first append persists");
+	check(worker.held() == 0, "the persisting append is not held");
+	std::size_t held_after_b = 0, held_after_c = 0;
 	for (Receive* next : {&b, &c}) {
 		for (unsigned turn = 0; turn < 100 && worker.try_submit(*next) != SubmitResult::Accepted; ++turn) { worker.run_one({100, 100}); drain(); }
+		(next == &b ? held_after_b : held_after_c) = worker.held();
 	}
+	if (batch_bytes) { check(held_after_b == 1 && held_after_c == 1, "held() counts one Receive per sender while a persist is outstanding"); }
+	else { check(held_after_b == 0 && held_after_c == 0, "held() stays 0 without batching"); }
 	for (unsigned turn = 0; turn < 100 && answered.size() < 3; ++turn) { worker.run_one({100, 100}); drain(); }
+	check(worker.held() == 0, "held() returns to 0 once the frames step");
 	return {worker.storage_frontier().sequence - before, answered};
 }
 void follower_batching() {

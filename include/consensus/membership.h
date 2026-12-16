@@ -27,6 +27,7 @@
 #include "types.h"
 #include "journal/codec.h"
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -139,10 +140,19 @@ inline void validate_change(const Membership& current, const Membership& next, c
 	if (next.leaving && (next.leaving != current.leaving && changed != 1)) { throw std::invalid_argument("membership leaving without a promotion"); }
 }
 
-inline std::string encode_membership(const Membership& m) {
+// RFTM's newest version: 1, and 2, which carries limits (R16). Both stay readable for the major.
+inline constexpr std::uint32_t membership_version = 2;
+// At the lowest version that carries `m`, at most `version`: the host's write-version knob, the
+// newest its peers all read (docs/mechanisms/hello.md, "The write-version knob"). Throws
+// std::invalid_argument when `version` cannot carry `m` (limits need 2) or this build does not
+// write it.
+inline std::string encode_membership(const Membership& m, std::uint32_t version = membership_version) {
 	using kronuz::journal::put64;
+	if (version < 1 || version > membership_version) { throw std::invalid_argument("membership: unknown write version " + std::to_string(version)); }
+	const std::uint32_t needed = m.limits ? 2 : 1;
+	if (needed > version) { throw std::invalid_argument("membership: limits need version 2, the host writes " + std::to_string(version)); }
 	std::string bytes("RFTM", 4);
-	put64(bytes, m.limits ? 2 : 1);  // version 2 carries limits (R16)
+	put64(bytes, needed);
 	put64(bytes, m.members.size());
 	for (const auto& x : m.members) {
 		put64(bytes, x.incarnation);

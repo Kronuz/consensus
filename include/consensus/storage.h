@@ -46,6 +46,11 @@ constexpr std::uint64_t join_magic = 0x314e494f4a544652ull;
 constexpr std::uint64_t batch_magic = 0x3148435442544652ull;
 // A batch holding a Configuration entry (Track C, D1), so a reader before it refuses it.
 constexpr std::uint64_t membership_batch_magic = 0x3248435442544652ull;
+// Each record's magic as a family and a version read apart: a version outside its window is
+// kronuz::journal::Unsupported, judged before anything else is read, so recovery refuses it before
+// it changes a byte. Every release-1 version stays readable for the major.
+constexpr kronuz::journal::Format initial_format{"RFTINIT", 1, 1, 2}, join_format{"RFTJOIN", 1, 1, 1},
+	batch_format{"RFTBTCH", 1, 1, 2}, closed_hard_format{"RFTHARD", 1, 2, 2};
 constexpr std::size_t maximum_initialization_size = 52 + 31 * 8 + 4 + membership_bytes(31);
 inline void identity(std::string& bytes, Identity value) { bytes.append(value.data(), value.size()); }
 inline Identity identity(std::string_view& bytes) {
@@ -151,9 +156,11 @@ inline std::string encode_closed_hard(const HardState& hard, const FixedConfigur
 	put32(result, kronuz::journal::crc32c(result));
 	return result;
 }
-// Throws kronuz::journal::Corruption for damaged bytes or a record closed under another configuration.
+// Throws kronuz::journal::Corruption for damaged bytes or a record closed under another
+// configuration, and kronuz::journal::Unsupported for another RFTHARD version.
 inline HardState decode_closed_hard(std::string_view bytes, const FixedConfiguration& expected) {
 	using namespace storage_detail;
+	kronuz::journal::judge(closed_hard_format, bytes);
 	if (bytes.size() != closed_hard_size) { throw Corruption("closed hard state length"); }
 	auto tail = bytes.substr(closed_hard_size - 4);
 	if (get32(tail) != kronuz::journal::crc32c(bytes.substr(0, closed_hard_size - 4))) { throw Corruption("closed hard state checksum"); }
@@ -250,6 +257,7 @@ private:
 	void initialization(std::string_view bytes) {
 		using namespace storage_detail;
 		const auto bound = maximum_initialization_size;
+		kronuz::journal::judge(initial_format, bytes); kronuz::journal::judge(join_format, bytes);
 		if (bytes.size() > bound) { throw Corruption("invalid consensus initialization"); }
 		const auto magic = get64(bytes);
 		if (magic != initial_magic && magic != initial_magic_v2 && magic != join_magic) { throw Corruption("invalid consensus initialization"); }
@@ -286,6 +294,7 @@ private:
 	// Bounded by the ceilings (R16); the core checks each entry by position.
 	StorageBatch decode(std::string_view bytes) {
 		using namespace storage_detail;
+		kronuz::journal::judge(batch_format, bytes);
 		// Metadata has its own bound; payload accounting below is independent.
 		if (retained_.batch_entries > (std::numeric_limits<std::size_t>::max() - 46) / 21 ||
 			retained_.batch_bytes > std::numeric_limits<std::size_t>::max() - 46 - retained_.batch_entries * 21 ||

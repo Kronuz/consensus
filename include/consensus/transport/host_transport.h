@@ -675,6 +675,11 @@ class HostTransport {
 		const auto it = loops_.at(loop).lanes.find({node, which});
 		return it != loops_.at(loop).lanes.end() && it->second.link;
 	}
+	// On `loop`: the wire version negotiated with `node` on `which` (Link::wire), 0 when it is down.
+	std::uint32_t wire(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const {
+		const auto it = loops_.at(loop).lanes.find({node, which});
+		return it != loops_.at(loop).lanes.end() && it->second.link ? it->second.link->wire : 0;
+	}
 	// From any thread, before stop(), for a graceful shutdown (T8): every lane sends Drain, its
 	// calls end or get drain_deadline, and each Bulk connection closes gracefully once drained;
 	// new calls end not_processed. lanes_drained(loop) says when the loop's lanes are closed.

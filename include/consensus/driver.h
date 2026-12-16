@@ -217,6 +217,7 @@ public:
 		auto group = row(id);
 		group->timing = options.timing; group->inbox_limit = options.inbox;
 		group->worker = std::make_unique<Worker>(host_, id, std::move(options.configuration), options.admission, options.limits, options.timing, options.scheduling, options.snapshots);
+		group->worker->write_version(write_version_);
 		if (options.founding) { group->founding = std::make_unique<Membership>(std::move(*options.founding)); }
 		groups_.emplace(id, std::move(group));
 	}
@@ -275,6 +276,15 @@ public:
 		auto* g = live(id);
 		if (!g || g->closing) { count_drop(id); return; }
 		g->notices.emplace_back(Wake{}); mark_ready(*g);
+	}
+	// The host's write-version knob (docs/mechanisms/hello.md): the newest RFTM version every peer
+	// reads, current by default. Every open group's Configuration entries, and those of groups
+	// opened later, are written under it. Throws std::invalid_argument for a version this build
+	// does not write.
+	void write_version(std::uint32_t version) {
+		on_loop();
+		check_write_version(version); write_version_ = version;
+		for (auto& [id, group] : groups_) { if (group->worker) { group->worker->write_version(version); } }
 	}
 	// The node-pair detector's report: `node` stopped answering. Every open group following a
 	// leader on it drops that leader and elects within its election timeout.
@@ -1423,6 +1433,7 @@ private:
 	task::cancel_source shutdown_;
 	RequestId requests_ = 0;
 	std::uint64_t dropped_unknown_ = 0;
+	std::uint32_t write_version_ = membership_version;
 	std::size_t in_flight_ = 0;
 	Holder holder_ = Holder::none;
 	bool stopping_ = false;

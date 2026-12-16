@@ -132,12 +132,22 @@ and a membership with limits is then refused before any byte is written (`limits
 the host writes 1`). Every version stays readable, so an entry written at 1 decodes to the same
 membership on a build that reads both.
 
+The host sets it with `Driver::write_version(v)`, on the loop, at any time: the Driver hands it to
+each open group's Worker and to each group it opens later, and the Worker to its Core, keeping it
+across the Core's reopens. The Core writes every Configuration entry, a requested change and a
+leaving member's removal alike, at `configuration_version()`: the knob, raised to the version of
+the committed configuration, since every member holding that entry already read its version. A
+requested change the knob cannot carry is rejected as `InvalidMembership` before any byte. A
+version this build does not write (0, or past `membership_version`) throws `std::invalid_argument`
+at each of the three setters.
+
 ## Stored versions
 
 The records consensus stores keep every magic from release 1, and each is read as a family and a
 version apart (`storage_detail`'s formats): `RFTINIT` 1-2 (the founding record), `RFTJOIN` 1 (a
-joiner's), `RFTBTCH` 1-2 (a batch; 2 holds a Configuration entry) and `RFTHARD` 2 (a shared
-group's closed hard state). Recovery judges each record's version before it reads anything else,
+joiner's), `RFTBTCH` 1-2 (a batch; 2 holds a Configuration entry), `RFTHARD` 2 (a shared
+group's closed hard state), `RFTBCKP` 1-3 (a checkpoint bundle, `checkpoint_format`) and `RFTCLOS`
+1 (a closed group's state, `closed_detail::format`). Recovery judges each record's version before it reads anything else,
 so an unknown one is `kronuz::journal::Unsupported`, naming the version found and the window read
 (`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The journal replays the
 batches before it writes anything, so the refusal leaves the directory byte-identical.
@@ -174,11 +184,17 @@ and each of the 31 reserved flag bits as `HelloRefused`; Peers' `DTHL0002`, `DTH
 121-byte hello the same way; `negotiate_wire` over overlapping and disjoint ranges; and the floor
 (mutants `accept-longer-hello`, `accept-reserved-flag`, `accept-disjoint-wire`,
 `accept-other-version`, `test/transport/mutant_commit.py`). `test/compat_test.cc` checks the knob
-by value (`write_version`; mutant `ignore-write-version`) and, on a real directory, a store holding
+by value (`write_version`; mutant `ignore-write-version`), through a leading Core (`core_write_version`:
+an entry at knob 1 is RFTM 1 and applies to the membership proposed, limits refused at 1 and
+written at 2, a knob below the committed version raised to it; mutant `core-ignores-write-version`)
+and a Worker that opens its Core under the knob set before (mutant `worker-drops-write-version`),
+`RFTCLOS2`, `RFTCLOS0`, `RFTBCKP4` and `RFTBCKP9` refused as `Unsupported` before their size is read
+(`stored_versions`; mutants `closed-skips-judge`, `checkpoint-skips-judge`) and, on a real directory, a store holding
 `RFTBTCH3`, `RFTBTCH0`, `RFTINIT3` or `RFTJOIN2` refused as `Unsupported` with every file
 byte-identical, beside a store of known versions that recovers (`unknown_storage_versions`;
 mutant `storage-skips-judge`).
-`fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos (as does `fuzz/fuzz_decoders.cc` case
+`fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos, taking `HelloRefused` and
+`Unsupported` as outcomes beside `Corruption` (as does `fuzz/fuzz_decoders.cc` case
 9). `admission_nodes_test boot` checks the boot, in two orders: a copy's boot refused both ways (node
 2's call first and alone, so its dial hears the reason; then node 1's dial held so it lands first:
 node 2 hears nothing, node 1's refused dials stop with its call, and the case ends linked), a dial

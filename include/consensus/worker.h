@@ -164,7 +164,7 @@ public:
 			// A new directory has only the bounded bootstrap names; a tiny
 			// configured scan budget can require several startup slices.
 			initialization_ = initial_record();
-			core_ = std::make_unique<Core>(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
+			open_core(initial_state());
 		} catch (const std::exception& error) { fail(error.what()); throw; }
 	}
 	// Founds the group from a capture (docs/DRIVER.md, Create from a capture): its first record is
@@ -236,7 +236,7 @@ public:
 				// Generic bootstrap is already durable; typed initialization may
 				// have been queued when the previous process exited.
 				initialization_ = initial_record();
-				core_ = std::make_unique<Core>(configuration_, initial_state(), limits_, timing_, scheduling_.flow, scheduling_.retained);
+				open_core(initial_state());
 			} else {
 				if (bare(frontier) && !frontier.closed.empty()) {
 					// Closed over the options' own founding record (its configuration digest matches): it
@@ -251,7 +251,7 @@ public:
 					for (const auto& [sequence, bytes] : after_closed) { recovery.replay(sequence, bytes); }
 				} else if (!after_closed.empty()) { throw kronuz::journal::Corruption("storage sequence mismatch"); }
 				log_sequence_ = recovery.log_sequence();
-				core_ = std::make_unique<Core>(configuration_, recovery.finish(frontier.sequence), limits_, timing_, scheduling_.flow, scheduling_.retained);
+				open_core(recovery.finish(frontier.sequence));
 			}
 		} catch (const std::exception& error) { fail(error.what()); throw; }
 	}
@@ -269,6 +269,14 @@ public:
 	}
 	bool fenced() const noexcept { return failed_ || store_.fenced(); }
 	Role role() const noexcept { return core_ ? core_->role() : Role::Follower; }
+	// The host's write-version knob, which the Core writes each Configuration entry under
+	// (docs/mechanisms/hello.md); kept across the Core's reopens. Throws std::invalid_argument for
+	// a version this build does not write.
+	void write_version(std::uint32_t version) {
+		check_write_version(version); write_version_ = version;
+		if (core_) { core_->write_version(version); }
+	}
+	std::uint32_t write_version() const noexcept { return core_ ? core_->write_version() : write_version_; }
 	bool busy() const noexcept { return core_ && core_->busy(); }
 	bool noop_deferred() const noexcept { return core_ && core_->noop_deferred(); }
 	Term term() const noexcept { return core_ ? core_->term() : 0; }
@@ -734,7 +742,7 @@ private:
 	// The founding's record is durable: the group opens at the capture's state, unstarted.
 	void founded() {
 		const auto& capture = from_capture_->capture;
-		core_ = std::make_unique<Core>(configuration_, std::move(from_capture_->state), limits_, timing_, scheduling_.flow, scheduling_.retained);
+		open_core(std::move(from_capture_->state));
 		published_ = Publication{{capture.through, capture.term}, snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt, store_.frontier().generation};
 		checkpoint_.reset(); from_capture_.reset();
 	}
@@ -875,6 +883,10 @@ private:
 	std::string initial_record() const { return configuration_.voters.empty() ? encode_join(configuration_) : encode_initialization(configuration_, founding()); }
 	// A founding record the options alone rebuild: a voter's, with no founding roles or limits.
 	bool options_record(std::string_view record) const { return !configuration_.voters.empty() && record == encode_initialization(configuration_); }
+	void open_core(RecoveredState state) {
+		core_ = std::make_unique<Core>(configuration_, std::move(state), limits_, timing_, scheduling_.flow, scheduling_.retained);
+		core_->write_version(write_version_);
+	}
 	RecoveredState initial_state() const {
 		RecoveredState state{configuration_, {}, 0, 0, {}, 0};
 		if (configuration_.voters.empty()) { state.membership = Membership{}; }
@@ -1453,6 +1465,7 @@ private:
 	kronuz::journal::Store store_;
 	kronuz::journal::StorageResources replacement_pool_{};
 	std::unique_ptr<Core> core_;
+	std::uint32_t write_version_ = membership_version;
 	std::string initialization_;
 	std::uint64_t log_sequence_ = 0;  // the last record that changed the log: the founding record or a log batch
 	bool options_founded_ = false;  // the log's founding record is the options' own (options_record): a close may supersede it

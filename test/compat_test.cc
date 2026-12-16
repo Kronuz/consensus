@@ -138,6 +138,100 @@ void write_version() {
 	check(state.entries.size() == 1 && decode_membership(state.entries[0].payload) == plain, "a Configuration entry written at version 1 recovers to the membership written");
 }
 
+// One voter's Core, its Persists and commits answered at once.
+struct Solo {
+	static RecoveredState founding(const FixedConfiguration& c) { RecoveredState s; s.configuration = c; return s; }
+	Core core;
+	std::uint64_t now = 100;
+	RequestId request = 0;
+	std::vector<Entry> configured;  // each Configuration entry the Core persisted
+	std::optional<Reject> rejected;
+	explicit Solo(const FixedConfiguration& c) : core(c, founding(c), Limits{}, Timing{20, 40, 100, 200, 60000}) {
+		consume(core.step(Tick{now, 100})); consume(core.step(Start{}));
+		for (unsigned turn = 0; turn < 100 && core.role() != Role::Leader; ++turn) { tick(); }
+	}
+	void tick() { now += 10; consume(core.step(Tick{now, 100})); }
+	void consume(Actions actions) {
+		for (auto& a : actions) {
+			if (auto p = std::get_if<Persist>(&a)) {
+				if (p->batch.log) { for (const auto& e : p->batch.log->entries) { if (e.kind == EntryKind::Configuration) { configured.push_back(e); } } }
+				consume(core.step(Persisted{p->token}));
+			} else if (auto c = std::get_if<Committed>(&a)) {
+				consume(core.step(Applied{c->entries.back().index}));
+			} else if (auto r = std::get_if<Reject>(&a)) {
+				rejected = *r;
+			}
+		}
+	}
+	// Proposes `next` once the leader may change, and runs until it commits; the refusal, if any.
+	std::optional<RejectReason> change(const Membership& next) {
+		for (unsigned turn = 0; turn < 100; ++turn) {
+			rejected.reset();
+			consume(core.step(ChangeMembership{++request, next}));
+			if (rejected && (rejected->reason == RejectReason::NotReady || rejected->reason == RejectReason::Busy)) { tick(); continue; }
+			if (rejected) { return rejected->reason; }
+			for (unsigned more = 0; more < 100 && core.committed_membership() != next; ++more) { tick(); }
+			return std::nullopt;
+		}
+		return RejectReason::NotReady;
+	}
+};
+bool rftm_version(const Entry& entry, char version) {
+	return entry.payload.substr(0, 4) == "RFTM" && entry.payload.substr(4, 8) == std::string(1, version) + std::string(7, '\0');
+}
+
+// R2 item 5 through the Core: each Configuration entry it writes is at most the host's write
+// version, raised only to the committed configuration's own, and applies to the membership
+// proposed; one the knob cannot carry is refused before any byte.
+void core_write_version() {
+	FixedConfiguration c; c.local = 1; c.voters = {1}; c.cluster[0] = 'K'; c.configuration[0] = 'W';
+	Solo solo(c);
+	auto& core = solo.core;
+	check(core.role() == Role::Leader && core.write_version() == membership_version, "a solo voter leads, its knob at the current version by default");
+	core.write_version(1);
+	check(refuses<std::invalid_argument>([&] { core.write_version(0); }, "unknown write version 0") &&
+		refuses<std::invalid_argument>([&] { core.write_version(membership_version + 1); }, "unknown write version 3") && core.write_version() == 1,
+		"the Core refuses a write version this build does not write, keeping its own");
+	Membership learner = core.membership(); learner.members.push_back({learner.next_incarnation, 9, MemberRole::Learner}); ++learner.next_incarnation;
+	check(!solo.change(learner) && !solo.configured.empty() && rftm_version(solo.configured.back(), 1), "at knob 1 the Core writes the learner's Configuration entry as RFTM version 1");
+	check(decode_membership(solo.configured.back().payload) == learner && core.committed_membership() == learner, "the version 1 entry applies to the membership proposed");
+	const auto written = solo.configured.size();
+	Membership limited = core.membership(); limited.limits = Limits{};
+	const auto refused = solo.change(limited);
+	check(refused == RejectReason::InvalidMembership && solo.configured.size() == written && core.membership() == learner,
+		"at knob 1 a membership carrying limits is refused as invalid, nothing written");
+	core.write_version(2);
+	check(!solo.change(limited) && solo.configured.size() == written + 1 && rftm_version(solo.configured.back(), 2) &&
+		decode_membership(solo.configured.back().payload) == limited && core.committed_membership() == limited,
+		"at knob 2 the limits are written as RFTM version 2 and apply");
+	core.write_version(1);
+	Membership again = core.membership(); again.members.push_back({again.next_incarnation, 10, MemberRole::Learner}); ++again.next_incarnation;
+	check(!solo.change(again) && rftm_version(solo.configured.back(), 2) && core.committed_membership() == again,
+		"a knob below the committed configuration's version writes at that version, which every member holding it reads");
+}
+
+// R2 item 6 for the closed state and the checkpoint bundle: another version is refused as
+// unsupported, by name, before anything else is read.
+void stored_versions() {
+	const auto c = fixture_config();
+	auto renamed = [](std::string bytes, const char* magic) { bytes.replace(0, 8, magic, 8); return bytes; };
+	ClosedIdentity id{c.cluster, c.configuration, 5, 6, c.local};
+	ClosedState closed; closed.hard = HardState{3, 1, 2}; closed.last = {2, 3}; closed.membership = fixed_membership(c); closed.membership_index = 1; closed.leader = 1;
+	const auto closed_bytes = encode_closed_state(closed, id);
+	check(decode_closed_state(closed_bytes, id) == closed, "RFTCLOS1 decodes");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_closed_state(renamed(closed_bytes, "RFTCLOS2"), id); }, "unsupported RFTCLOS2: this build reads RFTCLOS1 through RFTCLOS1"), "RFTCLOS2 refused as unsupported");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_closed_state(renamed(closed_bytes, "RFTCLOS0").substr(0, 12), id); }, "unsupported RFTCLOS0"), "RFTCLOS0, shorter than any closed state, refused as unsupported");
+	check(refuses<kronuz::journal::Corruption>([&] { (void)decode_closed_state(renamed(closed_bytes, "XFTCLOS1"), id); }, "closed state magic"), "another family is Corruption");
+	RecoveredState state; state.configuration = c; state.hard = HardState{2, 2, 3}; state.base_index = 2; state.base_term = 1; state.applied_index = 2;
+	state.entries = {{3, 2, EntryKind::Command, "x"}}; state.membership = fixed_membership(c);
+	kronuz::journal::ArtifactDescriptor application{{'A', 'P'}, 5, kronuz::journal::crc32c("image")};
+	const auto bundle = encode_checkpoint(state, 4, application);
+	check(bundle.substr(0, 8) == "RFTBCKP3" && decode_checkpoint(bundle, c, 4, application).state.entries.size() == 1, "RFTBCKP3 decodes");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_checkpoint(renamed(bundle, "RFTBCKP4"), c, 4, application); }, "unsupported RFTBCKP4: this build reads RFTBCKP1 through RFTBCKP3"), "RFTBCKP4 refused as unsupported");
+	check(refuses<kronuz::journal::Unsupported>([&] { (void)decode_checkpoint(renamed(bundle, "RFTBCKP9") + std::string(1 << 20, 'x'), c, 4, application); }, "unsupported RFTBCKP9"), "RFTBCKP9, past any bundle's bound, refused as unsupported before its size");
+	check(refuses<kronuz::journal::Corruption>([&] { (void)decode_checkpoint(renamed(bundle, "XFTBCKP3"), c, 4, application); }, "unsupported or oversized checkpoint bundle"), "another family is Corruption");
+}
+
 // Every regular file under `dir`, by name, with its bytes.
 std::map<std::string, std::string> snapshot_of(const std::filesystem::path& dir) {
 	std::map<std::string, std::string> files;
@@ -176,12 +270,15 @@ void unknown_storage_versions() {
 		const auto before = snapshot_of(directory);
 		auto io = std::make_shared<kronuz::journal::PosixIO>(directory, full);
 		bool recovered = false;
+		std::uint32_t knob = 0;
 		std::string refused;
 		try {
 			Worker worker(io, c, admission, limits);
+			worker.write_version(1);  // the host's knob, set before the Core opens
 			worker.recover([](auto&) {});
 			for (unsigned turn = 0; !worker.ready() && turn < 100; ++turn) { worker.run_one({turn, 100}); }
 			recovered = worker.ready();
+			knob = worker.write_version();
 			worker.close();
 			for (unsigned turn = 0; !worker.drained() && turn < 100; ++turn) { worker.run_one({turn, 100}); }
 		} catch (const kronuz::journal::Unsupported& error) {
@@ -192,6 +289,7 @@ void unknown_storage_versions() {
 		const std::string name = test.name;
 		if (!test.expect) {
 			check(recovered && refused.empty(), ("a store of known versions recovers: " + refused).c_str());
+			check(knob == 1, "the Core the Worker opens takes the knob the host set before");
 			continue;
 		}
 		check(!recovered && refused == test.expect, (name + " refused as unsupported by name, got: " + refused).c_str());
@@ -213,6 +311,8 @@ int main(int argc, char** argv) {
 	try { old_stores(dir); } catch (const std::exception& error) { check(false, error.what()); }
 	try { write_version(); } catch (const std::exception& error) { check(false, error.what()); }
 	try { unknown_storage_versions(); } catch (const std::exception& error) { check(false, error.what()); }
+	try { core_write_version(); } catch (const std::exception& error) { check(false, error.what()); }
+	try { stored_versions(); } catch (const std::exception& error) { check(false, error.what()); }
 	std::printf("%d compatibility checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

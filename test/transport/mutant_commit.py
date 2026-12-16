@@ -186,6 +186,11 @@ MUTANTS = {
     "accept-other-version": (T + "hello.h", "\tif (!kronuz::journal::judge(format, bytes))\n", "\tif (!format.version(bytes))\n"),
     "ignore-write-version": ("include/consensus/membership.h", "\tif (needed > version) {", "\tif (false) {"),
     "storage-skips-judge": ("include/consensus/storage.h", "\t\tkronuz::journal::judge(batch_format, bytes);\n", ""),
+    "core-ignores-write-version": ("include/consensus/core.h",
+                                   "\t\tif (membership_version_of(change.next) > configuration_version()) {", "\t\tif (false) {"),
+    "worker-drops-write-version": ("include/consensus/worker.h", "\t\tcore_->write_version(write_version_);\n", ""),
+    "checkpoint-skips-judge": ("include/consensus/checkpoint.h", "\tkronuz::journal::judge(checkpoint_format, bytes);\n", ""),
+    "closed-skips-judge": ("include/consensus/core.h", "\tkronuz::journal::judge(closed_detail::format, bytes);\n", ""),
 }
 
 

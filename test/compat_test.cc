@@ -250,19 +250,29 @@ void received_membership_versions() {
 	Membership learner = fixed_membership(c); learner.members.push_back({learner.next_incarnation, 9, MemberRole::Learner}); ++learner.next_incarnation;
 	const auto known = encode_membership(learner, 1);
 	auto unknown = known; unknown[4] = 3;
-	auto persisted = [&](const std::string& payload) {
+	// One follower receives each payload in turn; each outcome is "persisted", "refused" (the frame
+	// dropped, the Core live) or "fenced: <reason>".
+	auto received = [&](const std::vector<std::string>& payloads) {
 		Core core(c, Solo::founding(c), Limits{}, Timing{20, 40, 100, 200, 60000});
 		core.step(Tick{100, 100}); core.step(Start{});
-		const auto actions = core.step(Receive{1, AppendRequest{1, 50, 0, 0, 0, 0, {Entry{1, 1, EntryKind::Configuration, payload}}}});
-		for (const auto& a : actions) {
-			if (auto p = std::get_if<Persist>(&a); p && p->batch.log) { return p->batch.log->entries.size() == 1 && p->batch.log->entries[0].payload == payload; }
+		std::vector<std::string> outcomes;
+		for (const auto& payload : payloads) {
+			std::string outcome = "refused";
+			try {
+				for (const auto& a : core.step(Receive{1, AppendRequest{1, 50, 0, 0, 0, 0, {Entry{1, 1, EntryKind::Configuration, payload}}}})) {
+					if (auto p = std::get_if<Persist>(&a); p && p->batch.log && p->batch.log->entries.size() == 1 && p->batch.log->entries[0].payload == payload) { outcome = "persisted"; }
+					if (auto f = std::get_if<Fenced>(&a)) { outcome = "fenced: " + f->reason; }
+				}
+			} catch (const std::exception& error) { outcome = std::string("threw: ") + error.what(); }
+			if (core.role() == Role::Fenced && outcome.rfind("fenced", 0) != 0) { outcome = "fenced"; }
+			outcomes.push_back(outcome);
 		}
-		return false;
+		return outcomes;
 	};
-	check(persisted(known), "a received Configuration entry at RFTM version 1 persists");
-	std::string outcome;
-	try { outcome = persisted(unknown) ? "persisted" : "refused"; } catch (const std::exception& error) { outcome = std::string("threw: ") + error.what(); }
-	check(outcome == "refused", ("a received Configuration entry at RFTM version 3 is a refused frame, got: " + outcome).c_str());
+	check(received({known}) == std::vector<std::string>{"persisted"}, "a received Configuration entry at RFTM version 1 persists");
+	const auto outcomes = received({unknown, known});
+	check(outcomes.at(0) == "refused", ("a received Configuration entry at RFTM version 3 is a refused frame, got: " + outcomes.at(0)).c_str());
+	check(outcomes.at(1) == "persisted", ("the follower that refused it persists the next frame, got: " + outcomes.at(1)).c_str());
 	// The transport's codec refuses that frame whole, naming the version.
 	const auto frame = [](const std::string& payload) { return transport::encode(AppendRequest{1, 50, 0, 0, 0, 0, {Entry{1, 1, EntryKind::Configuration, payload}}}); };
 	check(std::get<AppendRequest>(transport::decode(frame(known))).entries.at(0).payload == known, "a frame carrying RFTM version 1 decodes");

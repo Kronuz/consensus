@@ -1814,7 +1814,8 @@ void closed_unknown_checkpoint() {
 			});
 			while (!store.inventory_step().ready()) {}
 			loop.release();
-			check(bundle.substr(0, 8) == "RFTBCKP3" && !closed.empty() && application == "a\n", "the newer build restores this build's RFTBCKP3 checkpoint: " + bundle.substr(0, 8));
+			// A fixed configuration without an application format writes version 1 (checkpoint_format.h).
+			check(bundle.substr(0, 8) == "RFTBCKP1" && !closed.empty() && application == "a\n", "the newer build restores this build's RFTBCKP1 checkpoint: " + bundle.substr(0, 8));
 			bundle[7] = '4';
 			auto id = store.reserve_replacement(1 << 20, 1 << 20);
 			check(id.has_value(), "the newer build reserves a replacement");

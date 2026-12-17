@@ -187,10 +187,11 @@ named `what: unsupported ...`, so every receiver that closes a session or drops 
 | A snapshot `Begin`'s descriptor (`RFTSNP`) | `decode_snapshot` | `snapshot descriptor: unsupported RFTSNP03: ...`; the session closes | worker_test `hostile_transfer_frames` |
 | The `RFTM` an `RFTSNP02` descriptor holds | `decode_snapshot` | `snapshot membership: unsupported RFTM3: ...`; the session closes | worker_test `hostile_transfer_frames` |
 | A transfer frame (`RFTXFR`), a `Chunk`'s included | `SnapshotChannel::frame_length` as its prefix arrives, `decode_transfer` | `transfer frame: unsupported RFTXFR02: ...`; the session closes | worker_test `hostile_transfer_frames` |
+| A Peers fetch frame (`DTFT`) | `decode_fetch` (`is_fetch_frame` takes any version) | `fetch frame: unsupported DTFT0002: ...`; the bulk connection closes | codec_test `fetch_frames` |
 | A hello (`DTHL`, Peers' and the node's) | `judge_hello`, `decode_node_hello` | `Unsupported` or `HelloRefused` by name; the link counts `version_refused` | node_hello_test, hello_test |
 
 The host transport hands the Driver any `RFTXFR` version as a transfer (`is_transfer`), so the
-channel refuses it by name rather than the RPC codec dropping it unnamed. Peers' bulk lane hands
+channel refuses it by name rather than the RPC codec dropping it unnamed (hello_test `version`). Peers' bulk lane hands
 its transfer frames to the same `SnapshotChannel::receive`. The knob keeps a peer from writing a
 version a member does not read, so such a frame is a misconfigured host, not a reason to stop.
 

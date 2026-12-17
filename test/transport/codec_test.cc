@@ -104,6 +104,15 @@ void fetch_frames() {
 		}
 	}
 	assert(rejected == 6);
+	// Another version is a fetch frame, refused by name (hello.md, Received versions).
+	const auto newer = std::string("DTFT0002") + good.substr(8);
+	bool named = false;
+	try {
+		(void)decode_fetch(newer);
+	} catch (const kronuz::journal::Corruption &error) {
+		named = std::string_view(error.what()) == "fetch frame: unsupported DTFT0002: this build reads DTFT0001 through DTFT0001";
+	}
+	assert(is_fetch_frame(newer) && named);
 	std::cout << "fetch codec: " << std::size(frames) << " frames round-trip, " << rejected << " malformed rejected\n";
 }
 }

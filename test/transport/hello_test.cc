@@ -265,11 +265,14 @@ bool version() {
 	chunk.links.connection.maximum_frame = 32 << 10;
 	Host four(4, 1);
 	const bool below_chunk = refuses<std::invalid_argument>([&] { four.open({{1, {"127.0.0.1", 1}}}, chunk); }, "below the RPC lane's largest frame");
-	const bool ok = refused && !links && !delivered && at_one && small && below_chunk;
-	std::printf("version: hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s %s\n",
+	// Any RFTXFR version reaches the Driver as a transfer, which refuses one it does not read by name.
+	const bool transfers = is_transfer(Received{{}, 2, true, "RFTXFR02"}) && is_transfer(Received{{}, 2, true, "RFTXFR01"}) &&
+						   !is_transfer(Received{{}, 2, true, "RFTXF"});
+	const bool ok = refused && !links && !delivered && at_one && small && below_chunk && transfers;
+	std::printf("version: hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
 				refused ? "yes" : "no", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
 				(unsigned long long)wire_refused, floor ? "yes" : "no", small ? "yes" : "no", rpc::frame_bytes,
-				below_chunk ? "yes" : "no", ok ? "ok" : "FAILED");
+				below_chunk ? "yes" : "no", transfers ? "yes" : "no", ok ? "ok" : "FAILED");
 	return ok;
 }
 } // namespace

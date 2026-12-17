@@ -1394,10 +1394,14 @@ struct ChannelFails {
 using Tls = asio::ssl::stream<Tcp::socket>;
 // A TLS endpoint holding voter `index`'s certificate, to speak a hello to a Peers by hand.
 struct Raw {
-	asio::ssl::context context{asio::ssl::context::tls};
+	asio::ssl::context context;
 	Tls stream;
-	Raw(asio::io_context &io, const Certificates &certificates, unsigned index) : stream(io, context) {
+	Raw(asio::io_context &io, const Certificates &certificates, unsigned index)
+		: context(configured(certificates, index)), stream(io, context) {}
+	static asio::ssl::context configured(const Certificates &certificates, unsigned index) {
+		asio::ssl::context context(asio::ssl::context::tls);
 		reactor::tls::configure(context, certificates.tls(index), reactor::tls::Role::Peer);
+		return context;
 	}
 };
 PeerConfiguration lone_configuration(NodeId local) {

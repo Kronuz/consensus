@@ -675,10 +675,11 @@ class Issuer {
 		std::string reason;
 	};
 	using Assign = std::function<task::task<Assignment>(const JoinRequest &)>;
-	// `prefix` is the CA policy's (ClusterCa::prefix()). Throws std::invalid_argument when the key
+	// `prefix` is the CA policy's (ClusterCa::prefix()); a certificate starts min(1 h, valid / 12)
+	// before issue, so one of seconds is born before its renewal point. Throws std::invalid_argument when the key
 	// is not the CA's, the prefix is empty, or the hook is missing.
-	Issuer(X509 *ca, EVP_PKEY *ca_key, std::string prefix, Assign assign, std::chrono::hours valid = std::chrono::hours(24 * 365),
-		   std::chrono::minutes retry = std::chrono::minutes(10))
+	Issuer(X509 *ca, EVP_PKEY *ca_key, std::string prefix, Assign assign, std::chrono::seconds valid = std::chrono::hours(24 * 365),
+		   std::chrono::seconds retry = std::chrono::minutes(10))
 		: ca_(X509_dup(ca)), prefix_(std::move(prefix)), assign_(std::move(assign)), valid_(valid), retry_(retry) {
 		if (!ca_ || !ca_key || X509_check_private_key(ca_.get(), ca_key) != 1 || prefix_.empty() || !assign_)
 			throw std::invalid_argument("issuer: CA key, prefix or assign hook");
@@ -730,8 +731,8 @@ class Issuer {
 											 reinterpret_cast<const unsigned char *>(name.data()), int(name.size()), -1, 0) == 1 &&
 				  X509_set_subject_name(c.get(), subject.get()) == 1 &&
 				  X509_set_issuer_name(c.get(), X509_get_subject_name(ca_.get())) == 1 &&
-				  X509_gmtime_adj(X509_getm_notBefore(c.get()), -300) &&
-				  X509_gmtime_adj(X509_getm_notAfter(c.get()), long(std::chrono::seconds(valid_).count())) &&
+				  X509_gmtime_adj(X509_getm_notBefore(c.get()), -long(std::min(std::chrono::seconds(3600), valid_ / 12).count())) &&
+				  X509_gmtime_adj(X509_getm_notAfter(c.get()), long(valid_.count())) &&
 				  X509_set_pubkey(c.get(), subject_key) == 1;
 		X509V3_CTX v3;
 		X509V3_set_ctx(&v3, ca_.get(), c.get(), nullptr, nullptr, 0);
@@ -760,8 +761,7 @@ class Issuer {
 	join_detail::Key key_;
 	std::string prefix_;
 	Assign assign_;
-	std::chrono::hours valid_;
-	std::chrono::minutes retry_;
+	std::chrono::seconds valid_, retry_;
 	std::mutex mutex_;
 	std::map<Fingerprint, Recent> recent_;  // what was signed within `retry`, by key
 	std::atomic<std::uint64_t> signatures_{0}, verified_{0};

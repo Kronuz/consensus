@@ -20,6 +20,7 @@
 //   boot     a hello's boot checked against the directory's admitted one at each end, fetching
 //            when behind; the refusal's reason reaches the dialer (A5)
 //   forged   a forged RSA-16384 CSR refused before any verification, the issuer's secret first
+//   short    the backdate min(1 h, valid / 12): a 30 s certificate's renewal point follows issue, a year's is 1 h back
 //   redial   a call within the redial spacing after a failed dial dials once the spacing passes
 //   flood    the join pool on the transport port: a stalled joiner cut at the slot deadline, the
 //            address's cap, the rate, and a node's redials unharmed by the flood (A3)
@@ -39,6 +40,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -590,6 +592,53 @@ void forged_case() {
 		  "and refuses a forged RSA-16384 CSR before its secret or any verification");
 	joiner.join();
 	one.stop();
+}
+
+// The backdate of notBefore is min(1 h, valid / 12): an issuer of 30-second certificates backdates
+// by 2 s, so a certificate is born before its renewal point (two thirds of its life); one of a
+// year backdates by 1 h, the clock skew a renewal tolerates.
+void short_case() {
+	const auto ca = certificate("ca");
+	Identity cluster{};
+	cluster.fill('K');
+	const auto token = fresh_join_token(cluster, ca.get());
+	auto assign = [&](const JoinRequest &) -> task::task<Issuer::Assignment> { co_return Issuer::Assignment{5, JoinFault::refused, {}}; };
+	Loop loop;
+	loop.thread = std::thread([&] { loop.io.run(); });
+	auto epoch = [](const ASN1_TIME *t) {
+		std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> zero(ASN1_TIME_set(nullptr, 0), ASN1_TIME_free);
+		int days = 0, seconds = 0;
+		ASN1_TIME_diff(&days, &seconds, zero.get(), t);
+		return std::int64_t(days) * 86400 + seconds;
+	};
+	struct Born {
+		std::int64_t before, after, not_before, not_after;
+	};
+	auto issued = [&](std::chrono::seconds valid) {
+		Issuer issuer(ca.get(), key_of("ca").get(), ClusterCa(context("n1")->native_handle(), 1).prefix(), assign, valid, 1s);
+		auto key = join_detail::key_of(fresh_join_key());
+		join_detail::Request r(X509_REQ_new());
+		X509_REQ_set_pubkey(r.get(), key.get());
+		X509_REQ_sign(r.get(), key.get(), EVP_sha256());
+		const std::int64_t before = std::time(nullptr);
+		const auto answer = run(loop, issuer.issue({token.cluster, token.secret, 0, "detail", join_detail::der(r.get()), {}}));
+		const std::int64_t after = std::time(nullptr);
+		check(!answer.fault && !answer.certificate.empty(), "the issuer signs");
+		const auto *der = reinterpret_cast<const unsigned char *>(answer.certificate.data());
+		std::unique_ptr<X509, decltype(&X509_free)> c(d2i_X509(nullptr, &der, long(answer.certificate.size())), X509_free);
+		assert(c);
+		return Born{before, after, epoch(X509_get0_notBefore(c.get())), epoch(X509_get0_notAfter(c.get()))};
+	};
+	const auto s = issued(30s);
+	const auto renewal = s.not_before + (s.not_after - s.not_before) * 2 / 3;
+	std::printf("  30 s: notBefore %lld s back, notAfter %lld s on, renewal at %+lld s\n", (long long)(s.before - s.not_before),
+				(long long)(s.not_after - s.before), (long long)(renewal - s.before));
+	check(s.not_before >= s.before - 2 && s.not_before <= s.after, "a 30 s certificate's notBefore is at most 2.5 s back");
+	check(renewal > s.after, "its renewal point (two thirds) is after issue");
+	const auto y = issued(std::chrono::hours(24 * 365));
+	std::printf("  1 year: notBefore %lld s back\n", (long long)(y.before - y.not_before));
+	check(y.not_before >= y.before - 3600 && y.not_before <= y.after - 3600, "a year's certificate's notBefore is 1 h back");
+	loop.join();
 }
 
 // A call that arrives within the redial spacing after a failed dial, with nothing else waiting,
@@ -1690,13 +1739,13 @@ void crash_case() {
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> policy|join|refused|renew|remove|epoch|issue|save|crash|expired|reload|flood|boot|redial|forged [ca|pins]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> policy|join|refused|renew|remove|epoch|issue|save|crash|expired|reload|flood|boot|redial|forged|short [ca|pins]\n", argv[0]);
 		return 2;
 	}
 	fixture = argv[1];
 	const std::string which = argv[2];
 	by_ca = argc < 4 || std::string(argv[3]) == "ca" || std::string(argv[3]) == "crossed";
-	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "crash" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged";
+	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "crash" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged" || which == "short";
 	std::printf("%s (%s)\n", which.c_str(), one_policy || by_ca ? "cluster CA" : "pre-approved pins");
 	watchdog(120s);
 	if (which == "policy")
@@ -1729,6 +1778,8 @@ int main(int argc, char **argv) {
 		redial_case();
 	else if (which == "forged")
 		forged_case();
+	else if (which == "short")
+		short_case();
 	else
 		return 2;
 	std::printf("%s\n", ok ? "PASS" : "FAIL");

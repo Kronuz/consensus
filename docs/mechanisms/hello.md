@@ -57,10 +57,13 @@ through DTHL0001`, a 121-byte one `peer hello: 121 bytes, DTHL0001 is 120`. It h
 version ranges. Peers reads exactly 120 bytes, so a later major's longer hello is judged by its magic
 first and refused as that version.
 
-Peers reports each refusal, at its listener and its dialer, through `PeerOptions::refused` as
-`<site>: <why>` and counts it once. The why is the decoder's message above, which names the magic
-received and `DTHL0001`; a hello of another version counts in `PeerStats::version_refused` and every
-other refusal in `PeerStats::rejected`.
+Peers reports each refused hello or admission, at its listener and its dialer, through
+`PeerOptions::refused` as `<site>: <why>` and counts it once. The why is the decoder's message
+above, which names the magic received and `DTHL0001`; a hello of another version counts in
+`PeerStats::version_refused` and every other refusal in `PeerStats::rejected`. A lane that ends after
+admission (end of file, a frame timeout, a closed Bulk session) is no refusal: it counts in
+`PeerStats::dropped` and reports nothing. Every ended connection is released, even when the host's
+snapshot channel throws while it closes, and a dialer's lane redials.
 
 | Site | Reported as |
 |---|---|
@@ -68,6 +71,7 @@ other refusal in `PeerStats::rejected`.
 | a dialer's reply | `peer dial to 2: unsupported DTHL0002: this build reads DTHL0001 through DTHL0001` |
 | no hello (garbage) | `peer listener: peer hello: not DTHL0001` |
 | a failed handshake, a timeout, a pin or an ownership refusal | `peer listener: ` or `peer dial to N: ` and the failure's message |
+| a Bulk lane its host's channel cannot take | `peer listener: ` or `peer dial to N: ` and the channel's message |
 | too many handshakes pending at accept | `peer listener: 1 handshakes pending of 1, 1 connections` |
 | a connection task that fails past its own handling | `peer task: ` and the failure's message |
 

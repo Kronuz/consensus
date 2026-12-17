@@ -1461,8 +1461,8 @@ asio::awaitable<void> send(Raw &raw, Tcp::endpoint endpoint, const std::string &
 // Each Peers refusal names its reason through PeerOptions::refused and is counted once: a hello of
 // another version in version_refused, every other in rejected. A listener (voter three, sent
 // hellos by hand) refuses voter two's hello that is a later major's (DTHL0002, 120 and 121 bytes)
-// or no hello, a Bulk lane its host cannot take (the session task failing after), and a handshake
-// past the limit. A dialer (voter one, answered by hand) refuses the same replies.
+// or no hello, a Bulk lane its host cannot take (released though closing it throws too), and a
+// handshake past the limit; an admitted lane that ends is dropped, not refused.
 asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &certificates) {
 	const std::string later = "peer listener: unsupported DTHL0002: this build reads DTHL0001 through DTHL0001";
 	{
@@ -1470,7 +1470,7 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 		PeerOptions options;
 		options.tls = certificates.tls(2);
 		options.pins = certificates.pins;
-		options.deadline = 2000ms;
+		options.deadline = 1h;  // no case waits on it: the held handshake stays pending on any host
 		options.handshakes = 1;
 		options.listen = {loopback, free_port(io, loopback)};
 		options.addresses = {{1, {"127.0.0.1", 1}}, {2, {"127.0.0.1", 1}}};
@@ -1511,9 +1511,24 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 		{
 			Raw raw(io, certificates, 1);
 			co_await send(raw, listener, hello_bytes(Lane::Bulk));
-			co_await refusal([&] { return reasons.count("peer task: host channel unavailable") == 1; });
-			CHECK(reasons.count("peer listener: host channel unavailable") == 1);
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 3);
+			co_await refusal([&] {
+				return reasons.count("peer listener: host channel unavailable") == 1 &&
+					   peers->occupancy().connections == 0;
+			});
+			CHECK(reasons.starts("peer task: ") == 0);
+			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 2);
+		}
+		{
+			// An admitted Control lane whose peer leaves is a drop: no reason, no refusal.
+			const auto size = reasons.all.size();
+			{
+				Raw raw(io, certificates, 1);
+				co_await send(raw, listener, hello_bytes(Lane::Control));
+				co_await refusal([&] { return peers->stats().admitted == 1; });
+			}
+			co_await refusal([&] { return peers->stats().dropped == 1 && peers->occupancy().connections == 0; });
+			CHECK(reasons.all.size() == size);
+			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 2);
 		}
 		{
 			// A handshake held open fills the limit of one; the next connection is refused at accept.
@@ -1523,13 +1538,18 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 			Tcp::socket over(io);
 			co_await over.async_connect(listener, asio::use_awaitable);
 			co_await refusal([&] { return reasons.starts("peer listener: 1 handshakes pending of 1, ") == 1; });
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 4);
+			CHECK(reasons.count("peer listener: 1 handshakes pending of 1, 1 connections") == 1);
+			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 3);
 			CHECK(peers->stats().version_refused + peers->stats().rejected == reasons.all.size());
 		}
 		peers->stop();
 	}
+}
+// A dialer (voter one; voter two's address answers by hand, voter three's nothing) refuses a later
+// major's reply (120 and 121 bytes) and no reply by name, and redials a Bulk lane its host cannot
+// take: closing it throws too, and the lane is released all the same.
+asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &certificates) {
 	{
-		// The dialer is voter one: voter two's address answers by hand, voter three's nothing.
 		Reasons reasons;
 		const auto answer = free_port(io, loopback);
 		PeerOptions options;
@@ -1575,6 +1595,9 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 		reply.assign(hello_size, 'x');
 		CHECK(co_await eventually(io, [&] { return peers->stats().rejected >= 1; }));
 		CHECK(reasons.count(dial + "peer hello: not DTHL0001") >= 1);
+		// A Bulk reply its host cannot take: the Bulk lane's refusal releases it and it redials.
+		reply = hello_bytes(Lane::Bulk);
+		CHECK(co_await eventually(io, [&] { return reasons.count(dial + "host channel unavailable") >= 3; }, 10s));
 		for (const auto &reason : reasons.all)
 			CHECK(reason.starts_with(dial));  // each counted refusal has its site and reason
 		CHECK(peers->stats().version_refused + peers->stats().rejected == reasons.all.size());
@@ -1624,7 +1647,7 @@ int main(int argc, char **argv) {
 		{"fetch-exact", fetch_exact},         {"fetch-alongside-consensus", fetch_alongside_consensus},
 		{"fetch-failures", fetch_failures},   {"fetch-hung-peer", fetch_hung_peer},
 		{"late-append", late_append},         {"taken-ports", taken_ports},
-		{"refused-hellos", refused_hellos},
+		{"refused-hellos", refused_hellos},   {"refused-dials", refused_dials},
 	};
 	if (only == "throwing")
 		return run("throwing", certificates, throwing) ? EXIT_SUCCESS : EXIT_FAILURE;

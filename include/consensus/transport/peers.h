@@ -64,8 +64,9 @@ struct PeerOptions {
 	std::function<void(std::string_view)> refused;
 };
 struct PeerStats {
-	// Each refusal is counted once and reports its reason through PeerOptions::refused:
-	// version_refused for a hello of a version this build does not speak, rejected otherwise.
+	// Each refused hello or admission is counted once and reports its reason through
+	// PeerOptions::refused: version_refused for a hello of a version this build does not speak,
+	// rejected otherwise. dropped counts messages not sent and admitted lanes that ended.
 	std::uint64_t admitted = 0, rejected = 0, version_refused = 0, dropped = 0, reconnects = 0;
 	std::uint64_t received = 0, accepted = 0, maximum_admission_wait_us = 0;
 	// Lookups started, answered with no address, and uncached dials whose lookup was late.
@@ -338,8 +339,13 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 		bool lost = false;
 		if (connection->trusted && !connection->notified) {
 			connection->notified = true;
-			lost = node_->channel().session_open(*connection->trusted);
-			node_->channel().session_closed(*connection->trusted);
+			// A channel that throws still releases the connection; the wake lets its host look.
+			try {
+				lost = node_->channel().session_open(*connection->trusted);
+				node_->channel().session_closed(*connection->trusted);
+			} catch (...) {
+				lost = true;
+			}
 		}
 		for (auto &[id, fetching] : connection->fetching) {
 			fetching.timer->cancel();
@@ -486,8 +492,6 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 	void refuse(std::string_view site, std::exception_ptr error) noexcept {
 		try {
 			std::rethrow_exception(std::move(error));
-		} catch (const HelloRefused &refused) {
-			refuse(site, refused.what(), true);
 		} catch (const kronuz::journal::Unsupported &unsupported) {
 			refuse(site, unsupported.what(), true);
 		} catch (const std::exception &failure) {
@@ -706,6 +710,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 	}
 	asio::awaitable<void> run(std::shared_ptr<Connection> connection, bool server,
 							  kronuz::consensus::NodeId expected) {
+		bool admitted = false;
 		try {
 			auto local = prototype_;
 			local.lane = connection->lane;
@@ -733,10 +738,14 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 					wake();
 			}
 			++stats_.admitted;
+			admitted = true;
 			using namespace asio::experimental::awaitable_operators;
 			co_await (reader(connection) && writer(connection));
 		} catch (...) {
-			if (!stopping_)
+			// An admitted lane that ends is a drop; only a hello or an admission is refused.
+			if (!stopping_ && admitted)
+				++stats_.dropped;
+			else if (!stopping_)
 				refuse(server ? std::string("peer listener") : "peer dial to " + std::to_string(expected),
 					   std::current_exception());
 		}

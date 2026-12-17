@@ -1345,7 +1345,12 @@ void write_version_knob() {
 		return last;
 	};
 	auto rftm = [](const std::string& payload, char version) { return payload.substr(0, 4) == "RFTM" && payload.substr(4, 8) == std::string(1, version) + std::string(7, '\0'); };
-	auto change = [&](GroupId g, const Membership& next, std::exception_ptr& error) { std::optional<Placement> placed; return loop.settle(loop.driver->change_membership(g, next), placed, error) && placed; };
+	auto change = [&](GroupId g, const Membership& next, std::exception_ptr& error) {
+		std::optional<Placement> placed;
+		const bool done = loop.settle(loop.driver->change_membership(g, next), placed, error) && placed;
+		loop.apply(g);  // the Sink hears each committed range once the one before is applied
+		return done;
+	};
 	auto refused = [](std::exception_ptr error) {
 		try { if (error) { std::rethrow_exception(error); } } catch (const rejected& r) { return r.reason == RejectReason::InvalidMembership; } catch (...) {}
 		return false;

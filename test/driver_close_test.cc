@@ -1752,12 +1752,15 @@ void closed_unknown_hard() {
 		check(loop.close(g, error) && !error, "closes: " + what(error));
 		created.closed(loop, created.term, "the created group");
 		// A newer build's close of the same group: its record over RFTHARD3, written through the journal.
-		j::Store store(*loop.host, g, admission);
-		store.recover([](auto, auto) {}, [](const auto&, auto&, auto) {});
-		loop.release();
-		auto hard = encode_closed_hard(HardState{created.term, 1, 0}, options({1}).configuration); hard[7] = '3';
-		store.close(hard);
-		loop.release();
+		try {
+			j::Store store(*loop.host, g, admission);
+			store.recover([](auto, auto) {}, [](const auto&, auto&, auto) {});
+			while (!store.inventory_step().ready()) {}
+			loop.release();
+			auto hard = encode_closed_hard(HardState{created.term, 1, 0}, options({1}).configuration); hard[7] = '3';
+			store.close(hard);
+			loop.release();
+		} catch (const std::exception& e) { check(false, std::string("the newer build's close: ") + e.what()); return; }
 		check(loop.host->status(g) == j::GroupStatus::closed, "the newer build's close is in the table");
 	}
 	{

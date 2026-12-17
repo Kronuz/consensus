@@ -205,6 +205,9 @@ MUTANTS = {
     "driver-drops-write-version": ("include/consensus/driver.h", "\t\tgroup->worker->write_version(write_version_);\n", ""),
     "driver-skips-open-groups": ("include/consensus/driver.h",
                                  "\t\tfor (auto& [id, group] : groups_) { if (group->worker) { group->worker->write_version(version); } }\n", ""),
+    # the journal pinned before journal-reopen-after-restore: a closed group reopens before its restore
+    "journal-reopens-before-restore": ("CMakeLists.txt", "GIT_TAG 9e507b4b93c81fd2986b96cd614b10335664aab0",
+                                       "GIT_TAG fa01cdef33da3d5ac082c2d2940212012ab8cb12"),
     "links-accepts-raised-range": (T + "links.h",
                                    "if (options_.wire_min > wire_floor || options_.rpc_min > rpc_floor || options_.wire_max > wire_version)",
                                    "if (false)"),

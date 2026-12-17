@@ -155,15 +155,15 @@ group's closed hard state), `RFTBCKP` 1-3 (a checkpoint bundle, `checkpoint_form
 1 (a closed group's state, `closed_detail::format`). Recovery judges each record's version before it reads anything else,
 so an unknown one is `kronuz::journal::Unsupported`, naming the version found and the window read
 (`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The refusal leaves the
-directory byte-identical:
+directory byte-identical, on both paths:
 
 - **An owned journal** replays the batches and restores the checkpoint before it writes anything.
-- **A shared Host** (the Driver's path) reopens a group its table holds closed before it restores
-  that group's checkpoint, and the reopen reaches disk at the table's next commit. The Worker
-  therefore judges the closed hard state (`RFTHARD`) in the journal's `admit`, which sees the
-  table's record before the reopen, so the group stays closed. The checkpoint bundle's `RFTBCKP`
-  is judged as the journal restores it; that it is restored before the reopen is the journal's
-  (quest journal-reopen-after-restore, which this release's journal pin includes).
+- **A shared Host** (the Driver's path) recovers a group its table holds closed from the table's
+  record: the journal calls `admit` on the record, then restores its checkpoint, and reopens the
+  group in the table only after both accept (journal's compatibility.md). The Worker judges the
+  closed hard state (`RFTHARD`) in `admit`, which covers a closed group with no checkpoint, and the
+  checkpoint bundle's `RFTBCKP` as it restores it. A refusal leaves the group closed in the table,
+  also after the table's next commit and a restart.
 
 A membership (`RFTM` 1-2) is stored inside those records: in a batch's Configuration entry, a
 checkpoint bundle and a closed state; a snapshot transfer's `RFTSNP02` descriptor carries one too. Its version is a 64-bit word after the family, and
@@ -245,7 +245,9 @@ naming the version by value, with the Worker unfenced and the same `Begin` holdi
 (mutant `snapshot-passes-unsupported`). `test/driver_close_test.cc` (`closed_unknown_hard`) recovers
 a group the table holds closed over `RFTHARD3`: refused by name, the host's files byte-identical,
 and the group still closed after another group's close commits the table and after a restart
-(mutant `worker-skips-admit`). `test/driver_test.cc` (`write_version_knob`) sets the knob through
+(mutant `worker-skips-admit`), and (`closed_unknown_checkpoint`) one closed over a checkpoint whose
+bundle is `RFTBCKP4`, the same way (mutant `journal-reopens-before-restore`, the journal pinned
+before it restored ahead of the reopen). `test/driver_test.cc` (`write_version_knob`) sets the knob through
 the Driver after one group opened and before another: at 1 both refuse limits and write a
 learner's entry as RFTM 1, at 2 both write the limits as RFTM 2 (mutants `driver-skips-open-groups`,
 `driver-drops-write-version`). `test/transport/links_test.cc` (`version_floor`) refuses each raised

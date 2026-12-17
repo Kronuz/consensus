@@ -30,6 +30,9 @@ mutant_commit.MUTANTS = {
     # A1: a version 1 token reads as malformed, not version (issue)
     "token-no-version": (T + "admission_join.h", "\t\tthrow JoinRefused(JoinFault::version, \"the token is not version 2\");",
                          "\t\tthrow JoinRefused(JoinFault::malformed, \"the token is not version 2\");"),
+    # consensus-issuer-seconds A1: the 300 s backdate returns (short: a 30 s certificate's renewal point precedes its issue)
+    "backdate-300": (T + "admission_join.h",
+                     "-long(std::min(std::chrono::seconds(300), valid_ / 12).count())", "-300"),
     # A2: the issuer signs each request anew (issue: two joins with one key get two certificates)
     "sign-each-time": (T + "admission_join.h", "if (recent.node != assignment.node || recent.certificate.empty()) {", "if (true) {"),
     # A2: Joined::save writes each file in place (save: a killed save leaves a part)

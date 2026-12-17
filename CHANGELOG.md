@@ -6,6 +6,12 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-17
+
+### Changed
+
+- `Issuer` takes `valid` and `retry` as `std::chrono::seconds` (callers passing hours or minutes compile unchanged) and backdates a certificate's notBefore by min(300 s, `valid` / 12), so a certificate of seconds is born before its renewal point (`admission_nodes_test short`; mutant `backdate-300`).
+
 ## 2026-12-09
 
 ### Changed

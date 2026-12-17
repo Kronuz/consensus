@@ -58,9 +58,15 @@ struct PeerOptions {
 	// The host's Tick clock (Tick::now): stamps each received frame's Receive::at (read leases,
 	// docs/mechanisms/read-lease.md). Empty: 0, the Core's own clock.
 	std::function<std::uint64_t()> clock;
+	// Called on the executor with each refusal's reason, by name: "<site>: <why>", the why a hello's
+	// received magic and its own ("unsupported DTHL0002: this build reads DTHL0001 through
+	// DTHL0001", docs/mechanisms/hello.md). It must not throw. Empty: none.
+	std::function<void(std::string_view)> refused;
 };
 struct PeerStats {
-	std::uint64_t admitted = 0, rejected = 0, dropped = 0, reconnects = 0;
+	// Each refusal is counted once and reports its reason through PeerOptions::refused:
+	// version_refused for a hello of a version this build does not speak, rejected otherwise.
+	std::uint64_t admitted = 0, rejected = 0, version_refused = 0, dropped = 0, reconnects = 0;
 	std::uint64_t received = 0, accepted = 0, maximum_admission_wait_us = 0;
 	// Lookups started, answered with no address, and uncached dials whose lookup was late.
 	std::uint64_t lookups = 0, lookup_failures = 0, lookup_timeouts = 0;
@@ -471,6 +477,25 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 				return connection;
 		return {};
 	}
+	// Counts one refusal and reports its reason: the one place that does either.
+	void refuse(std::string_view site, std::string_view why, bool version = false) noexcept {
+		++(version ? stats_.version_refused : stats_.rejected);
+		if (options_.refused)
+			options_.refused(std::string(site) + ": " + std::string(why));
+	}
+	void refuse(std::string_view site, std::exception_ptr error) noexcept {
+		try {
+			std::rethrow_exception(std::move(error));
+		} catch (const HelloRefused &refused) {
+			refuse(site, refused.what(), true);
+		} catch (const kronuz::journal::Unsupported &unsupported) {
+			refuse(site, unsupported.what(), true);
+		} catch (const std::exception &failure) {
+			refuse(site, failure.what());
+		} catch (...) {
+			refuse(site, "unknown exception");
+		}
+	}
 	void launch(asio::awaitable<void> operation) {
 		++tasks_;
 		auto owner = this->shared_from_this();
@@ -478,7 +503,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 			asio::co_spawn(executor_, std::move(operation), [owner](std::exception_ptr error) {
 				--owner->tasks_;
 				if (error && !owner->stopping_)
-					++owner->stats_.rejected;
+					owner->refuse("peer task", std::move(error));
 			});
 		} catch (...) {
 			--tasks_;
@@ -512,7 +537,9 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 					++pending;
 			if (pending >= options_.handshakes ||
 				connections_.size() >= 2 * options_.addresses.size() + options_.handshakes) {
-				++stats_.rejected;
+				refuse("peer listener", std::to_string(pending) + " handshakes pending of " +
+											std::to_string(options_.handshakes) + ", " +
+											std::to_string(connections_.size()) + " connections");
 				continue;
 			}
 			auto connection = make(std::move(socket), Lane::Control);
@@ -710,7 +737,8 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 			co_await (reader(connection) && writer(connection));
 		} catch (...) {
 			if (!stopping_)
-				++stats_.rejected;
+				refuse(server ? std::string("peer listener") : "peer dial to " + std::to_string(expected),
+					   std::current_exception());
 		}
 		const bool lost = close(connection);
 		std::erase(connections_, connection);

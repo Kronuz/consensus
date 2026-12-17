@@ -120,6 +120,11 @@ decoder, so a node restarted on a newer build still links to every older one and
 older version; Xapiand restarts nodes one at a time. A build that dropped an older version would
 raise its floor, which this rule forbids within the major.
 
+A host cannot raise its own floor either, or offer a wire version this build does not speak:
+`Links` refuses `wire_min` above `wire_floor`, `rpc_min` above `rpc_floor` and `wire_max` above
+`wire_version` at construction (`std::invalid_argument`). A test build that plays a newer peer
+defines `CONSENSUS_SPOOF_VERSIONS` before it includes the transport (hello_test).
+
 ## The write-version knob
 
 consensus carries no feature level: the cluster level belongs to the host (Xapiand's cluster
@@ -149,19 +154,45 @@ joiner's), `RFTBTCH` 1-2 (a batch; 2 holds a Configuration entry), `RFTHARD` 2 (
 group's closed hard state), `RFTBCKP` 1-3 (a checkpoint bundle, `checkpoint_format`) and `RFTCLOS`
 1 (a closed group's state, `closed_detail::format`). Recovery judges each record's version before it reads anything else,
 so an unknown one is `kronuz::journal::Unsupported`, naming the version found and the window read
-(`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The journal replays the
-batches before it writes anything, so the refusal leaves the directory byte-identical.
+(`unsupported RFTBTCH3: this build reads RFTBTCH1 through RFTBTCH2`). The refusal leaves the
+directory byte-identical:
+
+- **An owned journal** replays the batches and restores the checkpoint before it writes anything.
+- **A shared Host** (the Driver's path) reopens a group its table holds closed before it restores
+  that group's checkpoint, and the reopen reaches disk at the table's next commit. The Worker
+  therefore judges the closed hard state (`RFTHARD`) in the journal's `admit`, which sees the
+  table's record before the reopen, so the group stays closed. The checkpoint bundle's `RFTBCKP`
+  is judged as the journal restores it; that it is restored before the reopen is the journal's
+  (quest journal-reopen-after-restore, which this release's journal pin includes).
 
 A membership (`RFTM` 1-2) is stored inside those records: in a batch's Configuration entry, a
-checkpoint bundle and a closed state. Its version is a 64-bit word after the family, and
+checkpoint bundle and a closed state; a snapshot transfer's `RFTSNP02` descriptor carries one too. Its version is a 64-bit word after the family, and
 `decode_membership` judges it first: another version that fits 32 bits is `Unsupported`, named in
 as many digits as it takes (`unsupported RFTM3: this build reads RFTM1 through RFTM2`), and a
 larger word is `Corruption`. Recovery lets the refusal through (`retained_detail::payload_valid`
 returns false only for damaged bytes), so a store holding one is refused like any unknown record.
-A received append carrying one is a refused frame, as damaged bytes are: the transport's codec
-throws `Corruption` naming it (`control entry: unsupported RFTM3: ...`), and the Core drops an
-append another transport hands it (`Core::valid_entry`). The knob keeps a peer from writing a
-version a member does not read, so such an entry is a misconfigured host, not a reason to stop.
+
+## Received versions
+
+A version this build does not read, received from a peer, is a refused frame naming it, as
+damaged bytes are: never a throw that reaches the Worker, which would fence the group. One helper,
+`received(what, decode)` in membership.h, turns the decoder's `Unsupported` into `Corruption`
+named `what: unsupported ...`, so every receiver that closes a session or drops a frame on
+`Corruption` refuses it. Each site and its test:
+
+| Received | Site | Refusal | Test |
+|---|---|---|---|
+| An append's Configuration entry (`RFTM`) | the transport's codec | `control entry: unsupported RFTM3: ...`; the frame is dropped | compat_test `received_membership_versions` |
+| The same entry through another transport | `Core::valid_entry` | the append is dropped, the follower keeps its log | compat_test `received_membership_versions` |
+| A snapshot `Begin`'s descriptor (`RFTSNP`) | `decode_snapshot` | `snapshot descriptor: unsupported RFTSNP03: ...`; the session closes | worker_test `hostile_transfer_frames` |
+| The `RFTM` an `RFTSNP02` descriptor holds | `decode_snapshot` | `snapshot membership: unsupported RFTM3: ...`; the session closes | worker_test `hostile_transfer_frames` |
+| A transfer frame (`RFTXFR`), a `Chunk`'s included | `SnapshotChannel::frame_length` as its prefix arrives, `decode_transfer` | `transfer frame: unsupported RFTXFR02: ...`; the session closes | worker_test `hostile_transfer_frames` |
+| A hello (`DTHL`, Peers' and the node's) | `judge_hello`, `decode_node_hello` | `Unsupported` or `HelloRefused` by name; the link counts `version_refused` | node_hello_test, hello_test |
+
+The host transport hands the Driver any `RFTXFR` version as a transfer (`is_transfer`), so the
+channel refuses it by name rather than the RPC codec dropping it unnamed. Peers' bulk lane hands
+its transfer frames to the same `SnapshotChannel::receive`. The knob keeps a peer from writing a
+version a member does not read, so such a frame is a misconfigured host, not a reason to stop.
 
 ## Limits and `PeerLimits`
 
@@ -207,7 +238,18 @@ byte-identical, beside a store of known versions that recovers (`unknown_storage
 mutant `storage-skips-judge`). A follower handed that entry in an append persists nothing and
 throws nothing, where version 1 persists, and the codec refuses its frame by name
 (`received_membership_versions`; mutants `core-throws-unknown-membership`,
-`codec-passes-unsupported`). `test/lazy_noop_test.cc` (`closed_hard`) flips each byte of
+`codec-passes-unsupported`). `test/worker_test.cc` (`hostile_transfer_frames`) closes the session
+on a `Begin` whose descriptor is `RFTSNP03` or holds RFTM 3 and on an `RFTXFR02` frame, each decoder
+naming the version by value, with the Worker unfenced and the same `Begin` holding RFTM 1 accepted
+(mutant `snapshot-passes-unsupported`). `test/driver_close_test.cc` (`closed_unknown_hard`) recovers
+a group the table holds closed over `RFTHARD3`: refused by name, the host's files byte-identical,
+and the group still closed after another group's close commits the table and after a restart
+(mutant `worker-skips-admit`). `test/driver_test.cc` (`write_version_knob`) sets the knob through
+the Driver after one group opened and before another: at 1 both refuse limits and write a
+learner's entry as RFTM 1, at 2 both write the limits as RFTM 2 (mutants `driver-skips-open-groups`,
+`driver-drops-write-version`). `test/transport/links_test.cc` (`version_floor`) refuses each raised
+floor and a `wire_max` past `wire_version` at construction (mutant `links-accepts-raised-range`).
+`test/lazy_noop_test.cc` (`closed_hard`) flips each byte of
 `RFTHARD2`: the version digit is `Unsupported` RFTHARD 3, every other byte `Corruption`, by value.
 `fuzz/hello_fuzz.cc` decodes and re-encodes arbitrary hellos, taking `HelloRefused` and
 `Unsupported` as outcomes beside `Corruption` (as does `fuzz/fuzz_decoders.cc` case

@@ -195,8 +195,19 @@ MUTANTS = {
                                "{ throw Corruption(\"membership version\"); }"),
     "core-throws-unknown-membership": ("include/consensus/core.h", "catch (const kronuz::journal::Unsupported&) { return false; }",
                                        "catch (const kronuz::journal::Corruption&) { return false; }"),
-    "codec-passes-unsupported": (T + "codec.h", "\t\t\t\t} catch (const kronuz::journal::Unsupported &error) {\n\t\t\t\t\tthrow Corruption(",
-                                 "\t\t\t\t} catch (const kronuz::journal::Corruption &error) {\n\t\t\t\t\tthrow Corruption("),
+    "codec-passes-unsupported": (T + "codec.h", '(void)received("control entry", [&] { return decode_membership(payload); });',
+                                 "(void)decode_membership(payload);"),
+    # consensus-compat round 5 (correctness review F1, F3, F4, N1)
+    "snapshot-passes-unsupported": ("include/consensus/snapshot.h",
+                                    'received("snapshot membership", [&] { return decode_membership(bytes); })', "decode_membership(bytes)"),
+    "worker-skips-admit": ("include/consensus/worker.h", "auto frontier = store_.recover(replay, restore, admit);",
+                           "(void)admit; auto frontier = store_.recover(replay, restore);"),
+    "driver-drops-write-version": ("include/consensus/driver.h", "\t\tgroup->worker->write_version(write_version_);\n", ""),
+    "driver-skips-open-groups": ("include/consensus/driver.h",
+                                 "\t\tfor (auto& [id, group] : groups_) { if (group->worker) { group->worker->write_version(version); } }\n", ""),
+    "links-accepts-raised-range": (T + "links.h",
+                                   "if (options_.wire_min > wire_floor || options_.rpc_min > rpc_floor || options_.wire_max > wire_version)",
+                                   "if (false)"),
 }
 
 

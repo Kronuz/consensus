@@ -675,7 +675,7 @@ class Issuer {
 		std::string reason;
 	};
 	using Assign = std::function<task::task<Assignment>(const JoinRequest &)>;
-	// `prefix` is the CA policy's (ClusterCa::prefix()); a certificate starts min(300 s, valid / 12)
+	// `prefix` is the CA policy's (ClusterCa::prefix()); a certificate starts min(1 h, valid / 12)
 	// before issue, so one of seconds is born before its renewal point. Throws std::invalid_argument when the key
 	// is not the CA's, the prefix is empty, or the hook is missing.
 	Issuer(X509 *ca, EVP_PKEY *ca_key, std::string prefix, Assign assign, std::chrono::seconds valid = std::chrono::hours(24 * 365),
@@ -731,7 +731,7 @@ class Issuer {
 											 reinterpret_cast<const unsigned char *>(name.data()), int(name.size()), -1, 0) == 1 &&
 				  X509_set_subject_name(c.get(), subject.get()) == 1 &&
 				  X509_set_issuer_name(c.get(), X509_get_subject_name(ca_.get())) == 1 &&
-				  X509_gmtime_adj(X509_getm_notBefore(c.get()), -long(std::min(std::chrono::seconds(300), valid_ / 12).count())) &&
+				  X509_gmtime_adj(X509_getm_notBefore(c.get()), -long(std::min(std::chrono::seconds(3600), valid_ / 12).count())) &&
 				  X509_gmtime_adj(X509_getm_notAfter(c.get()), long(valid_.count())) &&
 				  X509_set_pubkey(c.get(), subject_key) == 1;
 		X509V3_CTX v3;

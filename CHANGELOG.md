@@ -10,7 +10,7 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
-- `Issuer` takes `valid` and `retry` as `std::chrono::seconds` (callers passing hours or minutes compile unchanged) and backdates a certificate's notBefore by min(300 s, `valid` / 12), so a certificate of seconds is born before its renewal point (`admission_nodes_test short`; mutant `backdate-300`).
+- `Issuer` takes `valid` and `retry` as `std::chrono::seconds` (callers passing hours or minutes compile unchanged) and backdates a certificate's notBefore by min(1 h, `valid` / 12), the clock skew a renewal tolerates, so a certificate of seconds is born before its renewal point (`admission_nodes_test short`; mutant `backdate-300`).
 
 ## 2026-12-09
 

@@ -1475,7 +1475,14 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 		peers->start();
 		const Tcp::endpoint listener = options.listen;
 		auto refusal = [&](std::function<bool()> done) -> asio::awaitable<void> {
-			CHECK(co_await eventually(io, std::move(done)));
+			if (!co_await eventually(io, done)) {
+				for (const auto &reason : reasons.all)
+					std::fprintf(stderr, "  reported: %s\n", reason.c_str());
+				std::fprintf(stderr, "  version_refused %llu rejected %llu\n",
+							 static_cast<unsigned long long>(peers->stats().version_refused),
+							 static_cast<unsigned long long>(peers->stats().rejected));
+			}
+			CHECK(done());
 		};
 		std::string v2 = hello_bytes(Lane::Control);
 		v2.replace(0, 8, "DTHL0002");

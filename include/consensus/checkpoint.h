@@ -25,6 +25,9 @@
 #include "checkpoint_encoder.h"
 
 namespace kronuz::consensus {
+// RFTBCKP's family and versions read apart: another version is kronuz::journal::Unsupported,
+// judged before anything else is read. Every release-1 version stays readable for the major.
+inline constexpr kronuz::journal::Format checkpoint_format{"RFTBCKP", 1, 1, 3};
 struct CheckpointBundle {
 	std::uint64_t storage_sequence;
 	kronuz::journal::ArtifactDescriptor application;
@@ -61,11 +64,13 @@ inline std::string encode_checkpoint(const CheckpointBundle& bundle, Limits limi
 	return encode_checkpoint(bundle.state, bundle.storage_sequence, bundle.application, limits, bundle.application_format, retained);
 }
 // Decode only into unpublished state. The caller also verifies the enclosing
-// journal frontier and the application artifact before activating either.
+// journal frontier and the application artifact before activating either. Throws
+// kronuz::journal::Unsupported for another RFTBCKP version, Corruption for damaged bytes.
 inline CheckpointBundle decode_checkpoint(std::string_view bytes, const FixedConfiguration& expected, std::uint64_t covered_sequence,
 	const kronuz::journal::ArtifactDescriptor& application, Limits limits = {}, RetainedStatePolicy retained = {}) {
 	using namespace storage_detail;
 	retained_detail::validate_policy(retained, limits);
+	kronuz::journal::judge(checkpoint_format, bytes);
 	if (bytes.size() > checkpoint_detail::encoded_bound({retained.log_entries, retained.log_bytes})) { throw Corruption("oversized checkpoint bundle"); }
 	auto magic = get64(bytes);
 	if (magic != checkpoint_detail::magic && magic != checkpoint_detail::magic_v2 && magic != checkpoint_detail::magic_v3) {

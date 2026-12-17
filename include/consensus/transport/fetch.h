@@ -41,10 +41,12 @@ struct FetchFrame {
 	std::string_view body;
 };
 inline constexpr std::string_view fetch_magic{"DTFT0001", 8};
+inline constexpr kronuz::journal::Format fetch_format{"DTFT", 4, 1, 1};
 inline constexpr std::size_t fetch_header_bytes = 28;
 inline constexpr std::size_t fetch_chunk_bytes = kronuz::consensus::maximum_transfer_bytes - fetch_header_bytes;
 
-inline bool is_fetch_frame(std::string_view bytes) noexcept { return bytes.starts_with(fetch_magic); }
+// Any DTFT version: decode_fetch refuses one this build does not read by name.
+inline bool is_fetch_frame(std::string_view bytes) noexcept { return bytes.starts_with(fetch_format.family); }
 inline bool valid_fetch(const FetchFrame &frame) noexcept {
 	if (!frame.id || frame.body.size() > fetch_chunk_bytes)
 		return false;
@@ -75,6 +77,7 @@ inline std::string encode_fetch(const FetchFrame &frame) {
 // The frame borrows `bytes` for its body.
 inline FetchFrame decode_fetch(std::string_view bytes) {
 	using kronuz::journal::Corruption;
+	received("fetch frame", [&] { return kronuz::journal::judge(fetch_format, bytes); });
 	if (bytes.size() < fetch_header_bytes || !is_fetch_frame(bytes) || bytes.substr(9, 3) != std::string_view("\0\0\0", 3))
 		throw Corruption("invalid fetch frame");
 	FetchFrame frame;

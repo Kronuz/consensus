@@ -215,8 +215,9 @@ inline kronuz::consensus::Message decode(std::string_view bytes, kronuz::consens
 			auto payload = bytes.substr(0, static_cast<std::size_t>(size));
 			payload_bytes += payload.size();
 			bytes.remove_prefix(payload.size());
+			// A frame is refused whole: an unknown RFTM version is Corruption naming it.
 			if (entry_kind == static_cast<unsigned>(EntryKind::Configuration))
-				(void)decode_membership(payload);  // throws Corruption
+				(void)received("control entry", [&] { return decode_membership(payload); });
 			value.entries.push_back(
 				{index, entry_term, static_cast<EntryKind>(entry_kind), std::string(payload)});
 		}

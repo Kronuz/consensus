@@ -26,8 +26,8 @@ struct LinkOptions {
 	// from one address (a node dials each lane once at a time); a newcomer replaces the oldest,
 	// and one from an unknown address never replaces one from a peer's (N9).
 	std::size_t handshakes = 4, handshakes_per_source = 2;
-	std::uint32_t rpc_min = 1, rpc_max = 1;
-	std::uint32_t wire_min = wire_version, wire_max = wire_version;
+	std::uint32_t rpc_min = rpc_floor, rpc_max = 1;
+	std::uint32_t wire_min = wire_floor, wire_max = wire_version;
 	kronuz::consensus::Limits limits{};  // the node's own, in its hellos (docs/mechanisms/hello.md)
 	// This process's boot (M7) and the directory version that admitted it (0 before), in its
 	// hellos; Links::boot() changes them while it runs. A zero boot is none.
@@ -43,7 +43,9 @@ struct LinkOptions {
 };
 struct LinkStats {
 	std::uint64_t established = 0, refused = 0, abandoned = 0, rejected = 0, evicted = 0;
-	std::uint64_t version_refused = 0;  // hellos whose wire versions shared none with this node's
+	// Hellos this build does not speak, each refused by name: another hello version, a longer hello,
+	// a reserved flag bit, or wire versions sharing none with this node's (hello.md, "Refusals").
+	std::uint64_t version_refused = 0;
 	std::uint64_t unverified = 0;       // links a reload closed: their peer's chain no longer verifies
 	std::uint64_t joins = 0;            // accepts whose first byte was the join magic's
 	std::uint64_t boot_refused = 0;     // hellos whose boot a check here, or the peer's, refused
@@ -56,7 +58,8 @@ struct Link {
 	std::shared_ptr<Connection> connection;
 	NodeHello local, remote;
 	bool dialed = false;
-	std::uint32_t rpc = 0;  // the RPC lane's negotiated version, 0 when off (T1)
+	std::uint32_t rpc = 0;   // the RPC lane's negotiated version, 0 when off (T1)
+	std::uint32_t wire = 0;  // the host transport's negotiated version (hello.md, "Versions")
 };
 
 class Links {
@@ -71,6 +74,11 @@ class Links {
 		  options_(std::move(options)), state_(std::make_shared<Shared>()) {
 		if (!options_.handshakes || !options_.handshakes_per_source)
 			throw std::invalid_argument("links: handshakes");
+#ifndef CONSENSUS_SPOOF_VERSIONS  // a test build may offer versions this build lacks, as a newer peer
+		// The floors never rise within the major, and no hello offers a wire version this build lacks.
+		if (options_.wire_min > wire_floor || options_.rpc_min > rpc_floor || options_.wire_max > wire_version)
+			throw std::invalid_argument("links: a version range past this build's floors or wire_version");
+#endif
 		if (tls_)
 			cache_certificates(*tls_);  // before any loop handshakes with it: a host's loops share it
 		for (auto &[node, address] : addresses)
@@ -228,7 +236,9 @@ class Links {
 				if (established)
 					start(std::move(link));
 			}
-		} catch (const WireVersionRefused &) {
+		} catch (const HelloRefused &) {
+			++stats_.version_refused;
+		} catch (const kronuz::journal::Unsupported &) {
 			++stats_.version_refused;
 		} catch (...) {
 		}
@@ -292,6 +302,10 @@ class Links {
 		try {
 			late_deadline hello_by(loop_, options_.connection.handshake);
 			remote = co_await connection->read_hello(hello_by.token());
+		} catch (const HelloRefused &) {
+			++stats_.version_refused;
+		} catch (const kronuz::journal::Unsupported &) {
+			++stats_.version_refused;
 		} catch (...) {
 		}
 		if (!remote || stopping_) {
@@ -357,7 +371,9 @@ class Links {
 				start(reserved);
 				established = true;
 			}
-		} catch (const WireVersionRefused &) {
+		} catch (const HelloRefused &) {
+			++stats_.version_refused;
+		} catch (const kronuz::journal::Unsupported &) {
 			++stats_.version_refused;
 		} catch (...) {
 		}
@@ -495,6 +511,7 @@ class Links {
 		if (stopping_ || !current(*link))
 			return false;
 		link->rpc = negotiate_rpc(link->local, link->remote);
+		link->wire = negotiate_wire(link->local, link->remote);
 		slots_[{link->peer, link->lane}].link = link;
 		return true;
 	}

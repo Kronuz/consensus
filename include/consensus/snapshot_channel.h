@@ -208,7 +208,8 @@ private:
 	Channel* find(NodeId peer) { for (auto& channel : channels_) { if (channel.peer == peer) { return &channel; } } return nullptr; }
 	const Channel* find(NodeId peer) const { for (const auto& channel : channels_) { if (channel.peer == peer) { return &channel; } } return nullptr; }
 	std::size_t frame_length(const Channel& channel) const {
-		std::string_view prefix(channel.prefix.data(), 12); if (prefix.substr(0, 8) != "RFTXFR01") { throw kronuz::journal::Corruption("invalid frame magic"); }
+		std::string_view prefix(channel.prefix.data(), 12); received("transfer frame", [&] { return kronuz::journal::judge(transfer_format, prefix); });
+		if (prefix.substr(0, 8) != "RFTXFR01") { throw kronuz::journal::Corruption("invalid frame magic"); }
 		prefix.remove_prefix(8); auto size = kronuz::journal::get32(prefix); if (size < transfer_header_bytes || size > maximum_transfer_bytes) { throw kronuz::journal::Corruption("invalid frame bound"); } return size;
 	}
 	Output make_frame(const Channel& channel, TransferKind kind, SnapshotKey key, std::string_view body) {

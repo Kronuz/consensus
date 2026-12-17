@@ -3,9 +3,29 @@
 #include <array>
 #include <consensus/types.h>
 #include <journal/codec.h>
+#include <stdexcept>
 #include <string>
 
 namespace kronuz::consensus::transport {
+// A hello this build does not speak, refused by name (docs/mechanisms/hello.md, "Refusals"): a
+// longer one, a reserved flag bit, or wire versions that share none. Another hello version is
+// kronuz::journal::Unsupported, which names the magic found and the one this build reads.
+struct HelloRefused : std::invalid_argument {
+	using std::invalid_argument::invalid_argument;
+};
+// A hello's magic, its family and version read apart, then its size: another version may have
+// another size, so the version is judged first. Bytes that are no hello of the family, or a shorter
+// one, are Corruption.
+inline void judge_hello(std::string_view bytes, const kronuz::journal::Format &format, std::size_t size,
+						const char *what) {
+	if (!kronuz::journal::judge(format, bytes))
+		throw kronuz::journal::Corruption(std::string(what) + ": not " + format.magic(format.newest));
+	if (bytes.size() > size)
+		throw HelloRefused(std::string(what) + ": " + std::to_string(bytes.size()) + " bytes, " +
+						   format.magic(format.newest) + " is " + std::to_string(size));
+	if (bytes.size() < size)
+		throw kronuz::journal::Corruption(std::string(what) + ": truncated");
+}
 using Fingerprint = std::array<unsigned char, 32>;
 enum class Lane : std::uint64_t { Control = 1, Bulk = 2 };
 struct Hello {
@@ -15,6 +35,7 @@ struct Hello {
 	Fingerprint profile{};
 };
 inline constexpr std::size_t hello_size = 120;
+inline constexpr kronuz::journal::Format hello_format{"DTHL", 4, 1, 1};  // Peers' DTHL0001, permanent for the major
 inline std::string encode_hello(const Hello &hello) {
 	using namespace kronuz::consensus;
 	if (!hello.node || hello.cluster == Identity{} || hello.group == Identity{} ||
@@ -30,8 +51,7 @@ inline std::string encode_hello(const Hello &hello) {
 	return bytes;
 }
 inline Hello decode_hello(std::string_view bytes) {
-	if (bytes.size() != hello_size || !bytes.starts_with("DTHL0001"))
-		throw kronuz::journal::Corruption("invalid peer hello frame");
+	judge_hello(bytes, hello_format, hello_size, "peer hello");
 	bytes.remove_prefix(8);
 	Hello result;
 	result.node = kronuz::journal::get64(bytes);

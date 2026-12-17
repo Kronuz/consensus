@@ -1328,6 +1328,50 @@ void recover_gate_accepts() {
 	check(!error, "(0, 0) starts a log whose base is 0: " + what(error));
 }
 
+// The host's write-version knob through the Driver (hello.md, "The write-version knob"): it reaches
+// a group open when it is set and one opened after. At 1 a membership carrying limits is refused as
+// invalid, nothing written, and a learner's Configuration entry is RFTM1; at 2 the limits apply as RFTM2.
+void write_version_knob() {
+	constexpr GroupId open = 31, later = 32;
+	fl::filesystem disk; Loop loop(disk);
+	loop.lone(open);
+	loop.driver->write_version(1);
+	loop.lone(later);
+	auto last_configuration = [&](GroupId g) {
+		std::string last;
+		for (const auto& [id, committed] : loop.sink.committed) {
+			for (const auto& e : committed.entries) { if (id == g && e.kind == EntryKind::Configuration) { last = e.payload; } }
+		}
+		return last;
+	};
+	auto rftm = [](const std::string& payload, char version) { return payload.substr(0, 4) == "RFTM" && payload.substr(4, 8) == std::string(1, version) + std::string(7, '\0'); };
+	auto change = [&](GroupId g, const Membership& next, std::exception_ptr& error) {
+		std::optional<Placement> placed;
+		const bool done = loop.settle(loop.driver->change_membership(g, next), placed, error) && placed;
+		loop.apply(g);  // the Sink hears each committed range once the one before is applied
+		return done;
+	};
+	auto refused = [](std::exception_ptr error) {
+		try { if (error) { std::rethrow_exception(error); } } catch (const rejected& r) { return r.reason == RejectReason::InvalidMembership; } catch (...) {}
+		return false;
+	};
+	for (GroupId g : {open, later}) {
+		const std::string how = g == open ? "a group open when the knob is set" : "a group opened after";
+		std::exception_ptr error;
+		Membership limited = loop.driver->state(g)->membership; limited.limits = limits();
+		check(!change(g, limited, error) && refused(error) && last_configuration(g).empty(), how + ": at knob 1 a membership carrying limits is refused as invalid: " + what(error));
+		Membership learner = loop.driver->state(g)->membership; learner.members.push_back({learner.next_incarnation, 9, MemberRole::Learner}); ++learner.next_incarnation;
+		check(change(g, learner, error) && !error && rftm(last_configuration(g), '\1') && loop.driver->state(g)->membership == learner, how + ": a learner's Configuration entry is RFTM1: " + what(error));
+	}
+	loop.driver->write_version(2);
+	for (GroupId g : {open, later}) {
+		const std::string how = g == open ? "the group open first" : "the group opened after";
+		std::exception_ptr error;
+		Membership limited = loop.driver->state(g)->membership; limited.limits = limits();
+		check(change(g, limited, error) && !error && rftm(last_configuration(g), '\2') && loop.driver->state(g)->membership == limited, how + ": at knob 2 the limits are written as RFTM2 and apply: " + what(error));
+	}
+}
+
 const std::map<std::string, void (*)()> cases{
 	{"flow_reaches_core", &flow_reaches_core},
 	{"fence_tells_peers", &fence_tells_peers},
@@ -1353,6 +1397,7 @@ const std::map<std::string, void (*)()> cases{
 	{"recover_gate_closed", &recover_gate_closed},
 	{"recover_gate_follower", &recover_gate_follower},
 	{"recover_gate_accepts", &recover_gate_accepts},
+	{"write_version_knob", &write_version_knob},
 };
 
 }  // namespace

@@ -675,6 +675,11 @@ class HostTransport {
 		const auto it = loops_.at(loop).lanes.find({node, which});
 		return it != loops_.at(loop).lanes.end() && it->second.link;
 	}
+	// On `loop`: the wire version negotiated with `node` on `which` (Link::wire), 0 when it is down.
+	std::uint32_t wire(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const {
+		const auto it = loops_.at(loop).lanes.find({node, which});
+		return it != loops_.at(loop).lanes.end() && it->second.link ? it->second.link->wire : 0;
+	}
 	// From any thread, before stop(), for a graceful shutdown (T8): every lane sends Drain, its
 	// calls end or get drain_deadline, and each Bulk connection closes gracefully once drained;
 	// new calls end not_processed. lanes_drained(loop) says when the loop's lanes are closed.
@@ -1851,9 +1856,10 @@ inline void send_transfer(HostTransport &transport, std::uint32_t loop, GroupId 
 						  kronuz::consensus::NodeId node, kronuz::consensus::NodeId peer, std::string_view frame) {
 	transport.send(loop, LinkLane::Bulk, FrameKind::data, {group, local, peer}, node, frame);
 }
-// Whether a received message is a snapshot transfer frame (the Driver's transfer()), not a Receive.
+// Whether a received message is a snapshot transfer frame (the Driver's transfer()), not a Receive:
+// any RFTXFR version, so the channel refuses one this build does not read by name.
 inline bool is_transfer(const Received &received) noexcept {
-	return std::string_view(received.payload).substr(0, 8) == "RFTXFR01";
+	return std::string_view(received.payload).substr(0, 6) == "RFTXFR";
 }
 // A received message as the Driver's Receive from its source incarnation; nullopt when its bytes
 // do not decode. The transport admitted the source by the per-frame rule.

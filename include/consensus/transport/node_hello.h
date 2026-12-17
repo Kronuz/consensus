@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <consensus/membership.h>
+#include <consensus/transport/hello.h>
 #include <consensus/types.h>
 #include <cstdint>
 #include <array>
@@ -19,13 +20,17 @@
 //   96 wire_max u32         100 the node's ten Limits, u64 each, in types.h order
 namespace kronuz::consensus::transport {
 enum class LinkLane : std::uint32_t { Control = 1, Bulk = 2 };
+inline constexpr std::uint32_t wire_version = 1;  // this build's newest host transport frames and DTC2 messages
+// Release 1's lowest wire and RPC lane versions: the floor every build of the major speaks. A
+// change to DTC2 or rpc-lane bytes raises the maximum and keeps every older encoder and decoder.
+inline constexpr std::uint32_t wire_floor = 1, rpc_floor = 1;
 struct NodeHello {
 	kronuz::consensus::NodeId node = 0;
 	LinkLane lane = LinkLane::Control;
 	bool refused = false;  // the acceptor refuses: another connection of this lane, or `reason`
 	kronuz::consensus::Identity cluster{}, connection{};
-	std::uint32_t rpc_min = 1, rpc_max = 1;  // the RPC lane versions this end speaks (DTRPnnnn)
-	std::uint32_t wire_min = 1, wire_max = 1;  // the host transport's frame versions it speaks
+	std::uint32_t rpc_min = rpc_floor, rpc_max = 1;  // the RPC lane versions this end speaks (DTRPnnnn)
+	std::uint32_t wire_min = wire_floor, wire_max = wire_version;  // the host transport's frame and DTC2 versions
 	kronuz::consensus::Limits limits{};  // the node's own: what its peers' leaders send it within
 	// This process's start (M7), zero for none, and the directory version that admitted it, 0
 	// before admission.
@@ -34,11 +39,13 @@ struct NodeHello {
 	std::uint32_t reason = 0;  // a refusing acceptor's check of the dialer's boot: nonzero, the caller's code
 	bool operator==(const NodeHello &) const = default;
 };
+// DTHL0003 and its 180 bytes are permanent for the major: later handshake data goes in a frame
+// after the hellos, at a negotiated wire version that defines it (docs/mechanisms/hello.md).
 inline constexpr std::size_t node_hello_size = 180;
-inline constexpr std::uint32_t wire_version = 1;  // this build's host transport frames and DTC2 messages
+inline constexpr kronuz::journal::Format node_hello_format{"DTHL", 4, 3, 3};
 // A peer whose wire versions share none with this end's: refused before any frame.
-struct WireVersionRefused : std::invalid_argument {
-	using std::invalid_argument::invalid_argument;
+struct WireVersionRefused : HelloRefused {
+	using HelloRefused::HelloRefused;
 };
 // The ten Limits in their wire order.
 inline auto limit_fields(kronuz::consensus::Limits &l) {
@@ -94,17 +101,14 @@ inline std::string encode_node_hello(const NodeHello &hello) {
 }
 inline NodeHello decode_node_hello(std::string_view bytes) {
 	using kronuz::journal::Corruption;
-	if (bytes.size() != node_hello_size)
-		throw Corruption("node hello: wrong size");
-	if (bytes.substr(0, 8) != "DTHL0003")
-		throw Corruption("node hello: not DTHL0003");
+	judge_hello(bytes, node_hello_format, node_hello_size, "node hello");
 	bytes.remove_prefix(8);
 	NodeHello hello;
 	hello.node = kronuz::journal::get64(bytes);
 	hello.lane = static_cast<LinkLane>(kronuz::journal::get32(bytes));
 	const auto flags = kronuz::journal::get32(bytes);
 	if (flags & ~hello_refused)
-		throw Corruption("node hello: reserved flags");
+		throw HelloRefused("node hello: reserved flag bits " + std::to_string(flags & ~hello_refused));
 	hello.refused = flags & hello_refused;
 	for (auto *id : {&hello.cluster, &hello.connection, &hello.boot}) {
 		std::copy_n(bytes.begin(), id->size(), id->begin());
@@ -126,6 +130,22 @@ inline NodeHello decode_node_hello(std::string_view bytes) {
 		throw Corruption(std::string("node hello: ") + fault);
 	return hello;
 }
+// The highest version both ranges hold, min(max_a, max_b) when it is at least max(min_a, min_b),
+// else 0.
+inline std::uint32_t negotiate(std::uint32_t min_a, std::uint32_t max_a, std::uint32_t min_b, std::uint32_t max_b) noexcept {
+	const auto version = std::min(max_a, max_b);
+	return version >= std::max(min_a, min_b) ? version : 0;
+}
+// T1: the RPC lane's version on a connection, 0 when the ranges share none
+// (protocol_not_supported: the lane is off on this connection; group frames are unaffected).
+inline std::uint32_t negotiate_rpc(const NodeHello &a, const NodeHello &b) noexcept {
+	return negotiate(a.rpc_min, a.rpc_max, b.rpc_min, b.rpc_max);
+}
+// The host transport's wire version on a connection, 0 when the ranges share none
+// (check_node_hello refuses that connection).
+inline std::uint32_t negotiate_wire(const NodeHello &a, const NodeHello &b) noexcept {
+	return negotiate(a.wire_min, a.wire_max, b.wire_min, b.wire_max);
+}
 
 // The peer's hello against this end's, once TLS authenticated the peer's node. A dialer's hello
 // never refuses; an acceptor's may.
@@ -143,16 +163,10 @@ inline void check_node_hello(const NodeHello &remote, const NodeHello &local,
 		throw std::invalid_argument("node hello: this end's connection id");
 	if (remote.refused && !remote_accepted)
 		throw std::invalid_argument("node hello: a dialer refused");
-	if (std::max(remote.wire_min, local.wire_min) > std::min(remote.wire_max, local.wire_max))
+	if (!negotiate_wire(remote, local))
 		throw WireVersionRefused("node hello: wire versions " + std::to_string(remote.wire_min) + "-" +
 								 std::to_string(remote.wire_max) + " share none with " + std::to_string(local.wire_min) +
 								 "-" + std::to_string(local.wire_max));
 }
 
-// T1: the RPC lane's version on a connection, min(max_a, max_b) when both speak it, else 0
-// (protocol_not_supported: the lane is off on this connection; group frames are unaffected).
-inline std::uint32_t negotiate_rpc(const NodeHello &a, const NodeHello &b) noexcept {
-	const auto version = std::min(a.rpc_max, b.rpc_max);
-	return version >= std::max(a.rpc_min, b.rpc_min) ? version : 0;
-}
 } // namespace kronuz::consensus::transport

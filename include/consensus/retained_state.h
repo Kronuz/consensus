@@ -62,6 +62,8 @@ inline bool payload_fits(EntryKind kind, std::size_t bytes, std::size_t command_
 	}
 	return false;
 }
+// False for damaged bytes; an unknown RFTM version throws kronuz::journal::Unsupported, so
+// recovery refuses it by name (a received entry is the Core's to refuse: Core::valid_entry).
 inline bool payload_valid(EntryKind kind, std::string_view payload, std::size_t command_cap) {
 	if (!payload_fits(kind, payload.size(), command_cap)) { return false; }
 	if (kind == EntryKind::Configuration) {

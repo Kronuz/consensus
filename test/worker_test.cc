@@ -2079,6 +2079,23 @@ void hostile_transfer_frames() {
 		throws([&] { channel.register_session({2, Identity{}, remote}); }) && throws([&] { channel.register_session({2, local, Identity{}}); }), "a session needs a peer other than itself and both identities");
 	check(throws([&] { channel.consume_output(1, 1); }), "consuming output that was never produced is refused");
 	check(throws([&] { SnapshotChannel zero(fixture.worker, 0); }), "a transfer timeout of zero is refused");
+	// A version this build does not read, in the frame or a record it carries, is a refused frame
+	// naming it (hello.md, Received versions): the session closes and the Worker never fences.
+	const auto policy = *fixture.worker.snapshot_policy(); auto described = context.descriptor; described.membership = fixed_membership(fixed);
+	const auto rftm1 = encode_snapshot(described, policy); auto rftm3 = rftm1, rftsnp03 = rftm1;
+	rftm3[rftm3.find("RFTM", 8) + 4] = 3; rftsnp03[7] = '3';
+	auto rftxfr02 = encode_transfer(TransferKind::Begin, good, rftm1); rftxfr02[7] = '2';
+	auto names = [](auto decode, std::string_view expect) {
+		try { decode(); } catch (const kronuz::journal::Corruption& error) { return std::string_view(error.what()) == expect; } catch (...) {}
+		return false;
+	};
+	check(decode_snapshot(rftm1, policy).membership == described.membership, "an RFTSNP02 descriptor holding RFTM1 decodes");
+	check(names([&] { (void)decode_snapshot(rftm3, policy); }, "snapshot membership: unsupported RFTM3: this build reads RFTM1 through RFTM2"), "a descriptor holding RFTM3 is Corruption naming it");
+	check(names([&] { (void)decode_snapshot(rftsnp03, policy); }, "snapshot descriptor: unsupported RFTSNP03: this build reads RFTSNP01 through RFTSNP02"), "an RFTSNP03 descriptor is Corruption naming it");
+	check(names([&] { (void)decode_transfer(rftxfr02); }, "transfer frame: unsupported RFTXFR02: this build reads RFTXFR01 through RFTXFR01"), "an RFTXFR02 frame is Corruption naming it");
+	check(receive(encode_transfer(TransferKind::Begin, good, rftm3)) == TransferReceive::Closed, "a Begin whose RFTSNP02 descriptor holds RFTM3 closes the session");
+	check(receive(encode_transfer(TransferKind::Begin, good, rftsnp03)) == TransferReceive::Closed, "a Begin whose descriptor is RFTSNP03 closes the session");
+	check(receive(rftxfr02) == TransferReceive::Closed, "an RFTXFR02 frame closes the session as its prefix arrives");
 	check(!fixture.worker.fenced() && !channel.incoming_snapshot(), "hostile frames never fence the worker or start a transfer");
 	auto accepted = encode_transfer(TransferKind::Accepted, good, {}); TrustedSession stranger{3, local, other};
 	check(channel.receive(stranger, std::span<const char>(accepted.data(), accepted.size())).result == TransferReceive::Closed, "a session never registered is closed");
@@ -2093,6 +2110,7 @@ void hostile_transfer_frames() {
 		refused = throws([&] { channel.register_session({peer, local, remote}); }); channel.session_closed({peer, local, remote});
 	}
 	check(!refused && channel.channel_count() <= limits().members, "peers that came and went release their channels to later ones (M9)");
+	check(receive(encode_transfer(TransferKind::Begin, good, rftm1)) == TransferReceive::Accepted, "the same Begin holding RFTM1 is accepted");
 	channel.register_session(session); fixture.worker.close();
 	check(channel.receive(session, std::span<const char>(accepted.data(), accepted.size())).result == TransferReceive::Closed, "a closing worker's open session is closed");
 	channel.run_one({60, 100});

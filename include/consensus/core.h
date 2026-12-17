@@ -59,6 +59,8 @@ struct ClosedIdentity {
 
 namespace closed_detail {
 inline constexpr std::string_view magic{"RFTCLOS1", 8};
+// RFTCLOS's family and versions read apart: another version is kronuz::journal::Unsupported.
+inline constexpr kronuz::journal::Format format{"RFTCLOS", 1, 1, 1};
 inline constexpr std::size_t fixed_bytes = 132;  // every field but the membership's bytes
 // The record's rules; names the first one broken, null when none is.
 inline const char* invalid(const ClosedState& s, NodeId local) {
@@ -89,11 +91,12 @@ inline std::string encode_closed_state(const ClosedState& state, const ClosedIde
 	return bytes;
 }
 // Throws kronuz::journal::Corruption for damaged bytes, another replica's record, or a state
-// the record's rules refuse.
+// the record's rules refuse, and kronuz::journal::Unsupported for another RFTCLOS version.
 inline ClosedState decode_closed_state(std::string_view bytes, const ClosedIdentity& expected) {
 	using kronuz::journal::Corruption;
 	using kronuz::journal::get32;
 	using kronuz::journal::get64;
+	kronuz::journal::judge(closed_detail::format, bytes);
 	if (bytes.size() < closed_detail::fixed_bytes || bytes.substr(0, 8) != closed_detail::magic) { throw Corruption("closed state magic"); }
 	auto body = bytes.substr(0, bytes.size() - 4), tail = bytes.substr(bytes.size() - 4);
 	if (get32(tail) != kronuz::journal::crc32c(body)) { throw Corruption("closed state checksum"); }
@@ -167,6 +170,14 @@ public:
 	Core& operator=(const Core&) = delete;
 	Role role() const noexcept { return role_; }
 	Term term() const noexcept { return hard_.term; }
+	// The host's write-version knob (docs/mechanisms/hello.md): the newest RFTM version its peers
+	// all read, current by default. Set between steps; throws std::invalid_argument for a version
+	// this build does not write.
+	void write_version(std::uint32_t version) { check_write_version(version); write_version_ = version; }
+	std::uint32_t write_version() const noexcept { return write_version_; }
+	// The version a Configuration entry is written at: the knob, raised to the committed
+	// configuration's own, which every member holding it already reads.
+	std::uint32_t configuration_version() const noexcept { return std::max(write_version_, membership_version_of(committed_membership())); }
 	Index committed() const noexcept { return durable_.commit_index; }
 	Index applied() const noexcept { return applied_; }
 	// The application epoch: Repair advances it, and a LocalCheckpoint from an older one is
@@ -767,9 +778,11 @@ private:
 	}
 	const Entry& log_entry(Index index) const { return entries_.at(log_offset(index)); }
 	Term log_term(Index index) const { return index == base_index_ ? base_term_ : log_entry(index).term; }
+	// A received entry holding an unknown RFTM version is a refused frame, like damaged bytes.
 	bool valid_entry(const Entry& entry) const {
-		return entry.index != 0 && entry.index != maximum && entry.term != 0 &&
-			retained_detail::payload_valid(entry.kind, entry.payload, retained_.command_bytes);
+		if (entry.index == 0 || entry.index == maximum || entry.term == 0) { return false; }
+		try { return retained_detail::payload_valid(entry.kind, entry.payload, retained_.command_bytes); }
+		catch (const kronuz::journal::Unsupported&) { return false; }
 	}
 	std::uint64_t deadline(std::uint64_t delay) const { return delay > maximum - now_ ? maximum : now_ + delay; }
 	void reset_election() { election_deadline_ = deadline(election_delay_); }
@@ -1126,6 +1139,8 @@ private:
 		} catch (const std::invalid_argument&) {
 			reject(RejectReason::InvalidMembership); return;
 		}
+		// Nor one the peers cannot read: the write-version knob bounds its RFTM version.
+		if (membership_version_of(change.next) > configuration_version()) { reject(RejectReason::InvalidMembership); return; }
 		// A witness incarnation holds no application state (its ranges were acknowledged, never
 		// applied): it leaves only by removal, and a data member joins under a new incarnation.
 		for (const auto& x : change.next.members) {
@@ -1161,7 +1176,7 @@ private:
 			entries_.charged_bytes() <= byte_cap && bytes <= byte_cap - entries_.charged_bytes();
 	}
 	void propose_membership(RequestId request, const Membership& next, Actions& output) {
-		Entry entry{last_index() + 1, hard_.term, EntryKind::Configuration, encode_membership(next)};
+		Entry entry{last_index() + 1, hard_.term, EntryKind::Configuration, encode_membership(next, configuration_version())};
 		if (!configuration_fits(entry.payload.size())) {
 			if (request) { output.emplace_back(Reject{request, RejectReason::LogFull}); }
 			return;
@@ -2082,6 +2097,7 @@ private:
 	RetainedStatePolicy retained_;
 	Timing timing_;
 	Flow flow_;
+	std::uint32_t write_version_ = membership_version;  // the host's knob
 	NodeId leader_ = 0;
 	std::size_t log_bytes_ = 0;
 	std::uint64_t now_ = 0, election_delay_, election_deadline_ = 0, heartbeat_deadline_ = 0;

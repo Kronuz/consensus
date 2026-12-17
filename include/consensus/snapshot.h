@@ -48,6 +48,7 @@ struct SnapshotPolicy {
 	std::uint32_t application_format = 0;
 	std::uint64_t maximum_application_bytes = 0;
 };
+inline constexpr kronuz::journal::Format snapshot_format{"RFTSNP", 2, 1, 2};  // received only: a transfer's Begin
 inline constexpr std::size_t snapshot_descriptor_bytes = 72;
 // RFTSNP02 adds the membership, at most ceilings.members members with limits.
 inline constexpr std::size_t maximum_snapshot_descriptor_bytes = snapshot_descriptor_bytes + 4 + 36 + 24 * ceilings.members + 80;
@@ -75,7 +76,9 @@ inline std::string encode_snapshot(const SnapshotDescriptor& descriptor, const S
 	}
 	return result;
 }
+// A received descriptor: another RFTSNP version, or an RFTM it carries, is Corruption naming it.
 inline SnapshotDescriptor decode_snapshot(std::string_view bytes, const SnapshotPolicy& policy) {
+	received("snapshot descriptor", [&] { return kronuz::journal::judge(snapshot_format, bytes); });
 	const bool v2 = bytes.substr(0, 8) == "RFTSNP02";
 	if ((!v2 && (bytes.size() != snapshot_descriptor_bytes || bytes.substr(0, 8) != "RFTSNP01")) ||
 		(v2 && (bytes.size() < snapshot_descriptor_bytes + 4 || bytes.size() > maximum_snapshot_descriptor_bytes))) {
@@ -90,7 +93,7 @@ inline SnapshotDescriptor decode_snapshot(std::string_view bytes, const Snapshot
 	if (v2) {
 		auto size = kronuz::journal::get32(bytes);
 		if (size != bytes.size()) { throw kronuz::journal::Corruption("snapshot membership length"); }
-		result.membership = decode_membership(bytes);
+		result.membership = received("snapshot membership", [&] { return decode_membership(bytes); });
 	}
 	validate_snapshot(result, policy); return result;
 }

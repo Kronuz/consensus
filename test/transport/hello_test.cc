@@ -5,9 +5,12 @@
 //             incarnation 3 before that source's first frame, and a leader fed the report holds
 //             back a 512 KiB entry from 3 while 1 and 2 commit it (control: hello-limits-ignored)
 //   version   a host speaking only wire version 2 never connects to one speaking 1: the acceptor
-//             counts the refusal, and no frame crosses; a host whose frame cannot carry its own
-//             rpc_bytes is refused at construction
+//             counts the refusal, and no frame crosses; a 1.0 host (the default, 1-1) links to a
+//             peer speaking 1-2 at version 1, Link::wire on both ends; a host whose frame cannot
+//             carry its own rpc_bytes is refused at construction
 //   consensus_transport_hello_test <fixture dir> case
+// Its hosts offer wire versions this build lacks, as a newer peer would (links.h refuses that otherwise).
+#define CONSENSUS_SPOOF_VERSIONS
 #include "rpc_hosts.h"
 #include "consensus/core.h"
 #include <deque>
@@ -222,6 +225,34 @@ bool version() {
 					   two.loops[0]->at([&] { return two.transport->link_stats(0).established; });
 	one.stop();
 	two.stop();
+	// A 1.0 node, LinkOptions' defaults, links to a peer of wire range 1-2 at version 1.
+	const LinkOptions defaults;
+	const bool floor = defaults.wire_min == wire_floor && defaults.wire_max == wire_version && defaults.rpc_min == rpc_floor;
+	Host older(1, 1), ranged(2, 1);
+	HostTransportOptions wider;
+	wider.links.wire_max = 2;
+	older.open(addresses({&ranged}));
+	ranged.open(addresses({&older}), wider);
+	older.stores({g});
+	ranged.stores({g});
+	std::atomic<int> arrived{0};
+	older.transport->on_deliver(0, [&](const Received &) {
+		++arrived;
+		return true;
+	});
+	older.start();
+	ranged.start();
+	const bool linked = until([&] {
+		ranged.post(0, [&] { ranged.transport->send(0, LinkLane::Control, FrameKind::control, {g, 2, 1}, 1, "vote"); });
+		return arrived.load() > 0;
+	}, 10s);
+	const auto older_wire = older.loops[0]->at([&] { return older.transport->wire(0, 2, LinkLane::Control); });
+	const auto ranged_wire = ranged.loops[0]->at([&] { return ranged.transport->wire(0, 1, LinkLane::Control); });
+	const auto wire_refused = older.loops[0]->at([&] { return older.transport->link_stats(0).version_refused; }) +
+							  ranged.loops[0]->at([&] { return ranged.transport->link_stats(0).version_refused; });
+	older.stop();
+	ranged.stop();
+	const bool at_one = floor && linked && older_wire == 1 && ranged_wire == 1 && !wire_refused;
 	HostTransportOptions tight;
 	tight.links.connection.maximum_frame = 1 << 20;  // below a 2 MiB rpc_bytes frame
 	Host three(3, 1);
@@ -234,10 +265,14 @@ bool version() {
 	chunk.links.connection.maximum_frame = 32 << 10;
 	Host four(4, 1);
 	const bool below_chunk = refuses<std::invalid_argument>([&] { four.open({{1, {"127.0.0.1", 1}}}, chunk); }, "below the RPC lane's largest frame");
-	const bool ok = refused && !links && !delivered && small && below_chunk;
-	std::printf("version: hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s %s\n",
-				refused ? "yes" : "no", (unsigned long long)links, delivered.load(), small ? "yes" : "no", rpc::frame_bytes,
-				below_chunk ? "yes" : "no", ok ? "ok" : "FAILED");
+	// Any RFTXFR version reaches the Driver as a transfer, which refuses one it does not read by name.
+	const bool transfers = is_transfer(Received{{}, 2, true, "RFTXFR02"}) && is_transfer(Received{{}, 2, true, "RFTXFR01"}) &&
+						   !is_transfer(Received{{}, 2, true, "RFTXF"});
+	const bool ok = refused && !links && !delivered && at_one && small && below_chunk && transfers;
+	std::printf("version: hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
+				refused ? "yes" : "no", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
+				(unsigned long long)wire_refused, floor ? "yes" : "no", small ? "yes" : "no", rpc::frame_bytes,
+				below_chunk ? "yes" : "no", transfers ? "yes" : "no", ok ? "ok" : "FAILED");
 	return ok;
 }
 } // namespace

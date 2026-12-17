@@ -27,6 +27,7 @@
 #include "types.h"
 #include "journal/codec.h"
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -139,10 +140,25 @@ inline void validate_change(const Membership& current, const Membership& next, c
 	if (next.leaving && (next.leaving != current.leaving && changed != 1)) { throw std::invalid_argument("membership leaving without a promotion"); }
 }
 
-inline std::string encode_membership(const Membership& m) {
+// RFTM's newest version: 1, and 2, which carries limits (R16). Both stay readable for the major.
+inline constexpr std::uint32_t membership_version = 2;
+// The lowest RFTM version that carries `m`.
+inline constexpr std::uint32_t membership_version_of(const Membership& m) noexcept { return m.limits ? 2 : 1; }
+// Throws std::invalid_argument for a write version this build does not write.
+inline void check_write_version(std::uint32_t version) {
+	if (version < 1 || version > membership_version) { throw std::invalid_argument("membership: unknown write version " + std::to_string(version)); }
+}
+// At the lowest version that carries `m`, at most `version`: the host's write-version knob, the
+// newest its peers all read (docs/mechanisms/hello.md, "The write-version knob"). Throws
+// std::invalid_argument when `version` cannot carry `m` (limits need 2) or this build does not
+// write it.
+inline std::string encode_membership(const Membership& m, std::uint32_t version = membership_version) {
 	using kronuz::journal::put64;
+	check_write_version(version);
+	const std::uint32_t needed = membership_version_of(m);
+	if (needed > version) { throw std::invalid_argument("membership: limits need version 2, the host writes " + std::to_string(version)); }
 	std::string bytes("RFTM", 4);
-	put64(bytes, m.limits ? 2 : 1);  // version 2 carries limits (R16)
+	put64(bytes, needed);
 	put64(bytes, m.members.size());
 	for (const auto& x : m.members) {
 		put64(bytes, x.incarnation);
@@ -157,14 +173,29 @@ inline std::string encode_membership(const Membership& m) {
 	}
 	return bytes;
 }
+// RFTM's version is a 64-bit word: another one that fits 32 bits is kronuz::journal::Unsupported,
+// named in as many digits as it takes; a larger word is Corruption.
+[[noreturn]] inline void unsupported_membership(std::uint64_t version) {
+	if (version > std::numeric_limits<std::uint32_t>::max()) { throw kronuz::journal::Corruption("membership version"); }
+	unsigned digits = 1;
+	for (auto rest = version; rest >= 10; rest /= 10) { ++digits; }
+	throw kronuz::journal::Unsupported({"RFTM", digits, 1, membership_version}, static_cast<std::uint32_t>(version));
+}
+// A received frame is refused whole (docs/mechanisms/hello.md, Received versions): a version this
+// build does not read, in the frame or a record it carries, is Corruption naming it.
+template <class Decode> auto received(std::string_view what, Decode decode) -> decltype(decode()) {
+	try { return decode(); }
+	catch (const kronuz::journal::Unsupported& error) { throw kronuz::journal::Corruption(std::string(what) + ": " + error.what()); }
+}
 // Structural: bounded by the ceilings; the core checks a membership against the limits in force.
+// kronuz::journal::Unsupported for another RFTM version, judged before anything else is read.
 inline Membership decode_membership(std::string_view bytes) {
 	using kronuz::journal::Corruption;
 	using kronuz::journal::get64;
 	if (!bytes.starts_with("RFTM")) { throw Corruption("membership magic"); }
 	bytes.remove_prefix(4);
 	const auto version = get64(bytes);
-	if (version != 1 && version != 2) { throw Corruption("membership version"); }
+	if (version != 1 && version != 2) { unsupported_membership(version); }
 	const auto count = get64(bytes);
 	if (count > ceilings.members || count > bytes.size() / 24) { throw Corruption("membership count"); }
 	Membership m;

@@ -1727,6 +1727,117 @@ void lazy_batch_one() {
 	check(call->done && !call->error && call->value && call->value->index == 2, "the first proposal places at 2: " + what(call->error));
 }
 
+// The host's files under `dir`, each path's bytes.
+std::map<std::string, std::string> files_of(fl::filesystem& disk, const std::string& dir = "host") {
+	std::map<std::string, std::string> files;
+	for (const auto& name : disk.list(dir)) {
+		const auto path = dir + "/" + name;
+		try { files[path] = std::string(disk.view(path)); }
+		catch (const std::exception&) { files.merge(files_of(disk, path)); }
+	}
+	return files;
+}
+
+// R2 item 6 on the shared Host (hello.md, "Stored versions"): recovering g, which the table holds
+// closed over a record this build does not read, is refused by `message` before the reopen. The
+// host's files are byte-identical after the refusal, and the table holds g closed, also after
+// another group's close commits the table and the process restarts.
+void refused_closed(fl::filesystem& disk, GroupId g, GroupId other, const std::string& message, const std::string& how) {
+	{
+		Loop loop(disk);
+		const auto before = files_of(disk);
+		std::exception_ptr error;
+		loop.recover(g, error, options({1}));
+		check(what(error) == message, how + ": the recover refuses it by name: " + what(error));
+		check(files_of(disk) == before, how + ": the host's files are byte-identical after the refusal");
+		check(loop.host->status(g) == j::GroupStatus::closed, how + ": the table holds the group closed after the refusal");
+		loop.lone(other);
+		check(loop.close(other, error) && !error && loop.host->status(other) == j::GroupStatus::closed, how + ": another group's close commits the table: " + what(error));
+		check(loop.host->status(g) == j::GroupStatus::closed, how + ": the table holds the group closed after that commit");
+	}
+	Loop restarted(disk);
+	check(restarted.host->status(g) == j::GroupStatus::closed, how + ": after a restart the table holds the group closed");
+}
+
+// A closed group with no checkpoint, its record over RFTHARD3: judged in the journal's admit.
+void closed_unknown_hard() {
+	CreatedGroup created;
+	constexpr GroupId g = CreatedGroup::g;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		std::exception_ptr error;
+		check(loop.close(g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term, "the created group");
+		// A newer build's close of the same group: its record over RFTHARD3, written through the journal.
+		try {
+			j::Store store(*loop.host, g, admission);
+			store.recover([](auto, auto) {}, [](const auto&, auto&, auto) {});
+			while (!store.inventory_step().ready()) {}
+			loop.release();
+			auto hard = encode_closed_hard(HardState{created.term, 1, 0}, options({1}).configuration); hard[7] = '3';
+			store.close(hard);
+			loop.release();
+		} catch (const std::exception& e) { check(false, std::string("the newer build's close: ") + e.what()); return; }
+		check(loop.host->status(g) == j::GroupStatus::closed, "the newer build's close is in the table");
+	}
+	refused_closed(created.disk, g, 143, "unsupported RFTHARD3: this build reads RFTHARD2 through RFTHARD2", "RFTHARD3");
+}
+
+std::string bytes_of(j::ArtifactReader& reader) {
+	std::string bytes(static_cast<std::size_t>(reader.descriptor().length), '\0');
+	for (std::size_t at = 0; at < bytes.size();) { at += reader.read_at(at, std::span<char>(bytes.data() + at, bytes.size() - at)); }
+	return bytes;
+}
+
+// A closed group whose checkpoint bundle is RFTBCKP4: judged as the journal restores it, which the
+// journal does before the reopen (journal-reopen-after-restore).
+void closed_unknown_checkpoint() {
+	constexpr GroupId g = 144;
+	fl::filesystem disk;
+	{
+		Loop loop(disk);
+		loop.lone(g);
+		loop.propose(g, "a"); loop.apply(g);
+		auto published = loop.start(checkpoint_of(loop, g, {"a"}));
+		loop.release();
+		check(published->done && !published->error, "the checkpoint publishes: " + what(published->error));
+		std::exception_ptr error;
+		check(loop.close(g, error) && !error && loop.host->status(g) == j::GroupStatus::closed, "closes into the table, its checkpoint last: " + what(error));
+		// A newer build's checkpoint of the same group, its bundle RFTBCKP4, published and closed through the journal.
+		try {
+			std::string application, bundle, closed = "unset";
+			std::size_t restores = 0, dependency_count = 0;
+			j::Store store(*loop.host, g, admission);
+			store.recover([](auto, auto) {}, [&](const j::Frontier& at, j::ArtifactReader& b, std::span<j::ArtifactReader> dependencies) {
+				++restores; bundle = bytes_of(b); closed = at.closed; dependency_count = dependencies.size();
+				if (dependencies.size() == 1) { application = bytes_of(dependencies[0]); }
+			});
+			while (!store.inventory_step().ready()) {}
+			loop.release();
+			check(restores == 1, "the newer build restores the checkpoint once: " + std::to_string(restores));
+			// A fixed configuration without an application format writes version 1 (checkpoint_format.h).
+			check(bundle.substr(0, 8) == "RFTBCKP1", "the restored bundle is this build's RFTBCKP1: " + bundle.substr(0, 8));
+			// Its checkpoint covers every batch, so the Worker's close records no closed hard state.
+			check(closed.empty(), "the record carries no closed hard state: " + std::to_string(closed.size()) + " bytes");
+			check(dependency_count == 1, "the checkpoint has one dependency, its application: " + std::to_string(dependency_count));
+			check(application == "a\n", "the application image is the applied command: '" + application + "'");
+			bundle[7] = '4';
+			auto id = store.reserve_replacement(1 << 20, 1 << 20);
+			check(id.has_value(), "the newer build reserves a replacement");
+			if (!id) { return; }
+			store.begin_artifact(*id, j::ArtifactPart::Application); store.write_chunk(*id, application); store.finish_artifact(*id);
+			store.begin_artifact(*id, j::ArtifactPart::Bundle); store.write_chunk(*id, bundle); store.finish_artifact(*id);
+			auto publication = store.begin_publication(*id, store.frontier().sequence);
+			loop.release(); publication->result();
+			store.close(closed);
+			loop.release();
+		} catch (const std::exception& e) { check(false, std::string("the newer build's checkpoint: ") + e.what()); return; }
+		check(loop.host->status(g) == j::GroupStatus::closed, "the newer build's close is in the table");
+	}
+	refused_closed(disk, g, 145, "unsupported RFTBCKP4: this build reads RFTBCKP1 through RFTBCKP3", "RFTBCKP4");
+}
+
 const std::map<std::string, void (*)()> cases{
 	{"lazy_batch_one", &lazy_batch_one},
 	{"lazy_close", &lazy_close},
@@ -1762,6 +1873,8 @@ const std::map<std::string, void (*)()> cases{
 	{"failed_close", &failed_close},
 	{"second_driver", &second_driver},
 	{"entry_throw", &entry_throw},
+	{"closed_unknown_hard", &closed_unknown_hard},
+	{"closed_unknown_checkpoint", &closed_unknown_checkpoint},
 };
 
 }  // namespace

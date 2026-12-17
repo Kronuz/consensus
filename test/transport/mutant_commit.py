@@ -179,6 +179,38 @@ MUTANTS = {
     "leads-ignores-leader-sync": ("test/transport/groups_test.cc",
                                   "leads = kept || stalled >= 1'000 || led >= 1'000;",
                                   "leads = kept || stalled >= 1'000;"),
+    # consensus-compat A4 (docs/mechanisms/hello.md, Refusals; node_hello_test, hello_test, compat_test)
+    "accept-disjoint-wire": (T + "node_hello.h", "\tif (!negotiate_wire(remote, local))\n", "\tif (false)\n"),
+    "accept-longer-hello": (T + "hello.h", "\tif (bytes.size() > size)\n", "\tif (false)\n"),
+    "accept-reserved-flag": (T + "node_hello.h", "\tif (flags & ~hello_refused)\n", "\tif (false)\n"),
+    "accept-other-version": (T + "hello.h", "\tif (!kronuz::journal::judge(format, bytes))\n", "\tif (!format.version(bytes))\n"),
+    "ignore-write-version": ("include/consensus/membership.h", "\tif (needed > version) {", "\tif (false) {"),
+    "storage-skips-judge": ("include/consensus/storage.h", "\t\tkronuz::journal::judge(batch_format, bytes);\n", ""),
+    "core-ignores-write-version": ("include/consensus/core.h",
+                                   "\t\tif (membership_version_of(change.next) > configuration_version()) {", "\t\tif (false) {"),
+    "worker-drops-write-version": ("include/consensus/worker.h", "\t\tcore_->write_version(write_version_);\n", ""),
+    "checkpoint-skips-judge": ("include/consensus/checkpoint.h", "\tkronuz::journal::judge(checkpoint_format, bytes);\n", ""),
+    "closed-skips-judge": ("include/consensus/core.h", "\tkronuz::journal::judge(closed_detail::format, bytes);\n", ""),
+    "membership-skips-judge": ("include/consensus/membership.h", "{ unsupported_membership(version); }",
+                               "{ throw Corruption(\"membership version\"); }"),
+    "core-throws-unknown-membership": ("include/consensus/core.h", "catch (const kronuz::journal::Unsupported&) { return false; }",
+                                       "catch (const kronuz::journal::Corruption&) { return false; }"),
+    "codec-passes-unsupported": (T + "codec.h", '(void)received("control entry", [&] { return decode_membership(payload); });',
+                                 "(void)decode_membership(payload);"),
+    # consensus-compat round 5 (correctness review F1, F3, F4, N1)
+    "snapshot-passes-unsupported": ("include/consensus/snapshot.h",
+                                    'received("snapshot membership", [&] { return decode_membership(bytes); })', "decode_membership(bytes)"),
+    "worker-skips-admit": ("include/consensus/worker.h", "auto frontier = store_.recover(replay, restore, admit);",
+                           "(void)admit; auto frontier = store_.recover(replay, restore);"),
+    "driver-drops-write-version": ("include/consensus/driver.h", "\t\tgroup->worker->write_version(write_version_);\n", ""),
+    "driver-skips-open-groups": ("include/consensus/driver.h",
+                                 "\t\tfor (auto& [id, group] : groups_) { if (group->worker) { group->worker->write_version(version); } }\n", ""),
+    # the journal pinned before journal-reopen-after-restore: a closed group reopens before its restore
+    "journal-reopens-before-restore": ("CMakeLists.txt", "GIT_TAG 9e507b4b93c81fd2986b96cd614b10335664aab0",
+                                       "GIT_TAG fa01cdef33da3d5ac082c2d2940212012ab8cb12"),
+    "links-accepts-raised-range": (T + "links.h",
+                                   "if (options_.wire_min > wire_floor || options_.rpc_min > rpc_floor || options_.wire_max > wire_version)",
+                                   "if (false)"),
 }
 
 

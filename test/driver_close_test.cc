@@ -1806,16 +1806,22 @@ void closed_unknown_checkpoint() {
 		check(loop.close(g, error) && !error && loop.host->status(g) == j::GroupStatus::closed, "closes into the table, its checkpoint last: " + what(error));
 		// A newer build's checkpoint of the same group, its bundle RFTBCKP4, published and closed through the journal.
 		try {
-			std::string application, bundle, closed;
+			std::string application, bundle, closed = "unset";
+			std::size_t restores = 0, dependency_count = 0;
 			j::Store store(*loop.host, g, admission);
 			store.recover([](auto, auto) {}, [&](const j::Frontier& at, j::ArtifactReader& b, std::span<j::ArtifactReader> dependencies) {
-				bundle = bytes_of(b); closed = at.closed;
+				++restores; bundle = bytes_of(b); closed = at.closed; dependency_count = dependencies.size();
 				if (dependencies.size() == 1) { application = bytes_of(dependencies[0]); }
 			});
 			while (!store.inventory_step().ready()) {}
 			loop.release();
+			check(restores == 1, "the newer build restores the checkpoint once: " + std::to_string(restores));
 			// A fixed configuration without an application format writes version 1 (checkpoint_format.h).
-			check(bundle.substr(0, 8) == "RFTBCKP1" && !closed.empty() && application == "a\n", "the newer build restores this build's RFTBCKP1 checkpoint: " + bundle.substr(0, 8));
+			check(bundle.substr(0, 8) == "RFTBCKP1", "the restored bundle is this build's RFTBCKP1: " + bundle.substr(0, 8));
+			// Its checkpoint covers every batch, so the Worker's close records no closed hard state.
+			check(closed.empty(), "the record carries no closed hard state: " + std::to_string(closed.size()) + " bytes");
+			check(dependency_count == 1, "the checkpoint has one dependency, its application: " + std::to_string(dependency_count));
+			check(application == "a\n", "the application image is the applied command: '" + application + "'");
 			bundle[7] = '4';
 			auto id = store.reserve_replacement(1 << 20, 1 << 20);
 			check(id.has_value(), "the newer build reserves a replacement");

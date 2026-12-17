@@ -34,6 +34,7 @@ struct TransferEnvelope {
 	SnapshotKey key{};
 };
 struct TransferFrame { TransferKind kind; TransferEnvelope envelope; std::string_view body; };
+inline constexpr kronuz::journal::Format transfer_format{"RFTXFR", 2, 1, 1};
 inline constexpr std::size_t transfer_header_bytes = 128, maximum_transfer_bytes = transfer_header_bytes + 24 + 65536;
 
 inline std::string encode_transfer(TransferKind kind, const TransferEnvelope& envelope, std::string_view body) {
@@ -51,8 +52,10 @@ inline std::string encode_transfer(TransferKind kind, const TransferEnvelope& en
 	kronuz::journal::put64(bytes, envelope.key.boundary.index); kronuz::journal::put64(bytes, envelope.key.boundary.term);
 	bytes.append(body); return bytes;
 }
+// Another RFTXFR version is Corruption naming it, as its first 8 bytes arrive (frame_length).
 inline TransferFrame decode_transfer(std::string_view bytes) {
 	using namespace kronuz::journal;
+	received("transfer frame", [&] { return judge(transfer_format, bytes); });
 	if (bytes.size() < transfer_header_bytes || bytes.size() > maximum_transfer_bytes || bytes.substr(0, 8) != "RFTXFR01") { throw Corruption("invalid snapshot transfer frame"); }
 	bytes.remove_prefix(8); auto length = get32(bytes);
 	if (length != bytes.size() + 12 || bytes.substr(1, 3) != std::string_view("\0\0\0", 3)) { throw Corruption("invalid snapshot transfer length or reserved fields"); }

@@ -717,6 +717,28 @@ void boot_both_refused() {
 	assert(s.established == 1 && s.refused == 0 && s.boot_refused == 2);
 	k.stop();
 }
+// The floors never rise and no hello offers a wire version this build lacks (hello.md, "The floor
+// never rises"): Links refuses such options at construction.
+void version_floor() {
+	Loop loop;
+	Host one(1, loop);
+	auto refused = [&](auto edit) {
+		LinkOptions options;
+		edit(options);
+		try {
+			one.open({}, options);
+		} catch (const std::invalid_argument &error) {
+			return std::string_view(error.what()) == "links: a version range past this build's floors or wire_version";
+		}
+		return false;
+	};
+	const bool wire_min = refused([](LinkOptions &o) { o.wire_min = o.wire_max = wire_floor + 1; });
+	const bool rpc_min = refused([](LinkOptions &o) { o.rpc_min = o.rpc_max = rpc_floor + 1; });
+	const bool wire_max = refused([](LinkOptions &o) { o.wire_max = wire_version + 1; });
+	std::printf("version_floor: wire_min %u, rpc_min %u and wire_max %u refused at construction: %d %d %d\n", wire_floor + 1,
+				rpc_floor + 1, wire_version + 1, wire_min, rpc_min, wire_max);
+	assert(wire_min && rpc_min && wire_max && !one.links);  // every other case opens at the defaults
+}
 struct Case {
 	const char *name;
 	void (*run)();
@@ -726,7 +748,7 @@ constexpr Case cases[] = {{"dial", dial},	  {"simultaneous", simultaneous},	  {"
 						  {"flood", flood}, {"churn", churn},
 						  {"resolver_outlives", resolver_outlives}, {"boot_lapsed", boot_lapsed},
 						  {"boot_kept", boot_kept}, {"boot_crossed", boot_crossed},
-						  {"boot_both_refused", boot_both_refused}};
+						  {"boot_both_refused", boot_both_refused}, {"version_floor", version_floor}};
 } // namespace
 
 int main(int argc, char **argv) {

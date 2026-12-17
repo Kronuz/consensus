@@ -231,7 +231,9 @@ public:
 					if (!selected.closed.empty()) { recovery.supersede(selected.sequence, decode_closed_hard(selected.closed, configuration_)); }
 					restore_application(dependencies[0]); // Build unpublished application state.
 				};
-			auto frontier = store_.recover(replay, restore);
+			// A closed group's hard state is judged before the shared Host reopens it (hello.md, Stored versions).
+			auto admit = [&](const kronuz::journal::Frontier& at) { if (!at.closed.empty()) { (void)decode_closed_hard(at.closed, configuration_); } };
+			auto frontier = store_.recover(replay, restore, admit);
 			if (bare(frontier) && frontier.sequence == 0 && frontier.closed.empty()) {
 				// Generic bootstrap is already durable; typed initialization may
 				// have been queued when the previous process exited.

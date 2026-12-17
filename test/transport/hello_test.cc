@@ -9,6 +9,8 @@
 //             peer speaking 1-2 at version 1, Link::wire on both ends; a host whose frame cannot
 //             carry its own rpc_bytes is refused at construction
 //   consensus_transport_hello_test <fixture dir> case
+// Its hosts offer wire versions this build lacks, as a newer peer would (links.h refuses that otherwise).
+#define CONSENSUS_SPOOF_VERSIONS
 #include "rpc_hosts.h"
 #include "consensus/core.h"
 #include <deque>

@@ -181,6 +181,12 @@ inline std::string encode_membership(const Membership& m, std::uint32_t version 
 	for (auto rest = version; rest >= 10; rest /= 10) { ++digits; }
 	throw kronuz::journal::Unsupported({"RFTM", digits, 1, membership_version}, static_cast<std::uint32_t>(version));
 }
+// A received frame is refused whole (docs/mechanisms/hello.md, Received versions): a version this
+// build does not read, in the frame or a record it carries, is Corruption naming it.
+template <class Decode> auto received(std::string_view what, Decode decode) -> decltype(decode()) {
+	try { return decode(); }
+	catch (const kronuz::journal::Unsupported& error) { throw kronuz::journal::Corruption(std::string(what) + ": " + error.what()); }
+}
 // Structural: bounded by the ceilings; the core checks a membership against the limits in force.
 // kronuz::journal::Unsupported for another RFTM version, judged before anything else is read.
 inline Membership decode_membership(std::string_view bytes) {

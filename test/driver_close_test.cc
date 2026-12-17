@@ -1727,6 +1727,55 @@ void lazy_batch_one() {
 	check(call->done && !call->error && call->value && call->value->index == 2, "the first proposal places at 2: " + what(call->error));
 }
 
+// The host's files under `dir`, each path's bytes.
+std::map<std::string, std::string> files_of(fl::filesystem& disk, const std::string& dir = "host") {
+	std::map<std::string, std::string> files;
+	for (const auto& name : disk.list(dir)) {
+		const auto path = dir + "/" + name;
+		try { files[path] = std::string(disk.view(path)); }
+		catch (const std::exception&) { files.merge(files_of(disk, path)); }
+	}
+	return files;
+}
+
+// R2 item 6 on the shared Host (hello.md, "Stored versions"): a group the table holds closed over a
+// hard state this build does not read, RFTHARD3, is refused by name before recovery reopens it. The
+// host's files are byte-identical after the refusal, and the table holds the group closed, also
+// after another group's close commits the table and the process restarts.
+void closed_unknown_hard() {
+	CreatedGroup created;
+	constexpr GroupId g = CreatedGroup::g, other = 143;
+	{
+		Loop loop(created.disk);
+		created.create(loop);
+		std::exception_ptr error;
+		check(loop.close(g, error) && !error, "closes: " + what(error));
+		created.closed(loop, created.term, "the created group");
+		// A newer build's close of the same group: its record over RFTHARD3, written through the journal.
+		j::Store store(*loop.host, g, admission);
+		store.recover([](auto, auto) {}, [](const auto&, auto&, auto) {});
+		loop.release();
+		auto hard = encode_closed_hard(HardState{created.term, 1, 0}, options({1}).configuration); hard[7] = '3';
+		store.close(hard);
+		loop.release();
+		check(loop.host->status(g) == j::GroupStatus::closed, "the newer build's close is in the table");
+	}
+	{
+		Loop loop(created.disk);
+		const auto before = files_of(created.disk);
+		std::exception_ptr error;
+		loop.recover(g, error, options({1}));
+		check(what(error) == "unsupported RFTHARD3: this build reads RFTHARD2 through RFTHARD2", "the recover refuses RFTHARD3 by name: " + what(error));
+		check(files_of(created.disk) == before, "the host's files are byte-identical after the refusal");
+		check(loop.host->status(g) == j::GroupStatus::closed, "the table holds the group closed after the refusal");
+		loop.lone(other);
+		check(loop.close(other, error) && !error && loop.host->status(other) == j::GroupStatus::closed, "another group's close commits the table: " + what(error));
+		check(loop.host->status(g) == j::GroupStatus::closed, "the table holds the group closed after that commit");
+	}
+	Loop restarted(created.disk);
+	check(restarted.host->status(g) == j::GroupStatus::closed, "after a restart the table holds the group closed");
+}
+
 const std::map<std::string, void (*)()> cases{
 	{"lazy_batch_one", &lazy_batch_one},
 	{"lazy_close", &lazy_close},
@@ -1762,6 +1811,7 @@ const std::map<std::string, void (*)()> cases{
 	{"failed_close", &failed_close},
 	{"second_driver", &second_driver},
 	{"entry_throw", &entry_throw},
+	{"closed_unknown_hard", &closed_unknown_hard},
 };
 
 }  // namespace

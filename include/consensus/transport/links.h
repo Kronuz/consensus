@@ -74,6 +74,11 @@ class Links {
 		  options_(std::move(options)), state_(std::make_shared<Shared>()) {
 		if (!options_.handshakes || !options_.handshakes_per_source)
 			throw std::invalid_argument("links: handshakes");
+#ifndef CONSENSUS_SPOOF_VERSIONS  // a test build may offer versions this build lacks, as a newer peer
+		// The floors never rise within the major, and no hello offers a wire version this build lacks.
+		if (options_.wire_min > wire_floor || options_.rpc_min > rpc_floor || options_.wire_max > wire_version)
+			throw std::invalid_argument("links: a version range past this build's floors or wire_version");
+#endif
 		if (tls_)
 			cache_certificates(*tls_);  // before any loop handshakes with it: a host's loops share it
 		for (auto &[node, address] : addresses)

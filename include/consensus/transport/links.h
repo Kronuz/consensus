@@ -6,6 +6,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <atomic>
+#include <exception>
 #include <map>
 #include <tuple>
 
@@ -342,13 +343,21 @@ class Links {
 				throw std::runtime_error("links: stopping");
 			late_deadline deadline(loop_, options_.connection.handshake);
 			auto link = std::make_shared<Link>(Link{peer, remote.lane, connection, hello(remote.lane), remote, false, 0});
+			std::exception_ptr disjoint;
 			try {
 				check_node_hello(remote, link->local, peer, false);
 			} catch (const WireVersionRefused &) {
-				// Wire ranges that share none: one refusing reply, so the dialer names it too.
+				disjoint = std::current_exception();
+			}
+			if (disjoint) {
+				// Wire ranges that share none: one refusing reply, so the dialer names it too. A failed
+				// reply changes nothing here: this end raises the refusal either way.
 				link->local.refused = true;
-				co_await connection->write_hello(link->local, deadline.token());
-				throw;
+				try {
+					co_await connection->write_hello(link->local, deadline.token());
+				} catch (...) {
+				}
+				std::rethrow_exception(disjoint);
 			}
 			std::uint32_t reason = 0;
 			if (options_.check_boot)

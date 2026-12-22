@@ -131,7 +131,7 @@ secret and names the node before the issuer verifies the CSR (P-256 only, as abo
 secret costs no verification; it signs once per key and node within a retry window (10 minutes, in memory), so two joins
 with the same key at once, and a retry, get one certificate. The certificate names the node under
 the CA policy's prefix (`URI:<prefix><node>`), then the DNS names and IP addresses its optional
-`SubjectAltNames` gives (none by default), CA:FALSE, server and client auth, SHA-256, a year by
+`SubjectAltNames` gives (none by default; each a host name or an IP address, [founding.md](founding.md), Names), CA:FALSE, server and client auth, SHA-256, a year by
 default. A cluster with no member to join through is founded ([founding.md](founding.md)).
 
 `save_join_key(io, key)` and `Joined::save(io)` write through `publish(io, files)` and the identity directory's completion

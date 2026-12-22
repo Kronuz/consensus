@@ -194,6 +194,54 @@ const Identity cluster = [] {
 }();
 constexpr auto ten_years = std::chrono::seconds(10L * 365 * 24 * 3600);
 
+// The longest host names a leaf takes: a 63-character label, and 253 characters in all.
+const std::string label63(63, 'a'), name253 = label63 + "." + label63 + "." + label63 + "." + std::string(61, 'b');
+// Host names a leaf refuses: empty labels, a '-' at a label's end, a label of 64 or 69, 254 in all.
+const std::vector<std::string> bad_hosts{".",
+										 "-",
+										 "a..b",
+										 ".a",
+										 "a.",
+										 "-a.example",
+										 "a-.example",
+										 std::string(64, 'a'),
+										 std::string(69, 'a'),
+										 name253 + "b",
+										 "",
+										 "a,DNS:b",
+										 "a b",
+										 "a_b"};
+// Node prefixes a leaf refuses as its URI's start: empty, a space, a tab, a NUL, non-ASCII.
+const std::vector<std::string> bad_prefixes{"", "spiffe://x/node /", "spiffe://x/\tnode/", std::string("spiffe://x/\0/node/", 18),
+											"spiffe://x/\xc3\xa9/node/"};
+
+// `text` with each byte outside printable ASCII as \xNN.
+std::string printable(const std::string &text) {
+	std::string out;
+	for (const char c : text) {
+		char hex[5];
+		std::snprintf(hex, sizeof hex, "\\x%02x", static_cast<unsigned char>(c));
+		out += c >= ' ' && c < 0x7f ? std::string(1, c) : std::string(hex);
+	}
+	return out;
+}
+
+// Each of `inputs` that `make` takes without std::invalid_argument, quoted; empty when it refuses all.
+template <class F> std::string taken(const std::vector<std::string> &inputs, F make) {
+	std::string out;
+	for (const auto &input : inputs) {
+		try {
+			make(input);
+			out += " \"" + printable(input) + "\"";
+		} catch (const std::invalid_argument &) {
+		} catch (const std::exception &e) {
+			out += " \"" + printable(input) + "\" (" + e.what() + ")";
+		}
+	}
+	return out;
+}
+std::string took(const std::string &inputs) { return inputs.empty() ? std::string() : "; took" + inputs; }
+
 void prefix() {
 	check(identity_hex(cluster) == "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "identity_hex: 32 lowercase digits, byte by byte");
 	check(node_prefix(cluster, "xapiand") == "spiffe://a0a1a2a3a4a5a6a7a8a9aaabacadaeaf/xapiand/node/",
@@ -229,6 +277,12 @@ void ca() {
 	const auto short_back = seconds(not_after(short_ca.certificate.get()) - not_before(short_ca.certificate.get()));
 	check(short_back == 1200 + 100, "found_ca: a 20-minute CA starts L/12 = 100 s back");
 	check(throws_invalid([] { found_ca(cluster, "x", std::chrono::seconds(0)); }), "found_ca: refuses a validity that is not positive");
+	const std::string name31(31, 'n');
+	auto longest = found_ca(cluster, name31, std::chrono::hours(1));
+	check(common_name(longest.certificate.get()) == name31 + " " + identity_hex(cluster), "found_ca: a 31-character name, its CN 64 characters");
+	const auto names = taken({"", std::string(32, 'n'), "Xapiand\ncluster", std::string("a\0b", 3), "caf\xc3\xa9", "\x7f"},
+							 [](const std::string &name) { found_ca(cluster, name, std::chrono::hours(1)); });
+	check(names.empty(), "found_ca: refuses an empty name, one of 32, a control, a NUL, non-ASCII" + took(names));
 }
 
 void node() {
@@ -272,6 +326,15 @@ void node() {
 									   SubjectAltNames{{}, {std::string("127.0.0.1\0", 10)}}})
 		refused &= throws_invalid([&] { found_node(ca, founded.key.get(), prefix, 1, bad, not_after(ca)); });
 	check(refused, "found_node: refuses an empty or non-DNS name, a malformed IP address, one with a NUL");
+	const auto hosts = taken(bad_hosts, [&](const std::string &name) { found_node(ca, founded.key.get(), prefix, 1, {{name}, {}}, not_after(ca)); });
+	check(hosts.empty(), "found_node: refuses each malformed host name" + took(hosts));
+	const auto prefixes = taken(bad_prefixes, [&](const std::string &p) { found_node(ca, founded.key.get(), p, 1, {}, not_after(ca)); });
+	check(prefixes.empty(), "found_node: refuses a prefix that is not URI text" + took(prefixes));
+	const auto longest = found_node(ca, founded.key.get(), prefix, 2, {{label63 + ".example", name253, "a-b.0.example"}, {}}, not_after(ca));
+	auto longest_leaf = certificate_of_pem(longest.certificate);
+	check(longest_leaf && alt_names_of(longest_leaf.get()) ==
+							  std::vector<std::string>{"URI:" + prefix + "2", "DNS:" + label63 + ".example", "DNS:" + name253, "DNS:a-b.0.example"},
+		  "found_node: takes a 63-character label and a 253-character name, each as given");
 
 	// Saved as a joiner's identity, through an IO bound to the directory, and loaded as a Peer.
 	const std::filesystem::path dir = "founding-test";
@@ -333,6 +396,17 @@ void issuer() {
 	check(throws_invalid([&] { Issuer(ca, founded.key.get(), prefix, assign, std::chrono::hours(1), std::chrono::minutes(1), {{"a,b"}, {}}); }) &&
 			  throws_invalid([&] { Issuer(ca, founded.key.get(), prefix, assign, std::chrono::hours(1), std::chrono::minutes(1), {{}, {"1.2.3"}}); }),
 		  "Issuer: refuses a bad DNS name and a bad IP address at construction");
+	const auto issuer_of = [&](const std::string &p, const SubjectAltNames &n) {
+		return Issuer(ca, founded.key.get(), p, assign, std::chrono::hours(1), std::chrono::minutes(1), n);
+	};
+	const auto hosts = taken(bad_hosts, [&](const std::string &name) { issuer_of(prefix, {{name}, {}}); });
+	check(hosts.empty(), "Issuer: refuses each malformed host name at construction" + took(hosts));
+	const auto prefixes = taken(bad_prefixes, [&](const std::string &p) { issuer_of(p, {}); });
+	check(prefixes.empty(), "Issuer: refuses a prefix that is not URI text at construction" + took(prefixes));
+	auto longest = issuer_of(prefix, {{name253, label63}, {}});
+	auto longest_leaf = jd::certificate_of(run(longest.issue(request)).certificate);
+	check(longest_leaf && alt_names_of(longest_leaf.get()) == std::vector<std::string>{"URI:" + prefix + "3", "DNS:" + name253, "DNS:" + label63},
+		  "Issuer: takes a 253-character name and a 63-character label, each as given");
 }
 
 void published() {

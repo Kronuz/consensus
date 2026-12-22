@@ -17,6 +17,7 @@
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
 #include <span>
+#include <string_view>
 #include <system_error>
 #include <task_asio.hh>
 #include <vector>
@@ -683,16 +684,33 @@ struct SubjectAltNames {
 };
 
 namespace join_detail {
-// `names` checked: each DNS name of letters, digits, '-' and '.', each IP address one OpenSSL reads.
+// Whether `name` is a host name in RFC 1123's preferred syntax: labels of 1-63 letters, digits and
+// '-', neither first nor last a '-', joined by single dots, 253 characters in all, no final dot.
+inline bool host_name(std::string_view name) {
+	const auto ldh = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'; };
+	if (name.empty() || name.size() > 253)
+		return false;
+	for (std::size_t start = 0;;) {
+		const auto end = std::min(name.find('.', start), name.size());
+		const auto label = name.substr(start, end - start);
+		if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' || !std::all_of(label.begin(), label.end(), ldh))
+			return false;
+		if (end == name.size())
+			return true;
+		start = end + 1;
+	}
+}
+// Whether `text` can begin a URI SAN: printable ASCII with no space, as an IA5String holds a URI.
+inline bool uri_text(std::string_view text) {
+	return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c > ' ' && c < 0x7f; });
+}
+// `names` checked: each DNS name a host name, each IP address one OpenSSL reads.
 struct LeafNames {
 	std::vector<std::string> dns, ip;
 };
 inline LeafNames leaf_names(const SubjectAltNames &names) {
-	const auto dns_char = [](char c) {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
-	};
 	for (const auto &name : names.dns)
-		if (name.empty() || !std::all_of(name.begin(), name.end(), dns_char))
+		if (!host_name(name))
 			throw std::invalid_argument("issuer: DNS name \"" + name + "\"");
 	for (const auto &address : names.ip) {
 		ASN1_OCTET_STRING *octets = address.find('\0') == std::string::npos ? a2i_IPADDRESS(address.c_str()) : nullptr;
@@ -773,13 +791,13 @@ class Issuer {
 	using Assign = std::function<task::task<Assignment>(const JoinRequest &)>;
 	// `prefix` is the CA policy's (ClusterCa::prefix()); a certificate starts min(1 h, valid / 12)
 	// before issue, so one of seconds is born before its renewal point, and names `names` after its
-	// URI. Throws std::invalid_argument when the key is not the CA's, the prefix is empty, the hook
-	// is missing, or a name is no DNS name or IP address.
+	// URI. Throws std::invalid_argument when the key is not the CA's, the prefix is empty or not URI
+	// text (printable ASCII, no space), the hook is missing, or a name is no host name or IP address.
 	Issuer(X509 *ca, EVP_PKEY *ca_key, std::string prefix, Assign assign, std::chrono::seconds valid = std::chrono::hours(24 * 365),
 		   std::chrono::seconds retry = std::chrono::minutes(10), const SubjectAltNames &names = {})
 		: ca_(X509_dup(ca)), prefix_(std::move(prefix)), assign_(std::move(assign)), names_(join_detail::leaf_names(names)), valid_(valid),
 		  retry_(retry) {
-		if (!ca_ || !ca_key || X509_check_private_key(ca_.get(), ca_key) != 1 || prefix_.empty() || !assign_)
+		if (!ca_ || !ca_key || X509_check_private_key(ca_.get(), ca_key) != 1 || !join_detail::uri_text(prefix_) || !assign_)
 			throw std::invalid_argument("issuer: CA key, prefix or assign hook");
 		EVP_PKEY_up_ref(ca_key);
 		key_.reset(ca_key);

@@ -100,6 +100,16 @@ mutant_commit.MUTANTS = {
     # consensus-founding A1 (founding_test): found_node's leaf lives a year, not to the notAfter it is given
     "founded-leaf-a-year": (T + "founding.h", "key.get(), leaf_names, now, end).get());",
                             "key.get(), leaf_names, now, now + 365L * 24 * 3600).get());"),
+    # consensus-founding F1 (founding_test): a DNS name checked by its characters alone, not label by label
+    "dns-characters-only": (T + "admission_join.h", "\t\tif (!host_name(name))\n",
+                            '\t\tif (name.empty() || name.find_first_not_of('
+                            '"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") != std::string::npos)\n'),
+    # consensus-founding F1 sweep (founding_test): a leaf's URI prefix taken as any nonempty text
+    "prefix-any-text": (T + "admission_join.h",
+                        "return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c > ' ' && c < 0x7f; });",
+                        "return !text.empty();"),
+    # consensus-founding F1 sweep (founding_test): found_ca's common name unchecked
+    "ca-name-unchecked": (T + "founding.h", "\tif (!ca_name(common_name))\n", "\tif (false)\n"),
 }
 
 if __name__ == "__main__":

@@ -6,6 +6,18 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-22
+
+### Added
+
+- Founding, `include/consensus/transport/founding.h`: a cluster of one made where no member exists to join through. `fresh_identity()` (16 random bytes, never the zero id), `identity_hex(id)`, `node_prefix(cluster, application)` (`spiffe://<32 hex digits>/<application>/node/`, the `Issuer`'s and `ClusterCa`'s prefix), `found_ca(cluster, common_name, valid)` (a self-signed P-256 CA named `<common_name> <cluster hex>`, backdated min(1 h, `valid` / 12)), `found_node(ca, ca_key, prefix, node, names, until)` (node `node`'s fresh key and the leaf the `Issuer` would sign, valid to `until`; given `not_after(ca)` it ends with its CA), `not_after(certificate)`, `certificate_pem`, `key_pem`. Xapiand's `make_ca` and the `Issuer`'s node 1 leaf match `found_ca` and `found_node` field for field ([docs/mechanisms/founding.md](docs/mechanisms/founding.md); `consensus_transport_founding`; mutants `alt-names-uri-only`, `founded-leaf-a-year`).
+- `IdentityFile` and `publish(io, files)` are public in `kronuz::consensus::transport`: each file written crash-whole through an IO bound to its directory, as `Joined::save` writes. `join_detail::IdentityFile` and `join_detail::publish` name the same type and function.
+- `Issuer` takes an optional `SubjectAltNames{dns, ip}` after `retry`: its leaves name those DNS names and IP addresses after their URI, in order; without them the subjectAltName extension is byte for byte the URI-only one it made.
+
+### Changed
+
+- Every name signed into a certificate is checked before signing, and a malformed one throws `std::invalid_argument` from `found_ca`, `found_node` and the `Issuer`'s constructor: a DNS name is a host name in RFC 1123's preferred syntax (labels of 1-63 letters, digits and `-`, none starting or ending with `-`, no empty label or final dot, 253 characters in all), an IP address one `a2i_IPADDRESS` reads, the node prefix printable ASCII with no space (the `Issuer` refused only an empty one), and `found_ca`'s common name 1-31 printable ASCII characters ([docs/mechanisms/founding.md](docs/mechanisms/founding.md), Names; `founding_test`; mutants `dns-characters-only`, `prefix-any-text`, `ca-name-unchecked`).
+
 ## 2026-12-17
 
 ### Changed

@@ -1,5 +1,6 @@
 #pragma once
 #include "admission_join.h"
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <openssl/rand.h>
@@ -70,10 +71,19 @@ struct FoundedCa {
 	join_detail::Key key;
 };
 
+// Whether `common_name` can name a CA: 1-31 printable ASCII characters, so the CN, with a space
+// and 32 hex digits, fits X.520's 64 and reads as given.
+inline bool ca_name(std::string_view common_name) {
+	return !common_name.empty() && common_name.size() <= 31 &&
+		   std::all_of(common_name.begin(), common_name.end(), [](char c) { return c >= ' ' && c < 0x7f; });
+}
+
 // A self-signed P-256 CA named `<common_name> <cluster as hex>`, valid for `valid` from
 // min(1 h, valid / 12) before now: CA:TRUE and keyCertSign, cRLSign, both critical, and a subject
-// key id. Throws std::invalid_argument when `valid` is not positive.
+// key id. Throws std::invalid_argument when `common_name` is not ca_name's or `valid` is not positive.
 inline FoundedCa found_ca(const kronuz::consensus::Identity &cluster, std::string_view common_name, std::chrono::seconds valid) {
+	if (!ca_name(common_name))
+		throw std::invalid_argument("founding: the CA's common name \"" + std::string(common_name) + "\"");
 	if (valid.count() <= 0)
 		throw std::invalid_argument("founding: the CA's validity");
 	FoundedCa ca{join_detail::Certificate(X509_new()), join_detail::Key(EVP_EC_gen("P-256"))};
@@ -107,13 +117,14 @@ inline FoundedCa found_ca(const kronuz::consensus::Identity &cluster, std::strin
 
 // Node `node`'s fresh P-256 key and its certificate, which `ca` signs as the Issuer signs a join's,
 // naming `prefix<node>` and then `names`, valid until `until` (not_after(ca) for a leaf that
-// expires with its CA) from min(1 h, its life / 12) before now; with `ca`'s certificate, as PEM.
-// Throws std::invalid_argument when the key is not the CA's, the prefix is empty, the node is 0,
-// a name is no DNS name or IP address, or `until` is not after now.
+// expires with its CA; a later `until` outlives the chain) from min(1 h, its life / 12) before
+// now; with `ca`'s certificate, as PEM. Throws std::invalid_argument when the key is not the CA's,
+// the prefix is empty or not URI text (printable ASCII, no space), the node is 0, a name is no
+// host name or IP address, or `until` is not after now.
 inline Joined found_node(X509 *ca, EVP_PKEY *ca_key, std::string_view prefix, kronuz::consensus::NodeId node,
 						 const SubjectAltNames &names, std::chrono::system_clock::time_point until) {
 	const auto now = std::time(nullptr), end = std::chrono::system_clock::to_time_t(until);
-	if (!ca || !ca_key || X509_check_private_key(ca, ca_key) != 1 || prefix.empty() || !node || end <= now)
+	if (!ca || !ca_key || X509_check_private_key(ca, ca_key) != 1 || !join_detail::uri_text(prefix) || !node || end <= now)
 		throw std::invalid_argument("founding: CA key, prefix, node or validity");
 	const auto leaf_names = join_detail::leaf_names(names);
 	Joined joined{node, fresh_join_key(), {}, certificate_pem(ca)};

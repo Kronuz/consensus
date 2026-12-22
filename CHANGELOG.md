@@ -14,6 +14,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 - `IdentityFile` and `publish(io, files)` are public in `kronuz::consensus::transport`: each file written crash-whole through an IO bound to its directory, as `Joined::save` writes. `join_detail::IdentityFile` and `join_detail::publish` name the same type and function.
 - `Issuer` takes an optional `SubjectAltNames{dns, ip}` after `retry`: its leaves name those DNS names and IP addresses after their URI, in order; without them the subjectAltName extension is byte for byte the URI-only one it made.
 
+### Fixed
+
+- `publish` refuses an empty list (it crashed on `files.front()`), a null, empty, `.`, `..` or slash-bearing name, and a name given twice by `std::system_error` (EINVAL) before it writes anything, as its contract says; a bad name had thrown `std::invalid_argument` from the IO after earlier files were staged (`founding_test`; mutant `publish-unchecked`).
+
 ### Changed
 
 - Every name signed into a certificate is checked before signing, and a malformed one throws `std::invalid_argument` from `found_ca`, `found_node` and the `Issuer`'s constructor: a DNS name is a host name in RFC 1123's preferred syntax (labels of 1-63 letters, digits and `-`, none starting or ending with `-`, no empty label or final dot, 253 characters in all), an IP address one `a2i_IPADDRESS` reads, the node prefix printable ASCII with no space (the `Issuer` refused only an empty one), and `found_ca`'s common name 1-31 printable ASCII characters ([docs/mechanisms/founding.md](docs/mechanisms/founding.md), Names; `founding_test`; mutants `dns-characters-only`, `prefix-any-text`, `ca-name-unchecked`).

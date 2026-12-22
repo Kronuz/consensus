@@ -110,6 +110,8 @@ mutant_commit.MUTANTS = {
                         "return !text.empty();"),
     # consensus-founding F1 sweep (founding_test): found_ca's common name unchecked
     "ca-name-unchecked": (T + "founding.h", "\tif (!ca_name(common_name))\n", "\tif (false)\n"),
+    # hunt-publish-empty-list A1 (founding_test): publish checks neither the list nor its names
+    "publish-unchecked": (T + "admission_join.h", "\tcheck_names(files);\n", ""),
 }
 
 if __name__ == "__main__":

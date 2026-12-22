@@ -427,6 +427,35 @@ void published() {
 	std::filesystem::remove_all(dir);
 }
 
+// publish refuses a list or name it cannot write by std::system_error, and writes nothing.
+void publish_refuses() {
+	const std::filesystem::path dir = "founding-publish-refused";
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	kronuz::journal::PosixIO io(dir, {kronuz::journal::FlushMode::full});
+	const auto untouched = [&] { return std::filesystem::is_empty(dir); };
+	const auto refused = [&](std::span<const IdentityFile> files) {
+		try {
+			publish(io, files);
+		} catch (const std::system_error &) {
+			return untouched();
+		} catch (...) {
+		}
+		return false;
+	};
+	check(refused({}), "publish: an empty list is a std::system_error and writes nothing");
+	for (const char *name : {"", ".", "..", "a/b", "/x", "../x", "x/", "\0y"}) {
+		const IdentityFile files[] = {{"ok", "fine", false}, {name, "bad", false}};
+		const IdentityFile first[] = {{name, "bad", false}};
+		check(refused(first) && refused(files), std::string("publish: the name \"") + name + "\" is a std::system_error and writes nothing");
+	}
+	const IdentityFile null_name[] = {{"ok", "fine", false}, {nullptr, "bad", false}};
+	check(refused(null_name), "publish: a null name is a std::system_error and writes nothing");
+	const IdentityFile twice[] = {{"a", "1", false}, {"b", "2", false}, {"a", "3", false}};
+	check(refused(twice), "publish: a name twice is a std::system_error and writes nothing");
+	std::filesystem::remove_all(dir);
+}
+
 // Xapiand's founding (identity.cc found_cluster) made by these calls: the CA and node 1's leaf,
 // each the same as Xapiand's own CA and the Issuer's leaf in all but key, serial and signature.
 void xapiand() {
@@ -456,6 +485,7 @@ int main() {
 	node();
 	issuer();
 	published();
+	publish_refuses();
 	xapiand();
 	std::printf("%s\n", ok ? "founding: all passed" : "FAIL: founding");
 	return ok ? 0 : 1;

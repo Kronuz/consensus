@@ -8,6 +8,7 @@
 #include <asio/write.hpp>
 #include <cerrno>
 #include <completion/io.h>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <journal/codec.h>
@@ -409,6 +410,21 @@ template <class Step> decltype(auto) naming(const char *what, const char *name, 
 		throw std::system_error(e.code(), std::string("join: ") + what + " " + name);
 	}
 }
+// Refuses, before any write, a list that is empty or names a file twice, and a name that is null,
+// empty, `.`, `..`, or holds a slash or NUL: EINVAL, as std::system_error.
+inline void check_names(std::span<const IdentityFile> files) {
+	const auto refuse = [](const std::string &what) { throw std::system_error(EINVAL, std::generic_category(), "join: " + what); };
+	if (files.empty())
+		refuse("no files to publish");
+	for (std::size_t i = 0; i < files.size(); ++i) {
+		const char *name = files[i].name;
+		if (!name || !*name || !std::strcmp(name, ".") || !std::strcmp(name, "..") || std::strchr(name, '/'))
+			refuse(std::string("bad file name \"") + (name ? name : "(null)") + "\"");
+		for (std::size_t j = 0; j < i; ++j)
+			if (!std::strcmp(files[j].name, name))
+				refuse(std::string("file named twice ") + name);
+	}
+}
 inline std::string staged_name(const char *name) { return std::string(name) + ".new"; }
 // Writes `file` whole to `<name>.new` through `io`, unsynced, over a failed save's leftover. A
 // secret file is refused before its first byte when `io` creates files others can read.
@@ -435,10 +451,12 @@ inline std::unique_ptr<kronuz::journal::File> stage(kronuz::journal::IO &io, con
 // Publishes `files` in `io`'s directory with `io`'s syncs, each crash-whole: every file is staged
 // and synced, each renamed over its name, the last after a directory sync makes the others'
 // renames durable, and a directory sync makes the last's. A crash leaves each file old or new,
-// never a part, and the last new only with the others new. A failure removes the staged files and
+// never a part, and the last new only with the others new. An empty list, or a name that is null, empty, `.`, `..`, with a slash or
+// repeated, throws std::system_error (EINVAL) before any write. A failure removes the staged files and
 // throws std::system_error naming the file.
 inline void publish(kronuz::journal::IO &io, std::span<const IdentityFile> files) {
 	using namespace join_detail;
+	check_names(files);
 	try {
 		std::vector<std::unique_ptr<kronuz::journal::File>> staged;
 		for (const auto &file : files)

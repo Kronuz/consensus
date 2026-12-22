@@ -1503,10 +1503,16 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 0);
 		}
 		{
+			Raw raw(io, certificates, 1);  // a later major's shorter hello, held open: refused by its magic, not at the deadline
+			co_await send(raw, listener, v2.substr(0, 100));
+			co_await refusal([&] { return reasons.count(later) == 3; });
+			CHECK(peers->stats().version_refused == 3 && peers->stats().rejected == 0);
+		}
+		{
 			Raw raw(io, certificates, 1);
 			co_await send(raw, listener, std::string(hello_size, 'x'));
 			co_await refusal([&] { return reasons.count("peer listener: peer hello: not DTHL0001") == 1; });
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 1);
+			CHECK(peers->stats().version_refused == 3 && peers->stats().rejected == 1);
 		}
 		{
 			Raw raw(io, certificates, 1);
@@ -1516,7 +1522,7 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 					   peers->occupancy().connections == 0;
 			});
 			CHECK(reasons.starts("peer task: ") == 0);
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 2);
+			CHECK(peers->stats().version_refused == 3 && peers->stats().rejected == 2);
 		}
 		{
 			// An admitted Control lane whose peer leaves is a drop: no reason, no refusal.
@@ -1528,7 +1534,7 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 			}
 			co_await refusal([&] { return peers->stats().dropped == 1 && peers->occupancy().connections == 0; });
 			CHECK(reasons.all.size() == size);
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 2);
+			CHECK(peers->stats().version_refused == 3 && peers->stats().rejected == 2);
 		}
 		{
 			// A handshake held open fills the limit of one; the next connection is refused at accept.
@@ -1539,7 +1545,7 @@ asio::awaitable<void> refused_hellos(asio::io_context &io, const Certificates &c
 			co_await over.async_connect(listener, asio::use_awaitable);
 			co_await refusal([&] { return reasons.starts("peer listener: 1 handshakes pending of 1, ") == 1; });
 			CHECK(reasons.count("peer listener: 1 handshakes pending of 1, 1 connections") == 1);
-			CHECK(peers->stats().version_refused == 2 && peers->stats().rejected == 3);
+			CHECK(peers->stats().version_refused == 3 && peers->stats().rejected == 3);
 			CHECK(peers->stats().version_refused + peers->stats().rejected == reasons.all.size());
 		}
 		peers->stop();
@@ -1591,6 +1597,11 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		reply += "!";
 		const auto before = peers->stats().version_refused;
 		CHECK(co_await eventually(io, [&] { return peers->stats().version_refused >= before + 3; }));
+		CHECK(peers->stats().rejected == 0);
+		// A later major's shorter reply is refused by its magic too, not as a closed connection.
+		reply.resize(100);
+		const auto longer = peers->stats().version_refused;
+		CHECK(co_await eventually(io, [&] { return peers->stats().version_refused >= longer + 3; }));
 		CHECK(peers->stats().rejected == 0);
 		reply.assign(hello_size, 'x');
 		CHECK(co_await eventually(io, [&] { return peers->stats().rejected >= 1; }));

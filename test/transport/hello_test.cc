@@ -221,6 +221,8 @@ bool version() {
 		two.post(0, [&] { two.transport->send(0, LinkLane::Control, FrameKind::control, {g, 2, 1}, 1, "vote"); });
 		return one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; }) >= 2;
 	}, 10s);
+	const auto newer_refused = two.loops[0]->at([&] { return two.transport->link_stats(0).version_refused; });
+	std::printf("version probe: the wire 2-2 end counted version_refused %llu\n", (unsigned long long)newer_refused);
 	const auto links = one.loops[0]->at([&] { return one.transport->link_stats(0).established; }) +
 					   two.loops[0]->at([&] { return two.transport->link_stats(0).established; });
 	one.stop();

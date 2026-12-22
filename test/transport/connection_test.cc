@@ -1131,6 +1131,36 @@ void shared_context() {
 	std::printf("shared_context: 32 rounds of two loops handshaking at once on one context\n");
 }
 
+// A later major's hello of 100 bytes, held open: read_hello judges its magic when 8 bytes arrive
+// and refuses it by name, not when 180 bytes or its deadline do.
+void short_later_major() {
+	Loop loop;
+	auto one = pins_of(1, "one"), two = pins_of(2, "two");
+	Pair p(loop, context("one"), context("two"));
+	auto [d, a] = p.handshake(one, 2, two);
+	assert(d.node == 2 && a.node == 1);
+	const std::string hello = "DTHL0004" + std::string(92, 'x');
+	loop.call([&] { assert(SSL_write(p.dialer->native_handle(), hello.data(), int(hello.size())) == int(hello.size())); });
+	auto read = [&]() -> task::task<int> {
+		late_deadline deadline(loop.ref(), 30s);
+		(void)co_await p.acceptor->read_hello(deadline.token());
+		co_return 0;
+	};
+	std::exception_ptr error;
+	const auto start = std::chrono::steady_clock::now();
+	loop.run(read(), &error);
+	const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+	std::string message;
+	try {
+		std::rethrow_exception(error);
+	} catch (const kronuz::journal::Unsupported &e) {
+		message = e.what();
+	}
+	std::printf("short_later_major: %lld ms: %s\n", (long long)took.count(), message.c_str());
+	assert(message.find("unsupported DTHL0004: this build reads DTHL0003 through DTHL0003") != std::string::npos);
+	assert(took < 5s);
+}
+
 struct Case {
 	const char *name;
 	void (*run)();
@@ -1141,7 +1171,7 @@ constexpr Case cases[] = {{"authenticate", authenticate}, {"wrong_node", wrong_n
 						  {"abort_truncates", abort_truncates}, {"peer_gone", peer_gone}, {"fd_reuse_reader", fd_reuse_reader},
 						  {"fd_reuse_writer", fd_reuse_writer}, {"slow_reader", slow_reader},
 						  {"busy_reader", busy_reader}, {"coarse_writer", coarse_writer}, {"nonreader", nonreader},
-						  {"shared_context", shared_context}};
+						  {"shared_context", shared_context}, {"short_later_major", short_later_major}};
 } // namespace
 
 int main(int argc, char **argv) {

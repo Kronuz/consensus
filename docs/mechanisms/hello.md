@@ -16,7 +16,7 @@ Little-endian, 180 bytes:
 | 0 | 8 | `DTHL0003` |
 | 8 | 8 | node |
 | 16 | 4 | lane: 1 Control, 2 Bulk |
-| 20 | 4 | flags: bit 0, the acceptor refuses the connection (a duplicate lane, or `reason`) |
+| 20 | 4 | flags: bit 0, the acceptor refuses the connection (a duplicate lane, wire ranges that share none, or `reason`) |
 | 24 | 16 | cluster |
 | 40 | 16 | connection id |
 | 56 | 16 | boot: this process's start, zero for none (M7) |
@@ -27,7 +27,8 @@ Little-endian, 180 bytes:
 | 100 | 80 | the node's `Limits`, u64 each: voters, command_bytes, log_bytes, log_entries, control_entries, rpc_bytes, rpc_entries, reads, uncommitted_entries, members |
 
 `DTHL0003` and its 180 bytes are permanent for the major. `read_hello` reads exactly 180 bytes,
-so no later hello can be longer, and the flag bits past bit 0 stay reserved and refused. Later
+and judges the magic once its 8 bytes arrive, so a later major's shorter hello is refused by name at
+once and no later hello can be longer, and the flag bits past bit 0 stay reserved and refused. Later
 handshake data goes in a frame after the hellos, sent only at a negotiated wire version that
 defines it.
 
@@ -58,8 +59,8 @@ counts each named refusal, at the dialer, the acceptor's read and its reply.
 Peers' hello, `DTHL0001` (120 bytes, `include/consensus/transport/hello.h`), follows the same rule
 through the same `judge_hello`: another version is `unsupported DTHL0002: this build reads DTHL0001
 through DTHL0001`, a 121-byte one `peer hello: 121 bytes, DTHL0001 is 120`. It has no flags or
-version ranges. Peers reads exactly 120 bytes, so a later major's longer hello is judged by its magic
-first and refused as that version.
+version ranges. Peers reads exactly 120 bytes and judges the magic once its 8 bytes arrive, so a later major's
+shorter or longer hello is refused as that version at once.
 
 Peers reports each refused hello or admission, at its listener and its dialer, through
 `PeerOptions::refused` as `<site>: <why>` and counts it once. The why is the decoder's message

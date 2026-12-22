@@ -8,6 +8,8 @@
 //             counts the refusal, and no frame crosses; a 1.0 host (the default, 1-1) links to a
 //             peer speaking 1-2 at version 1, Link::wire on both ends; a host whose frame cannot
 //             carry its own rpc_bytes is refused at construction
+//             a dialer's DTHL0004 hello of 100 bytes, held open, is refused at once by the acceptor,
+//             which counts one version_refused long before its handshake deadline
 //   consensus_transport_hello_test <fixture dir> case
 // Its hosts offer wire versions this build lacks, as a newer peer would (links.h refuses that otherwise).
 #define CONSENSUS_SPOOF_VERSIONS
@@ -222,6 +224,7 @@ bool version() {
 		return one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; }) >= 2 &&
 			   two.loops[0]->at([&] { return two.transport->link_stats(0).version_refused; }) >= 1;
 	}, 10s);
+	const auto older_refused = one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; });
 	const auto newer_refused = two.loops[0]->at([&] { return two.transport->link_stats(0).version_refused; });
 	const auto links = one.loops[0]->at([&] { return one.transport->link_stats(0).established; }) +
 					   two.loops[0]->at([&] { return two.transport->link_stats(0).established; });
@@ -271,10 +274,48 @@ bool version() {
 	const bool transfers = is_transfer(Received{{}, 2, true, "RFTXFR02"}) && is_transfer(Received{{}, 2, true, "RFTXFR01"}) &&
 						   !is_transfer(Received{{}, 2, true, "RFTXF"});
 	const bool ok = refused && newer_refused >= 1 && !links && !delivered && at_one && small && below_chunk && transfers;
-	std::printf("version: the wire 2-2 end named %llu refusals; hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
-				(unsigned long long)newer_refused, refused ? "yes" : "no", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
+	std::printf("version: the wire 2-2 end named %llu refusals; hellos refused by wire version on host 1: %llu%s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
+				(unsigned long long)newer_refused, (unsigned long long)older_refused, refused ? " (reached)" : " (not reached)", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
 				(unsigned long long)wire_refused, floor ? "yes" : "no", small ? "yes" : "no", rpc::frame_bytes,
 				below_chunk ? "yes" : "no", transfers ? "yes" : "no", ok ? "ok" : "FAILED");
+	return ok;
+}
+
+// A dialer's DTHL0004 hello, 100 bytes, held open: the acceptor judges its magic when the 8 bytes
+// arrive and refuses it by name, not when its 180 bytes or its 30 s deadline do.
+bool short_hello() {
+	Host one(1, 1);
+	HostTransportOptions slow;
+	slow.links.connection.handshake = 30s;
+	one.open({}, slow);
+	one.start();
+	asio::io_context io;
+	task::asio_scheduler scheduler{io.get_executor()};
+	tcp::socket socket(io);
+	socket.connect({asio::ip::address_v4::loopback(), one.port()});
+	auto tls = context("two");
+	std::map<NodeId, Fingerprint> pins{{1, pin_of("one")}, {2, pin_of("two")}};
+	NodePins mine(2, pins, tls->native_handle());
+	Connection dialer(task::scheduler_ref::of(scheduler), std::move(socket), tls, true);
+	bool done = false, sent = false;
+	task::spawn(task::scheduler_ref::of(scheduler), dialer.handshake(mine, 1, task::cancel_token{}),
+				[&](std::exception_ptr error, std::optional<NodeId> node) {
+					const std::string hello = "DTHL0004" + std::string(92, 'x');
+					sent = !error && node == 1u && SSL_write(dialer.native_handle(), hello.data(), int(hello.size())) == int(hello.size());
+					done = true;
+				});
+	for (auto stop = steady::now() + 5s; !done && steady::now() < stop;) {
+		io.restart();
+		io.run_for(5ms);
+	}
+	const auto start = steady::now();
+	std::uint64_t count = 0;
+	until([&] { return (count = one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; })) >= 1; }, 5s);
+	const auto took = ms_since(start);
+	one.stop();
+	const bool ok = sent && count == 1;
+	std::printf("short: a 100-byte DTHL0004 hello, held open, was refused by name after %llu ms (handshake deadline 30000): %llu refusals counted %s\n",
+				(unsigned long long)took, (unsigned long long)count, ok ? "ok" : "FAILED");
 	return ok;
 }
 } // namespace
@@ -292,7 +333,8 @@ int main(int argc, char **argv) {
 	else if (which == "leader")
 		ok = leader();
 	else if (which == "version")
-		ok = version();
+		ok = version() && short_hello();
+
 	else
 		return 2;
 	std::fflush(stdout);

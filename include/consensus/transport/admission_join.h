@@ -8,11 +8,14 @@
 #include <asio/write.hpp>
 #include <cerrno>
 #include <completion/io.h>
+#include <ctime>
 #include <filesystem>
 #include <journal/codec.h>
 #include <mutex>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/x509v3.h>
 #include <span>
 #include <system_error>
 #include <task_asio.hh>
@@ -386,6 +389,7 @@ inline void close(Stream &stream) {
 	asio::error_code ignored;
 	stream.lowest_layer().close(ignored);
 }
+} // namespace join_detail
 
 // One identity file to publish: its name in the directory, its bytes, and whether its owner alone
 // may read it.
@@ -394,6 +398,8 @@ struct IdentityFile {
 	std::string_view bytes;
 	bool secret;
 };
+
+namespace join_detail {
 // Runs `step`, rethrowing its std::system_error as one naming `what` and the file.
 template <class Step> decltype(auto) naming(const char *what, const char *name, Step &&step) {
 	try {
@@ -423,12 +429,15 @@ inline std::unique_ptr<kronuz::journal::File> stage(kronuz::journal::IO &io, con
 	});
 	return handle;
 }
+} // namespace join_detail
+
 // Publishes `files` in `io`'s directory with `io`'s syncs, each crash-whole: every file is staged
 // and synced, each renamed over its name, the last after a directory sync makes the others'
 // renames durable, and a directory sync makes the last's. A crash leaves each file old or new,
 // never a part, and the last new only with the others new. A failure removes the staged files and
 // throws std::system_error naming the file.
 inline void publish(kronuz::journal::IO &io, std::span<const IdentityFile> files) {
+	using namespace join_detail;
 	try {
 		std::vector<std::unique_ptr<kronuz::journal::File>> staged;
 		for (const auto &file : files)
@@ -454,6 +463,9 @@ inline void publish(kronuz::journal::IO &io, std::span<const IdentityFile> files
 		throw;
 	}
 }
+namespace join_detail {
+using transport::IdentityFile;  // the spelling Xapiand's membership_root.cc still uses
+using transport::publish;
 } // namespace join_detail
 
 // The asynchronous issuer hook a member asks for each well-formed request of its cluster, on the
@@ -664,6 +676,90 @@ class JoinService {
 	std::atomic<std::uint64_t> busy_{0}, delayed_{0}, cut_{0}, verified_{0};
 };
 
+// The DNS names and IP addresses a leaf names after its node's URI, in this order.
+struct SubjectAltNames {
+	std::vector<std::string> dns;
+	std::vector<std::string> ip;  // IPv4 or IPv6 text
+};
+
+namespace join_detail {
+// `names` checked: each DNS name of letters, digits, '-' and '.', each IP address one OpenSSL reads.
+struct LeafNames {
+	std::vector<std::string> dns, ip;
+};
+inline LeafNames leaf_names(const SubjectAltNames &names) {
+	const auto dns_char = [](char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+	};
+	for (const auto &name : names.dns)
+		if (name.empty() || !std::all_of(name.begin(), name.end(), dns_char))
+			throw std::invalid_argument("issuer: DNS name \"" + name + "\"");
+	for (const auto &address : names.ip) {
+		ASN1_OCTET_STRING *octets = address.find('\0') == std::string::npos ? a2i_IPADDRESS(address.c_str()) : nullptr;
+		ASN1_OCTET_STRING_free(octets);
+		if (!octets)
+			throw std::invalid_argument("issuer: IP address \"" + address + "\"");
+	}
+	return {names.dns, names.ip};
+}
+// The subjectAltName extension naming `uri`, then `names`' DNS names and IP addresses, each made
+// as X509V3_EXT_conf_nid makes it; null on failure.
+inline X509_EXTENSION *alt_names(const std::string &uri, const LeafNames &names) {
+	std::unique_ptr<GENERAL_NAMES, Freer<GENERAL_NAMES, GENERAL_NAMES_free>> all(GENERAL_NAMES_new());
+	const auto add = [&](int type, const std::string &value) {
+		GENERAL_NAME *name = a2i_GENERAL_NAME(nullptr, nullptr, nullptr, type, value.c_str(), 0);
+		if (name && sk_GENERAL_NAME_push(all.get(), name))
+			return true;
+		GENERAL_NAME_free(name);
+		return false;
+	};
+	bool ok = all && add(GEN_URI, uri);
+	for (const auto &dns : names.dns)
+		ok = ok && add(GEN_DNS, dns);
+	for (const auto &ip : names.ip)
+		ok = ok && add(GEN_IPADD, ip);
+	return ok ? X509V3_EXT_i2d(NID_subject_alt_name, 0, all.get()) : nullptr;
+}
+// `ca`'s leaf for `node`'s `subject_key`: CN "node <id>", the URI `prefix<id>` then `names`,
+// serverAuth and clientAuth, valid to `until` from min(1 h, its life / 12) before `now`.
+inline Certificate sign_leaf(X509 *ca, EVP_PKEY *ca_key, std::string_view prefix, kronuz::consensus::NodeId node,
+							 EVP_PKEY *subject_key, const LeafNames &names, std::time_t now, std::time_t until) {
+	Certificate c(X509_new());
+	unsigned char serial[16];
+	if (!c || RAND_bytes(serial, sizeof serial) != 1)
+		throw std::runtime_error("issuer: certificate");
+	serial[0] &= 0x7f;  // a positive serial
+	std::unique_ptr<BIGNUM, decltype(&BN_free)> number(BN_bin2bn(serial, sizeof serial, nullptr), BN_free);
+	std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(), X509_NAME_free);
+	const auto name = "node " + std::to_string(node);
+	const long backdate = long(std::min<std::time_t>(3600, (until - now) / 12));
+	bool ok = number && subject && X509_set_version(c.get(), 2) == 1 && BN_to_ASN1_INTEGER(number.get(), X509_get_serialNumber(c.get())) &&
+			  X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_UTF8, reinterpret_cast<const unsigned char *>(name.data()),
+										 int(name.size()), -1, 0) == 1 &&
+			  X509_set_subject_name(c.get(), subject.get()) == 1 && X509_set_issuer_name(c.get(), X509_get_subject_name(ca)) == 1 &&
+			  X509_time_adj_ex(X509_getm_notBefore(c.get()), 0, -backdate, &now) &&
+			  X509_time_adj_ex(X509_getm_notAfter(c.get()), 0, 0, &until) && X509_set_pubkey(c.get(), subject_key) == 1;
+	X509V3_CTX v3;
+	X509V3_set_ctx(&v3, ca, c.get(), nullptr, nullptr, 0);
+	const std::string uri = std::string(prefix) + std::to_string(node);
+	for (const auto &[nid, value] : {std::pair{NID_basic_constraints, "critical,CA:FALSE"},
+									 {NID_key_usage, "critical,digitalSignature,keyEncipherment"},
+									 {NID_ext_key_usage, "serverAuth,clientAuth"},
+									 {NID_subject_alt_name, ""},
+									 {NID_subject_key_identifier, "hash"},
+									 {NID_authority_key_identifier, "keyid"}}) {
+		X509_EXTENSION *extension = !ok ? nullptr
+									: nid == NID_subject_alt_name ? alt_names(uri, names)
+																  : X509V3_EXT_conf_nid(nullptr, &v3, nid, value);
+		ok = extension && X509_add_ext(c.get(), extension, -1) == 1;
+		X509_EXTENSION_free(extension);
+	}
+	if (!ok || X509_sign(c.get(), ca_key, EVP_sha256()) <= 0)
+		throw std::runtime_error("issuer: signing");
+	return c;
+}
+} // namespace join_detail
+
 // The node holding the CA key (the root's leader, in Xapiand) signs. Its `assign` hook checks the
 // secret and names the node a key joins as, asynchronously and idempotently per key; the issuer
 // signs once per key and node, so a retry within `retry` gets the same certificate.
@@ -676,11 +772,13 @@ class Issuer {
 	};
 	using Assign = std::function<task::task<Assignment>(const JoinRequest &)>;
 	// `prefix` is the CA policy's (ClusterCa::prefix()); a certificate starts min(1 h, valid / 12)
-	// before issue, so one of seconds is born before its renewal point. Throws std::invalid_argument when the key
-	// is not the CA's, the prefix is empty, or the hook is missing.
+	// before issue, so one of seconds is born before its renewal point, and names `names` after its
+	// URI. Throws std::invalid_argument when the key is not the CA's, the prefix is empty, the hook
+	// is missing, or a name is no DNS name or IP address.
 	Issuer(X509 *ca, EVP_PKEY *ca_key, std::string prefix, Assign assign, std::chrono::seconds valid = std::chrono::hours(24 * 365),
-		   std::chrono::seconds retry = std::chrono::minutes(10))
-		: ca_(X509_dup(ca)), prefix_(std::move(prefix)), assign_(std::move(assign)), valid_(valid), retry_(retry) {
+		   std::chrono::seconds retry = std::chrono::minutes(10), const SubjectAltNames &names = {})
+		: ca_(X509_dup(ca)), prefix_(std::move(prefix)), assign_(std::move(assign)), names_(join_detail::leaf_names(names)), valid_(valid),
+		  retry_(retry) {
 		if (!ca_ || !ca_key || X509_check_private_key(ca_.get(), ca_key) != 1 || prefix_.empty() || !assign_)
 			throw std::invalid_argument("issuer: CA key, prefix or assign hook");
 		EVP_PKEY_up_ref(ca_key);
@@ -717,39 +815,8 @@ class Issuer {
 
   private:
 	join_detail::Certificate sign(kronuz::consensus::NodeId node, EVP_PKEY *subject_key) const {
-		join_detail::Certificate c(X509_new());
-		unsigned char serial[16];
-		if (!c || RAND_bytes(serial, sizeof serial) != 1)
-			throw std::runtime_error("issuer: certificate");
-		serial[0] &= 0x7f;  // a positive serial
-		std::unique_ptr<BIGNUM, decltype(&BN_free)> number(BN_bin2bn(serial, sizeof serial, nullptr), BN_free);
-		std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(), X509_NAME_free);
-		const auto name = "node " + std::to_string(node);
-		bool ok = number && subject && X509_set_version(c.get(), 2) == 1 &&
-				  BN_to_ASN1_INTEGER(number.get(), X509_get_serialNumber(c.get())) &&
-				  X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_UTF8,
-											 reinterpret_cast<const unsigned char *>(name.data()), int(name.size()), -1, 0) == 1 &&
-				  X509_set_subject_name(c.get(), subject.get()) == 1 &&
-				  X509_set_issuer_name(c.get(), X509_get_subject_name(ca_.get())) == 1 &&
-				  X509_gmtime_adj(X509_getm_notBefore(c.get()), -long(std::min(std::chrono::seconds(3600), valid_ / 12).count())) &&
-				  X509_gmtime_adj(X509_getm_notAfter(c.get()), long(valid_.count())) &&
-				  X509_set_pubkey(c.get(), subject_key) == 1;
-		X509V3_CTX v3;
-		X509V3_set_ctx(&v3, ca_.get(), c.get(), nullptr, nullptr, 0);
-		const std::string uri = "URI:" + prefix_ + std::to_string(node);
-		for (const auto &[nid, value] : {std::pair{NID_basic_constraints, "critical,CA:FALSE"},
-										 {NID_key_usage, "critical,digitalSignature,keyEncipherment"},
-										 {NID_ext_key_usage, "serverAuth,clientAuth"},
-										 {NID_subject_alt_name, uri.c_str()},
-										 {NID_subject_key_identifier, "hash"},
-										 {NID_authority_key_identifier, "keyid"}}) {
-			X509_EXTENSION *extension = ok ? X509V3_EXT_conf_nid(nullptr, &v3, nid, value) : nullptr;
-			ok = extension && X509_add_ext(c.get(), extension, -1) == 1;
-			X509_EXTENSION_free(extension);
-		}
-		if (!ok || X509_sign(c.get(), key_.get(), EVP_sha256()) <= 0)
-			throw std::runtime_error("issuer: signing");
-		return c;
+		const auto now = std::time(nullptr);
+		return join_detail::sign_leaf(ca_.get(), key_.get(), prefix_, node, subject_key, names_, now, now + valid_.count());
 	}
 
 	struct Recent {
@@ -761,6 +828,7 @@ class Issuer {
 	join_detail::Key key_;
 	std::string prefix_;
 	Assign assign_;
+	join_detail::LeafNames names_;
 	std::chrono::seconds valid_, retry_;
 	std::mutex mutex_;
 	std::map<Fingerprint, Recent> recent_;  // what was signed within `retry`, by key
@@ -775,11 +843,11 @@ inline std::string fresh_join_key() {
 		throw std::runtime_error("join: key");
 	return join_detail::pem([&](BIO *b) { return PEM_write_bio_PrivateKey(b, key.get(), nullptr, nullptr, 0, nullptr, nullptr); });
 }
-// Saves `key` (PEM) as node.key, owner-only, through `io` (join_detail::publish): a completion IO
+// Saves `key` (PEM) as node.key, owner-only, through `io` (publish): a completion IO
 // over the identity directory with the journal's flush mode, so the key is as durable as the log.
 inline void save_join_key(kronuz::journal::IO &io, const std::string &key) {
-	const join_detail::IdentityFile files[] = {{"node.key", key, true}};
-	join_detail::publish(io, files);
+	const IdentityFile files[] = {{"node.key", key, true}};
+	publish(io, files);
 }
 // The files a joiner's identity directory holds, as the options a Peer context loads them with.
 inline reactor::tls::Options joined_files(const std::filesystem::path &directory) {
@@ -799,8 +867,8 @@ struct Joined {
 	// key and the old certificate, which joins again as the same node. Throws std::system_error
 	// naming the file.
 	void save(kronuz::journal::IO &io) const {
-		const join_detail::IdentityFile files[] = {{"node.key", key, true}, {"ca.pem", ca, false}, {"node.pem", certificate, false}};
-		join_detail::publish(io, files);
+		const IdentityFile files[] = {{"node.key", key, true}, {"ca.pem", ca, false}, {"node.pem", certificate, false}};
+		publish(io, files);
 	}
 };
 

@@ -32,7 +32,7 @@ mutant_commit.MUTANTS = {
                          "\t\tthrow JoinRefused(JoinFault::malformed, \"the token is not version 2\");"),
     # consensus-issuer-seconds A1: the fixed 300 s backdate returns (short: a 30 s certificate's renewal point precedes its issue, a year's is not 1 h back)
     "backdate-300": (T + "admission_join.h",
-                     "-long(std::min(std::chrono::seconds(3600), valid_ / 12).count())", "-300"),
+                     "const long backdate = long(std::min<std::time_t>(3600, (until - now) / 12));", "const long backdate = 300;"),
     # A2: the issuer signs each request anew (issue: two joins with one key get two certificates)
     "sign-each-time": (T + "admission_join.h", "if (recent.node != assignment.node || recent.certificate.empty()) {", "if (true) {"),
     # A2: Joined::save writes each file in place (save: a killed save leaves a part)
@@ -94,6 +94,12 @@ mutant_commit.MUTANTS = {
     # A2: a removal leaves the node's links up
     "remove-keeps-links": (T + "links.h", "\t\t\t\t\tif (link)\n\t\t\t\t\t\tlink->connection->abort();",
                            "\t\t\t\t\tif (link)\n\t\t\t\t\t\t(void)link;"),
+    # consensus-founding A1 (founding_test): the leaf names its URI alone, whatever names it is given
+    "alt-names-uri-only": (T + "admission_join.h", "\tfor (const auto &dns : names.dns)\n\t\tok = ok && add(GEN_DNS, dns);\n"
+                           "\tfor (const auto &ip : names.ip)\n\t\tok = ok && add(GEN_IPADD, ip);\n", ""),
+    # consensus-founding A1 (founding_test): found_node's leaf lives a year, not to the notAfter it is given
+    "founded-leaf-a-year": (T + "founding.h", "key.get(), leaf_names, now, end).get());",
+                            "key.get(), leaf_names, now, now + 365L * 24 * 3600).get());"),
 }
 
 if __name__ == "__main__":

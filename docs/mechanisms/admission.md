@@ -130,10 +130,11 @@ with its own reason: expired, used, name) that the joiner reads as `JoinRefused:
 secret and names the node before the issuer verifies the CSR (P-256 only, as above), so a wrong
 secret costs no verification; it signs once per key and node within a retry window (10 minutes, in memory), so two joins
 with the same key at once, and a retry, get one certificate. The certificate names the node under
-the CA policy's prefix (`URI:<prefix><node>`), CA:FALSE, server and client auth, SHA-256, a year
-by default.
+the CA policy's prefix (`URI:<prefix><node>`), then the DNS names and IP addresses its optional
+`SubjectAltNames` gives (none by default), CA:FALSE, server and client auth, SHA-256, a year by
+default. A cluster with no member to join through is founded ([founding.md](founding.md)).
 
-`save_join_key(io, key)` and `Joined::save(io)` write through the identity directory's completion
+`save_join_key(io, key)` and `Joined::save(io)` write through `publish(io, files)` and the identity directory's completion
 `IO` (a `PosixIO` built with the journal's flush mode, so one sync table serves the journal and
 the identity), and `joined_files(directory)` gives the paths. Every file is created in the IO's
 mode, so the key, the CA and the certificate are 0600 under a default `PosixIO`, and the key is

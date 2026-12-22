@@ -134,9 +134,11 @@ class Connection {
 		co_await flush(std::move(deadline));
 	}
 	task::task<NodeHello> read_hello(task::cancel_token deadline) {
-		while (in_.size() < node_hello_size)
+		while (in_.size() < node_hello_size) {
+			judge_hello_magic(in_, node_hello_format, "node hello");  // a later major's hello may be shorter
 			if (!co_await fill(deadline))
 				throw std::runtime_error("connection: closed before its hello");
+		}
 		auto hello = decode_node_hello(std::string_view(in_).substr(0, node_hello_size));
 		in_.erase(0, node_hello_size);
 		co_return hello;

@@ -13,6 +13,12 @@ namespace kronuz::consensus::transport {
 struct HelloRefused : std::invalid_argument {
 	using std::invalid_argument::invalid_argument;
 };
+// The magic alone, once its 8 bytes have arrived: another version, whatever its size, is refused
+// by name without waiting for a size this build does not know. Fewer bytes judge nothing.
+inline void judge_hello_magic(std::string_view bytes, const kronuz::journal::Format &format, const char *what) {
+	if (bytes.size() >= 8 && !kronuz::journal::judge(format, bytes.substr(0, 8)))
+		throw kronuz::journal::Corruption(std::string(what) + ": not " + format.magic(format.newest));
+}
 // A hello's magic, its family and version read apart, then its size: another version may have
 // another size, so the version is judged first. Bytes that are no hello of the family, or a shorter
 // one, are Corruption.

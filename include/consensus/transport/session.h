@@ -128,7 +128,9 @@ template <class Socket> class BasicSession {
 			auto outgoing = encode_hello(local);
 			co_await timed(write(asio::buffer(outgoing)), deadline);
 		}
-		co_await timed(read(asio::buffer(bytes)), deadline);
+		co_await timed(read(asio::buffer(bytes.data(), 8)), deadline);
+		judge_hello_magic({bytes.data(), 8}, hello_format, "peer hello");  // a later major's hello may be shorter
+		co_await timed(read(asio::buffer(bytes.data() + 8, bytes.size() - 8)), deadline);
 		auto remote = decode_hello({bytes.data(), bytes.size()});
 		if (server && infer_lane)
 			local.lane = remote.lane;

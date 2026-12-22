@@ -86,6 +86,14 @@ int main() {
 	refused<Unsupported>([&] { (void)decode_node_hello(version("DTHL0004") + "longer"); }, "unsupported DTHL0004");  // its size is its own
 	refused<Unsupported>([&] { (void)decode_node_hello(version("DTHL0002")); }, "unsupported DTHL0002: this build reads DTHL0003");
 	refused<Unsupported>([&] { (void)decode_node_hello(version("DTHL0001").substr(0, hello_size)); }, "unsupported DTHL0001");  // Peers' hello
+	// The magic alone refuses a later major's hello of any size, before its size is known.
+	judge_hello_magic(std::string_view("DTHL000", 7), node_hello_format, "node hello");  // fewer than 8 bytes judge nothing
+	judge_hello_magic(std::string_view(bytes).substr(0, 8), node_hello_format, "node hello");
+	refused<Unsupported>([&] { judge_hello_magic(std::string_view("DTHL0004", 8), node_hello_format, "node hello"); },
+						 "unsupported DTHL0004: this build reads DTHL0003 through DTHL0003");
+	refused<Unsupported>([&] { judge_hello_magic(std::string_view(version("DTHL0002")).substr(0, 100), hello_format, "peer hello"); },
+						 "unsupported DTHL0002: this build reads DTHL0001 through DTHL0001");
+	refused<Corruption>([&] { judge_hello_magic(std::string_view("DTHX0003 ", 9), node_hello_format, "node hello"); }, "node hello: not DTHL0003");
 	try {
 		(void)decode_node_hello(version("DTHL9999"));
 		assert(false);

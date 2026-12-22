@@ -342,7 +342,14 @@ class Links {
 				throw std::runtime_error("links: stopping");
 			late_deadline deadline(loop_, options_.connection.handshake);
 			auto link = std::make_shared<Link>(Link{peer, remote.lane, connection, hello(remote.lane), remote, false, 0});
-			check_node_hello(remote, link->local, peer, false);
+			try {
+				check_node_hello(remote, link->local, peer, false);
+			} catch (const WireVersionRefused &) {
+				// Wire ranges that share none: one refusing reply, so the dialer names it too.
+				link->local.refused = true;
+				co_await connection->write_hello(link->local, deadline.token());
+				throw;
+			}
 			std::uint32_t reason = 0;
 			if (options_.check_boot)
 				reason = co_await options_.check_boot(remote, loop_);  // the dialer's boot against the directory's (M7)

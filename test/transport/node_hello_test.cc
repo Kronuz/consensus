@@ -180,6 +180,12 @@ int main() {
 	assert(negotiate_wire(wire(1, 1), wire(2, 3)) == 0 && negotiate_wire(wire(3, 4), wire(1, 2)) == 0);
 	check_node_hello(wire(1, 2), local, 2, false);  // local speaks 1-1
 	refused<WireVersionRefused>([&] { check_node_hello(wire(2, 3), local, 2, false); }, "wire versions 2-3 share none with 1-1");
+	{
+		// An acceptor's refusing reply of a range sharing none: the dialer names it by value.
+		auto reply = wire(2, 3);
+		reply.refused = true;
+		refused<WireVersionRefused>([&] { check_node_hello(reply, local, 2, true); }, "node hello: wire versions 2-3 share none with 1-1");
+	}
 	refused<HelloRefused>([&] { check_node_hello(wire(2, 2), local, 2, false); }, "share none");  // a WireVersionRefused
 	// The floor: release 1's lowest versions, never raised within the major.
 	static_assert(wire_floor == 1 && rpc_floor == 1 && wire_version >= wire_floor);

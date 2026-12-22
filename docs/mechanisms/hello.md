@@ -44,6 +44,10 @@ another size. Each refusal of a hello this build does not speak names what it fo
 | a reserved flag bit | `HelloRefused` | `node hello: reserved flag bits 2` |
 | wire versions sharing none | `WireVersionRefused`, a `HelloRefused` | `node hello: wire versions 2-3 share none with 1-1` |
 
+Wire versions sharing none are refused at both ends: the acceptor answers once with its own hello
+(refusal flag, reason 0, its own `wire_min`/`wire_max`) and closes, and the dialer's check of that
+reply raises `WireVersionRefused` and counts it, so each end counts one `version_refused`.
+
 None is a `Corruption`. Bytes that are no `DTHL` hello, a shorter one, node 0, an unknown lane, a
 reason without the refusal flag, a zero cluster or connection id, an empty or inverted version
 range, an RPC version above 9999, a limit past `size_t`, and limits that fail `validate_limits`

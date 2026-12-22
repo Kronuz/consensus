@@ -219,10 +219,10 @@ bool version() {
 	two.start();
 	const bool refused = until([&] {
 		two.post(0, [&] { two.transport->send(0, LinkLane::Control, FrameKind::control, {g, 2, 1}, 1, "vote"); });
-		return one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; }) >= 2;
+		return one.loops[0]->at([&] { return one.transport->link_stats(0).version_refused; }) >= 2 &&
+			   two.loops[0]->at([&] { return two.transport->link_stats(0).version_refused; }) >= 1;
 	}, 10s);
 	const auto newer_refused = two.loops[0]->at([&] { return two.transport->link_stats(0).version_refused; });
-	std::printf("version probe: the wire 2-2 end counted version_refused %llu\n", (unsigned long long)newer_refused);
 	const auto links = one.loops[0]->at([&] { return one.transport->link_stats(0).established; }) +
 					   two.loops[0]->at([&] { return two.transport->link_stats(0).established; });
 	one.stop();
@@ -270,9 +270,9 @@ bool version() {
 	// Any RFTXFR version reaches the Driver as a transfer, which refuses one it does not read by name.
 	const bool transfers = is_transfer(Received{{}, 2, true, "RFTXFR02"}) && is_transfer(Received{{}, 2, true, "RFTXFR01"}) &&
 						   !is_transfer(Received{{}, 2, true, "RFTXF"});
-	const bool ok = refused && !links && !delivered && at_one && small && below_chunk && transfers;
-	std::printf("version: hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
-				refused ? "yes" : "no", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
+	const bool ok = refused && newer_refused >= 1 && !links && !delivered && at_one && small && below_chunk && transfers;
+	std::printf("version: the wire 2-2 end named %llu refusals; hellos refused by wire version on host 1: %s; links established %llu; frames delivered %d; 1-1 and 1-2 linked: %s at wire %u and %u, refusals %llu, defaults at the floor: %s; a 1 MiB frame for 2 MiB rpc_bytes refused: %s; a 32 KiB frame below the lane's %zu refused: %s; any RFTXFR version a transfer: %s %s\n",
+				(unsigned long long)newer_refused, refused ? "yes" : "no", (unsigned long long)links, delivered.load(), linked ? "yes" : "no", older_wire, ranged_wire,
 				(unsigned long long)wire_refused, floor ? "yes" : "no", small ? "yes" : "no", rpc::frame_bytes,
 				below_chunk ? "yes" : "no", transfers ? "yes" : "no", ok ? "ok" : "FAILED");
 	return ok;

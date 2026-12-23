@@ -421,12 +421,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_transport_groups_test test/transport/groups_test.cc)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
-	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install budgets post-bound)
+	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install rotate-sender rotate-receiver rotate-held budgets post-bound)
 		add_test(NAME consensus_transport_groups_${c} COMMAND consensus_transport_groups_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_groups_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 120)
 	endforeach()
 	set_tests_properties(consensus_transport_groups_joiner consensus_transport_groups_lagging consensus_transport_groups_relayout
-		consensus_transport_groups_install PROPERTIES TIMEOUT 240)
+		consensus_transport_groups_install consensus_transport_groups_rotate-sender consensus_transport_groups_rotate-receiver
+		consensus_transport_groups_rotate-held PROPERTIES TIMEOUT 240)
 	# The RPC lane (rpc.h): codec, call table, pools, the model's mutants, two lanes over pipes.
 	add_executable(consensus_transport_rpc_test test/transport/rpc_test.cc)
 	target_link_libraries(consensus_transport_rpc_test PRIVATE consensus::transport)

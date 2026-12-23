@@ -94,25 +94,34 @@ are the caller's (Xapiand's M4).
 
 The joiner makes its key once and saves it before its first request (`fresh_join_key`,
 `save_join_key`), so a retry after a lost answer or its own crash is the same key, and the same
-node. `join(executor, loop, endpoint, token, key, detail, requested)` reaches any member on the
-transport's own port. The exchange, DTJN0002, within one deadline at the joiner (10 s):
+node. `join(executor, loop, endpoint, cluster, pins, secret, key, detail, requested)` reaches any
+member on the transport's own port; a token's caller passes `{token.ca}` as `pins`, a node that
+trusts a bundle mid-replacement its CAs' pins. The exchange, DTJN0002, within one deadline at the joiner (10 s):
 
 ```
 joiner -> member   "DTJN0002" in the clear, then TLS that authenticates neither end
 member -> joiner   the offer: its cluster id and the CAs   joiner: the cluster is the token's
-                   it trusts (at most 16)                  (cluster), a CA's key is the pin and
-                                                           the member's leaf chains to it (ca)
+                   it trusts (at most 16)                  (cluster), the member's leaf chains
+                                                           to an offered CA whose key is in
+                                                           `pins` (ca)
 joiner -> member   the request: cluster id, secret,        member: a P-256 CSR key, then its
                    requested node, the caller's detail,    signature (malformed); its cluster
                    a CSR for the saved key                 (cluster); then the hook
 member -> joiner   the answer: a fault and the hook's      joiner: the certificate is its key's,
-                   reason, or the node and its certificate chains to the CA, names the node (issued)
+                   reason, or the node and its certificate chains to an offered CA, names the
+                                                           node (issued)
 ```
+
+The issued certificate may chain to any CA of the offer: the offer came over TLS from a member
+whose leaf chains to a pinned CA, which under the trusted-cluster model vouches for the offer's
+other CAs. `Joined::ca` is the issuing CA's PEM, then the offer's others, the bundle a node saves
+as `ca.pem`. Two CAs of one subject are told apart by the leaf's authority key identifier, which
+the issuer sets (`NodePins::verifies` takes a leaf under either).
 
 Frames are a 4-byte little-endian length and at most 64 KiB (`join_frame_limit`): a request
 holds a CSR (about 300 bytes) and the caller's detail, a name and, for a cluster of one carrying
 its indexes (Xapiand's M3), their paths, so at most about 63 KiB of them. The joiner sends its
-secret only after the cluster and the CA's key match its token, so a host of another cluster, or
+secret only after the cluster and a CA's key match its pins, so a host of another cluster, or
 one replaying the CA certificate with another CA's leaf, never sees it.
 
 A CSR's key must be EC P-256, the type `fresh_join_key` makes (`join_detail::csr_of`), decided

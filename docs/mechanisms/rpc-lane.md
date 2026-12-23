@@ -190,6 +190,38 @@ within `fetch_deadline`.
 | `remove_node`, `drain()` or `stop()` while it waits | `connection_aborted` at once |
 | `fetch_deadline` passes while it waits | `timed_out` |
 
+## Rotation
+
+`HostTransport::reload(tls, Reload{.rotate = true, .drain_by, .applied})` moves every link made
+under an older context to the new one, break-before-make, with no call aborted inside
+`drain_by` (5 s by default; Xapiand passes 30 s). On each loop, after `Links::reload` (which
+still aborts the links whose peer no longer verifies) and a rise of `Links::rotation()`:
+
+| Link | What moves it | What waits meanwhile |
+|---|---|---|
+| Bulk, its lane up | `start_drain` with the rotation's `drain_by`; feed closes the connection gracefully once the lane is drained, and the peer answers close_notify once its queue is out | calls placed at either end go to `pending` (the lane is `draining()`); the old link keeps its slot, so no redial starts; groups' frames that feed had not put stay in the lane's `active` |
+| Control, or Bulk without the lane | a graceful close: its queued frames, then close_notify | frames sent while it closes stay queued |
+| A link whose handshake began before the rotation (`Link::rotation` below the loop's) | the same, once it is established; a moved Bulk link hands no pending call to its lane | as above |
+| A Bulk lane already draining (lane_idle) | its own drain and deadline | |
+
+When the old link ends, `ended` closes its lane, which holds no call, and pumps a redial for
+what waits; the new link's `open_rpc` hands it the pending calls, and the lane's rings are rebuilt
+with the credit reset. What feed put on the old connection arrives whole and in order before
+close_notify. At `drain_by` the connection aborts: the calls still on it end
+`connection_aborted`, counted `rotate_aborted`. `rotated` counts the links moved. Drain itself
+ends this end's unsent calls and the peer's calls above the Drain's id `not_processed`, safe to
+retry (D4). `applied` runs on loop 0 after the last loop ran the reload. A reload without
+`rotate` moves nothing.
+
+Two rules keep break-before-make. The end that closed first may still be reading the peer's
+frames when the peer, done, redials: `Links::wins` refuses a hello while the slot's draining
+link has not read its peer's stream to close_notify (`Connection::read_out`), so no frame sent on
+the old link arrives after its replacement and is refused as stale. The refused dialer redials
+after `redial`; a Bulk dial that made no link redials for queued groups' frames as for calls
+(`waiting`), so a transfer never waits for its own timeout. Control carries Raft messages, which
+Raft resends; its end reports the node gone on each group loop, and the group's heartbeats over
+the redial keep its leader, so no term changes.
+
 ## Evidence
 
 `test/transport/rpc_test.cc` has a case per rule with values, a call's life, the pools under
@@ -226,6 +258,26 @@ so calls wait for `calling`, `outgoing` and room (N4); its corpus `fuzz/corpus/r
 | `fetch-budget` | transport-security F2: host 1, a peer that never reads, keeps 256 fetch Calls for a 384 KiB name in flight with a 1-byte window it never opens; host 2, with a 1 MiB serving pool, reads two (its pool's high water within the limit) and answers 254 `overloaded`; host 3's 128 KiB fetch meanwhile arrives exact, and its fetch of an 8 MiB name over a 4 MiB `fetch_bytes` ends `io_error` without a read; once host 1 cancels, every call has ended once and the pool is back to 0 | `fetch-uncharged` (only the queued frames are charged: all 256 replies are read and held) |
 | `stop-drain` | host 2 runs in a child process that raises SIGSTOP in its reader; host 1's fetch ends `timed_out`, and after SIGCONT the late reply arrives, is dropped (rule 9) on the same connection, and the next fetch is exact on it (F18) | `forget-is-violation` (never drain), `fetch-deadline-io-error` |
 | `local-throw` | a handler acting outside its events and a body consumer that throw each end their call `handler_failed`; the link count, `malformed` 0, a group's frames on Bulk and the next 1 MiB echo show the connection went on | `local-throw-closes` (a local throw closes the connection) |
+
+`test/transport/rotate_test.cc`, a rotation between two hosts, one ctest entry per case
+(controls in `rpc_mutants.py`):
+
+| Case | What it shows | Control |
+|---|---|---|
+| `calls` | a 64 KiB call held across a rotate at host 1 is answered ok, byte-equal; a call placed during the drain at each end waits and is answered ok after it; one after the drain ok; each end established Bulk twice, `rotated` 1; `connection_aborted` 0, `rotate_aborted` 0, `unverified` 0 | `rotate-early-redial` (make-before-break: the held call ends `connection_aborted`), `rotate-by-retire` |
+| `peer-calls` | 16 of host 2's calls in flight as host 1 rotates: host 2's ok equal host 1's served, the rest `not_processed` | |
+| `drain-by` | a call held past a 300 ms `drain_by` ends `connection_aborted` 302 ms after the rotate, `rotate_aborted` 1 | `rotate-drain-by-ignored` |
+| `handshake` | a Bulk dial held after its TLS handshake across a rotate: its link moves at once, the waiting call is answered ok on the next | `rotate-stale-kept` |
+| `control` | 40 control frames queued before a rotate and 20 sent while Control closes arrive once each | `rotate-skips-control` |
+| `applied` | `applied` waits for a held loop, runs once on loop 0; a plain reload moves no link | `applied-early` |
+
+`groups_test rotate-sender` and `rotate-receiver` run `install`'s transfer with a 64 MiB image,
+a call held on the leader's Bulk link to the follower, and a rotate at either end mid-transfer:
+the image activated is byte-equal, every transfer frame sent is delivered once, `refused` and
+`malformed` 0 at the receiver, no node's term changes, the held call ok (control
+`rotate-drained-abort`, the drained close by `abort()`). `rotate-held` holds the receiver's reads
+of its old connection until the leader's redial hello is settled: `refused` 0 (control
+`wins-while-reading`).
 
 `group-full`, `call-full`, `stream` and `reader` assert latency bounds a runner that stops the process can break (D100): they carry the ctest label `timing`, which `ctest -LE timing` skips; CI runs them.
 

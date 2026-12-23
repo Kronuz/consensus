@@ -32,6 +32,13 @@
 //   install  a follower cut off while the leader checkpoints past it installs the leader's image
 //            (three chunks, as transfer frames on Bulk), validated and activated, then applies
 //            entries past its boundary (consensus-driver-install A1)
+//   rotate-sender, rotate-receiver  consensus-rotate C11: install's transfer of a 64 MiB image, a
+//            call held on the same Bulk link, and a rotating reload at the leader (the sender) or
+//            at the follower (the receiver) mid-transfer: the image activated is byte-equal, every
+//            transfer frame sent is delivered once, refused and malformed 0 at the receiver, no
+//            node's term changes, the held call ok (control: rotate-drained-abort)
+//   rotate-held  N14: rotate-receiver with the old connection's reads held at the receiver until
+//            the leader's redial hello is settled: refused 0 (control: wins-while-reading)
 // A timing case the host stalled (a 250 ms oversleep) runs again, at most twice. Each step prints
 // as it starts; a case still running after 100 s prints its step, which loops stopped turning
 // and every thread's stack, then exits 3.
@@ -1081,12 +1088,15 @@ bool upload() {
 // Nodes of L loops over one journal host, a Driver per loop, the Drivers' Sends over the
 // transport; the membership the transport's per-frame rule reads is the Driver's.
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
-const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
+j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
 std::atomic<NodeId> cut{0};  // a node whose frames, both ways, every node refuses
 bool snapshots = false;      // groups install snapshots (the install case)
-constexpr std::size_t image_filler = 150'000;  // an image spans three 64 KiB chunks
+std::size_t image_filler = 150'000;  // an image spans three 64 KiB chunks
+std::uint64_t image_cap = 1 << 20;   // SnapshotLimits::application_bytes
+bool keep_images = false;            // a node keeps the bytes of the image it activates
 
 struct Node;
+std::function<void(Node &)> before_start;  // before a Node's transport starts: handlers are set then
 struct GroupSink {
 	Node *node = nullptr;
 	std::uint32_t loop = 0;
@@ -1167,7 +1177,8 @@ struct Node {
 	std::map<GroupId, std::vector<std::string>> applied;
 	std::map<GroupId, Placement> last;  // each group's last applied index and its term
 	std::atomic<int> validations{0}, activations{0};
-	std::atomic<std::uint64_t> transfer_frames{0};
+	std::atomic<std::uint64_t> transfer_frames{0}, transfers_in{0};  // transfer frames sent, and delivered here
+	std::string activated;  // the image activated last, with keep_images
 	std::atomic<std::uint64_t> misplaced{0};  // frames delivered off their group's loop
 	std::atomic<bool> hold_apply{false};  // Committed ranges stay out for application, the last in `held`
 	std::atomic<Index> held{0};
@@ -1198,6 +1209,7 @@ struct Node {
 				if (host.transport->loop_of_group(r.route.group) != k || journal->loop(r.route.group) != k)
 					++misplaced;
 				if (is_transfer(r)) {
+					++transfers_in;
 					per[k]->driver->transfer(r.route.group, r.route.source, r.payload);
 					return true;
 				}
@@ -1209,6 +1221,8 @@ struct Node {
 			});
 			per.push_back(std::move(p));
 		}
+		if (before_start)
+			before_start(*this);
 		host.start();
 		for (auto g : groups) {
 			const auto k = host.transport->loop_of_group(g);
@@ -1226,7 +1240,7 @@ struct Node {
 				o.scheduling = WorkerLimits{16, 128};
 				o.limits.command_bytes = o.limits.rpc_bytes = 4096;  // a full batch fits the 16 KiB segments' turn room
 				if (snapshots) {
-					o.snapshots = SnapshotLimits{9, 1 << 20, 2};
+					o.snapshots = SnapshotLimits{9, image_cap, 2};
 					o.limits.log_bytes = 1 << 20;  // a checkpoint's peak, its bundle bound and image, fits the replacement pool
 					o.timing.snapshot_timeout = 3000;  // a transfer whose frame the cut refused starts over within the case
 				}
@@ -1255,13 +1269,20 @@ struct Node {
 		std::string image;
 		kronuz::journal::put32(image, std::uint32_t(bytes.size()));
 		image += bytes;
-		image.append(image_filler, 'f');
+		const auto at = image.size();
+		image.resize(at + image_filler);
+		for (std::size_t i = 0; i != image_filler; ++i)
+			image[at + i] = char((i * 2654435761u) >> 13);
 		return image;
 	}
-	static std::optional<std::vector<std::string>> commands_of(j::ArtifactReader &reader) {
+	static std::string bytes_of(j::ArtifactReader &reader) {
 		std::string bytes(std::size_t(reader.descriptor().length), '\0');
 		for (std::size_t at = 0; at < bytes.size();)
 			at += reader.read_at(at, std::span<char>(bytes.data() + at, std::min<std::size_t>(65536, bytes.size() - at)));
+		return bytes;
+	}
+	static std::optional<std::vector<std::string>> commands_of(j::ArtifactReader &reader) { return commands_of(bytes_of(reader)); }
+	static std::optional<std::vector<std::string>> commands_of(const std::string &bytes) {
 		std::string_view v(bytes);
 		if (v.size() < 4)
 			return std::nullopt;
@@ -1341,7 +1362,8 @@ void GroupSink::operator()(GroupId g, ValidateImage n) {
 }
 void GroupSink::operator()(GroupId g, ActivateImage n) {
 	++node->activations;
-	auto commands = Node::commands_of(n.image);
+	auto bytes = Node::bytes_of(n.image);
+	auto commands = Node::commands_of(bytes);
 	auto &d = node->per[loop]->driver;
 	if (!commands)
 		return d->activation_failed(g, n.token, "an image that does not decode");
@@ -1349,6 +1371,8 @@ void GroupSink::operator()(GroupId g, ActivateImage n) {
 		std::lock_guard hold(node->mutex);
 		node->applied[g] = std::move(*commands);
 		node->last[g] = {n.boundary.term, n.boundary.index};
+		if (keep_images)
+			node->activated = std::move(bytes);
 	}
 	d->activated(g, n.token);
 }
@@ -1510,7 +1534,7 @@ task::task<void> checkpointing(Driver<GroupSink> *d, GroupId g, Placement at, st
 			return n;
 		}
 	};
-	co_await d->checkpoint(g, 1 << 20, Capture{std::move(image), 0, at});
+	co_await d->checkpoint(g, image_cap, Capture{std::move(image), 0, at});
 }
 bool checkpoint(Node &n, GroupId g) {
 	Placement at;
@@ -1582,6 +1606,157 @@ void install() {
 					(unsigned long long)dropped, (unsigned long long)malformed, (unsigned long long)lost);
 	}
 	assert(ok && behind < boundary && c.nodes[3]->activations == 1 && s && s->applied > boundary && three == leader && frames >= 6);
+}
+
+// consensus-rotate C11 (and N14 with `hold_reads`): install's transfer, of a 64 MiB image, with a
+// call from the leader to node 3 held on their Bulk link, across a rotating reload at the leader
+// or at node 3 (`at_receiver`) mid-transfer.
+std::uint64_t sum_of(Node &n, std::atomic<std::uint64_t> HostTransportStats::*counter) {
+	std::uint64_t sum = 0;
+	for (std::uint32_t k = 0; k != n.host.loops.size(); ++k)
+		sum += n.host.transport->stats(k).*counter;
+	return sum;
+}
+void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
+	snapshots = keep_images = true;
+	image_filler = std::size_t{64} << 20;
+	image_cap = std::uint64_t{80} << 20;
+	admission.replacement_pool = {std::uint64_t{160} << 20, 4};  // the 64 MiB image's checkpoint
+	constexpr rpc::MethodId held_method = 10;
+	const GroupId g = groups_on(2, 1, 1)[0];
+	Cluster c(name, {g});
+	std::mutex held_mutex;
+	std::optional<RpcCall> held_call;  // at node 3, read and not answered
+	std::string held_request;
+	before_start = [&](Node &n) {
+		if (n.host.node != 3)
+			return;
+		auto &t = *n.host.transport;
+		t.handle(held_method, [&](RpcCall call, const rpc::Incoming &) -> std::optional<rpc::Events> {
+			auto request = std::make_shared<std::string>();
+			rpc::Events e;
+			e.body = [&, call, request](std::string_view bytes, bool end) {
+				request->append(bytes);
+				t.consume(call, bytes.size());
+				if (!end)
+					return;
+				std::lock_guard hold(held_mutex);
+				held_call = call;
+				held_request = *request;
+			};
+			return e;
+		});
+	};
+	// N14: node 3's reads of a draining Bulk connection wait until a hello for its lane is settled.
+	std::atomic<bool> reads_armed{false}, reads_held{false}, hello_settled{false};
+	c.options_of = [&](NodeId n) {
+		HostTransportOptions o;
+		if (!hold_reads || n != 3)
+			return o;
+		o.links.connection.reading = [&](const Connection &connection) -> task::task<void> {
+			auto &three = *c.nodes[3];
+			const auto k = three.host.transport->bulk_loops() ? three.host.loops.size() - 1 : 0;
+			if (!connection.draining() || std::this_thread::get_id() != three.host.loops[k]->thread.get_id() || !reads_armed.exchange(false))
+				co_return;
+			reads_held = true;
+			const auto &links = three.host.transport->link_stats(std::uint32_t(k));
+			const auto before = links.established + links.refused;
+			for (const auto start = steady::now(); links.established + links.refused == before && ms_since(start) < 5000;) {
+				late_deadline wait(task::scheduler_ref::of(three.host.loops[k]->scheduler), 5ms);
+				co_await wait.wait();
+			}
+			hello_settled = links.established + links.refused != before;
+		};
+		return o;
+	};
+	for (NodeId n = 1; n <= 3; ++n)
+		c.start(n, 2);
+	step(std::string(name) + ": the group elects and commits; node 3 is cut off while 1 and 2 checkpoint");
+	bool ok = commit_everywhere(c.of({1, 2, 3}), g, "a", 60'000);
+	cut = 3;
+	for (int k = 0; ok && k < 4; ++k)
+		ok = commit_everywhere(c.of({1, 2}), g, "b" + std::to_string(k), 30'000);
+	ok = ok && checkpoint(*c.nodes[1], g) && checkpoint(*c.nodes[2], g);
+	const NodeId l = c.leader({1, 2}, g);
+	assert(ok && l);
+	auto &leader = *c.nodes[l], &three = *c.nodes[3];
+	std::string image;
+	{
+		std::lock_guard hold(leader.mutex);
+		image = Node::image_of(leader.applied[g]);
+	}
+	Term terms[4] = {};
+	for (NodeId n = 1; n <= 3; ++n)
+		terms[n] = c.nodes[n]->state(g)->term;
+	step(std::string(name) + ": the cut heals; node 3 installs, and a rotate lands mid-transfer");
+	const auto refused_before = sum_of(three, &HostTransportStats::refused), malformed_before = sum_of(three, &HostTransportStats::malformed);
+	cut = 0;
+	const bool started = until([&] { return three.transfers_in >= 64; }, 30'000);
+	// The held call, leader to node 3 on Bulk.
+	auto done = std::make_shared<std::promise<rpc::Status>>();
+	auto answer = done->get_future();
+	auto body = std::make_shared<std::string>();
+	const auto kl = leader.host.transport->bulk_loop_of_node(3), k3 = three.host.transport->bulk_loop_of_node(l);
+	leader.host.loops[kl]->at([&] {
+		rpc::Events e;
+		auto call = std::make_shared<RpcCall>();
+		auto *t = leader.host.transport.get();
+		e.body = [t, call, body](std::string_view bytes, bool) {
+			body->append(bytes);
+			t->consume(*call, bytes.size());
+		};
+		e.done = [done](const rpc::Status &status) { done->set_value(status); };
+		*call = t->call(3, held_method, {.deadline = rpc::Clock::now() + 60s, .total = 4096}, std::string(4096, 'h'), std::move(e));
+		return 0;
+	});
+	const bool holding = until([&] { std::lock_guard hold(held_mutex); return held_call.has_value(); }, 10'000);
+	auto &rotating = at_receiver ? three : leader;
+	const auto frames_at_rotate = three.transfers_in.load();
+	reads_armed = hold_reads;
+	auto applied = std::make_shared<std::atomic<int>>(0);
+	rotating.host.transport->reload(context(names[rotating.host.node]), {.rotate = true, .drain_by = 30s, .applied = [applied] { ++*applied; }});
+	const bool rotated = until([&] { return applied->load() == 1; }, 5000);
+	std::this_thread::sleep_for(200ms);
+	three.host.loops[k3]->at([&] {
+		std::lock_guard hold(held_mutex);
+		three.host.transport->total(*held_call, held_request.size());
+		three.host.transport->write(*held_call, held_request, true);
+		return 0;
+	});
+	const bool answered = answer.wait_for(30s) == std::future_status::ready;
+	const auto status = answered ? answer.get() : rpc::Status{rpc::Outcome::timed_out};
+	const bool installed = until([&] { return three.activations.load() >= 1; }, 60'000);
+	ok = ok && started && holding && rotated && installed && commit_everywhere(c.of({1, 2, 3}), g, "c", 60'000);
+	std::string activated;
+	{
+		std::lock_guard hold(three.mutex);
+		activated = three.activated;
+	}
+	Term after[4] = {};
+	for (NodeId n = 1; n <= 3; ++n)
+		after[n] = c.nodes[n]->state(g)->term;
+	const auto refused = sum_of(three, &HostTransportStats::refused) - refused_before, malformed = sum_of(three, &HostTransportStats::malformed) - malformed_before;
+	std::printf("%s: leader %llu; the rotate at node %llu landed after %llu of %llu transfer frames; node %llu rotated %llu links; "
+				"sent %llu delivered %llu; refused %llu malformed %llu at node 3; activations %d, image %zu bytes, byte-equal %d; "
+				"terms %llu %llu %llu -> %llu %llu %llu; the held call %d (%zu bytes)%s\n",
+				name, (unsigned long long)l, (unsigned long long)rotating.host.node, (unsigned long long)frames_at_rotate,
+				(unsigned long long)leader.transfer_frames.load(), (unsigned long long)rotating.host.node,
+				(unsigned long long)sum_of(rotating, &HostTransportStats::rotated), (unsigned long long)leader.transfer_frames.load(),
+				(unsigned long long)three.transfers_in.load(), (unsigned long long)refused, (unsigned long long)malformed,
+				three.activations.load(), activated.size(), int(activated == image), (unsigned long long)terms[1], (unsigned long long)terms[2],
+				(unsigned long long)terms[3], (unsigned long long)after[1], (unsigned long long)after[2], (unsigned long long)after[3],
+				int(status.outcome), body->size(),
+				hold_reads ? (std::string("; reads held ") + (reads_held ? "yes" : "no") + ", hello settled " + (hello_settled ? "yes" : "no")).c_str() : "");
+	assert(ok && "the transfer started, the call held, the rotate applied and the install completed");
+	assert(activated == image && three.activations == 1 && "the image activated is the leader's, byte for byte");
+	assert(leader.transfer_frames == three.transfers_in && "every transfer frame sent is delivered once");
+	assert(refused == 0 && malformed == 0);
+	assert(terms[1] == after[1] && terms[2] == after[2] && terms[3] == after[3] && "no node's term changes");
+	assert(status.outcome == rpc::Outcome::ok && *body == std::string(4096, 'h') && "the held call is answered ok");
+	assert(sum_of(rotating, &HostTransportStats::rotated) >= 2 && "its Bulk and Control links moved");
+	assert((!hold_reads || (reads_held && hello_settled)) && "node 3's reads were held until the redial's hello settled");
+	before_start = {};
+	keep_images = false;
 }
 
 // Quiescence A2: three nodes of 2 loops, groups at rest arm no timer; the leaders' node stops,
@@ -3527,7 +3702,7 @@ void post_bound() {
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> threads|credit|reader|upload|driver|slow-sync|refill|identity|joiner|lagging|leftover|reconnect|backlog|owe-order|receive-bound|relayout|scan|order|fetch-alongside-consensus|fetch-alongside-leader-sync|install|budgets|post-bound\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> threads|credit|reader|upload|driver|slow-sync|refill|identity|joiner|lagging|leftover|reconnect|backlog|owe-order|receive-bound|relayout|scan|order|fetch-alongside-consensus|fetch-alongside-leader-sync|install|rotate-sender|rotate-receiver|rotate-held|budgets|post-bound\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -3540,7 +3715,7 @@ int main(int argc, char **argv) {
 	fixture = argv[1];
 	const std::string which = argv[2];
 	// Under ctest's 120 s, and 240 s for the cases that elect and change membership more than once.
-	const bool long_case = which == "joiner" || which == "lagging" || which == "relayout" || which == "install";
+	const bool long_case = which == "joiner" || which == "lagging" || which == "relayout" || which == "install" || which.starts_with("rotate-");
 	Watchdog watchdog(long_case ? 220s : 100s);
 	if (which == "threads")
 		threads();
@@ -3584,6 +3759,12 @@ int main(int argc, char **argv) {
 		order();
 	else if (which == "install")
 		install();
+	else if (which == "rotate-sender")
+		rotate_install("rotate-sender", false, false);
+	else if (which == "rotate-receiver")
+		rotate_install("rotate-receiver", true, false);
+	else if (which == "rotate-held")
+		rotate_install("rotate-held", true, true);
 	else if (which == "budgets")
 		budgets();
 	else if (which == "post-bound")

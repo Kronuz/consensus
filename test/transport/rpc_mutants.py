@@ -16,6 +16,7 @@ import tempfile
 
 PATH = "include/consensus/transport/rpc.h"
 HOST = "include/consensus/transport/host_transport.h"
+LINKS = "include/consensus/transport/links.h"
 MUTANTS = {
     # frames for a call no longer live close the lane (DTFT0001's rule); also the never-drain
     # mutant of rpc_host_test stop-drain (F18)
@@ -81,6 +82,33 @@ MUTANTS = {
     "remove-table-late": [(HOST, "\t\t\t\tclose_rpc(it->second);  // now, so a call posted before the aborted link ends dials anew\n", "")],
     # rpc_host_test bulk-loops remove-node: remove_node leaves the bulk loop's route, Bulk link and calls
     "remove-control-only": [(HOST, "\t\t\tthere.links->unroute(node);\n", "")],
+    # rotate_test calls (C2, N13): make-before-break, the slot freed at Drain and a redial at once;
+    # the new link's open closes the draining lane, so the held call ends connection_aborted
+    "rotate-early-redial": [(HOST, "\t\t\t\treturn start_drain(k, link.peer, here.rotate_by, true);",
+                             "\t\t\t\tstart_drain(k, link.peer, here.rotate_by, true);\n\t\t\t\there.lanes[{link.peer, LinkLane::Bulk}].link = nullptr;\n\t\t\t\treturn pump(k, link.peer, LinkLane::Bulk);"),
+                            (LINKS, "|| slot.dialing || slot.offered || find(peer, lane))", "|| slot.dialing || slot.offered)"),
+                            (LINKS, "if (stopping_ || find(peer, lane) || slot.offered) {", "if (stopping_ || slot.offered) {"),
+                            (LINKS, "\t\tif (const auto *held = find(peer, lane))\n\t\t\treturn held == lapsed;\n\t\tconst auto it = slots_.find({peer, lane});\n\t\tif (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())\n\t\t\treturn false;",
+                             "\t\tconst auto it = slots_.find({peer, lane});")],
+    # rotate_test calls (C6): Bulk rotates by a graceful close at once, as Control (Links::retire)
+    "rotate-by-retire": [(HOST, "\t\tif (link.lane == LinkLane::Bulk)\n\t\t\tif (const auto it = here.rpc.find(link.peer);",
+                          "\t\tif (false)\n\t\t\tif (const auto it = here.rpc.find(link.peer);")],
+    # rotate_test drain-by (C7): the rotation's drain takes the idle drain's deadline
+    "rotate-drain-by-ignored": [(HOST, "return start_drain(k, link.peer, here.rotate_by, true);",
+                                 "return start_drain(k, link.peer, options_.rpc.drain_deadline, true);")],
+    # rotate_test handshake (C4): a link from a handshake begun before the rotate stays
+    "rotate-stale-kept": [(HOST, "const bool moved = link.rotation < loops_[k].links->rotation();", "const bool moved = false;")],
+    # rotate_test control (C5): Control links stay on the old context
+    "rotate-skips-control": [(HOST, "\t\tauto &here = loops_[k];\n\t\tif (link.connection->draining())\n\t\t\treturn;",
+                              "\t\tauto &here = loops_[k];\n\t\tif (link.connection->draining() || link.lane == LinkLane::Control)\n\t\t\treturn;")],
+    # rotate_test applied (C8): applied runs once loop 0 ran the reload, not every loop
+    "applied-early": [(HOST, "if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && *applied)",
+                       "if ((left->fetch_sub(1, std::memory_order_acq_rel), k == 0) && *applied)")],
+    # groups_test rotate-sender, rotate-receiver (C11): the drained close aborts, its queue lost
+    "rotate-drained-abort": [(HOST, "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.close();",
+                              "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.abort();")],
+    # groups_test rotate-held (N14): a draining link's slot takes a hello before its peer's stream is read out
+    "wins-while-reading": [(LINKS, "\t\tif (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())\n\t\t\treturn false;\n", "")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE
     "sigpipe-default": [("test/transport/rpc_host_test.cc", "\tstd::signal(SIGPIPE, SIG_IGN);", "\t(void)0;")],
 }

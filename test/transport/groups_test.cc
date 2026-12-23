@@ -1632,13 +1632,21 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 	admission.replacement_pool = {std::uint64_t{160} << 20, 4};  // the 64 MiB image's checkpoint
 	constexpr rpc::MethodId held_method = 10, echo_method = 11;
 	const GroupId g = groups_on(2, 1, 1)[0];
-	Cluster c(name, {g});
+	// Node 3's handlers and reading hook run on its loops from its construction to its
+	// destruction, so what they reach is declared before the Cluster, and node 3 is the Node
+	// before_start passes them (`c.nodes[3]` is null in both windows).
 	std::mutex held_mutex;
 	std::optional<RpcCall> held_call;  // at node 3, read and not answered
 	std::string held_request;
+	std::atomic<Node *> held_node{nullptr};
+	// N14: from the rotate on, node 3's Bulk connection reads nothing more until a hello for its
+	// lane is settled, so the leader's chunks in flight are still unread when it redials.
+	std::atomic<bool> reads_armed{false}, reads_held{false}, hello_settled{false}, hello_refused{false};
+	Cluster c(name, {g});
 	before_start = [&](Node &n) {
 		if (n.host.node != 3)
 			return;
+		held_node = &n;
 		auto &t = *n.host.transport;
 		t.handle(held_method, [&](RpcCall call, const rpc::Incoming &) -> std::optional<rpc::Events> {
 			auto request = std::make_shared<std::string>();
@@ -1668,15 +1676,15 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 			return e;
 		});
 	};
-	// N14: from the rotate on, node 3's Bulk connection reads nothing more until a hello for its
-	// lane is settled, so the leader's chunks in flight are still unread when it redials.
-	std::atomic<bool> reads_armed{false}, reads_held{false}, hello_settled{false}, hello_refused{false};
 	c.options_of = [&](NodeId n) {
 		HostTransportOptions o;
 		if (!hold_reads || n != 3)
 			return o;
 		o.links.connection.reading = [&](const Connection &connection) -> task::task<void> {
-			auto &three = *c.nodes[3];
+			Node *node = held_node.load();
+			if (!node)
+				co_return;
+			auto &three = *node;
 			const auto k = three.host.transport->bulk_loops() ? three.host.loops.size() - 1 : 0;
 			if (std::this_thread::get_id() != three.host.loops[k]->thread.get_id() || !reads_armed.exchange(false))
 				co_return;

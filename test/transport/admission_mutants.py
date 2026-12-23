@@ -34,7 +34,7 @@ mutant_commit.MUTANTS = {
     "join-ca-issuer-only": (T + "admission_join.h", "\tfor (const auto &c : cas)\n\t\tjoined.ca +=",
                             "\tfor (const auto &c : std::span(cas).first(1))\n\t\tjoined.ca +="),
     # pins (D6 item 3): Joined::ca keeps the offer's order, not the issuing CA first
-    "join-ca-offer-order": (T + "admission_join.h", "\tstd::rotate(cas.begin(), issuer, issuer + 1);\n", ""),
+    "join-ca-offer-order": (T + "admission_join.h", "\tstd::rotate(cas.begin(), issuer, issuer + 1);", "\t(void)issuer;"),
     # A1: a version 1 token reads as malformed, not version (issue)
     "token-no-version": (T + "admission_join.h", "\t\tthrow JoinRefused(JoinFault::version, \"the token is not version 2\");",
                          "\t\tthrow JoinRefused(JoinFault::malformed, \"the token is not version 2\");"),

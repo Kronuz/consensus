@@ -282,11 +282,16 @@ so calls wait for `calling`, `outgoing` and room (N4); its corpus `fuzz/corpus/r
 
 `groups_test rotate-sender` and `rotate-receiver` run `install`'s transfer with a 64 MiB image,
 a call held on the leader's Bulk link to the follower, and a rotate at either end mid-transfer:
-the image activated is byte-equal, every transfer frame sent is delivered once, `refused` and
-`malformed` 0 at the receiver, no node's term changes, the held call ok (control
-`rotate-drained-abort`, the drained close by `abort()`). `rotate-held` holds the receiver's reads
-of its old connection until it refuses the leader's redial hello: `refused` 0 (control
-`wins-while-reading`).
+the image activated is byte-equal, every transfer frame sent is delivered once and the transfer
+never reaches `snapshot_timeout` (15 s here, past the 5 s a sanitizer build takes for 64 MiB),
+`refused` and `malformed` 0 at the receiver, no node's term changes across the rotation (the
+terms are read once the receiver holds the leader's term, whatever election ran while it was cut
+off), the held call ok (control `rotate-drained-abort`, the drained close by `abort()`).
+`rotate-held` holds the receiver's reads of its old connection from the rotate until it settles
+the leader's redial hello, and the leader places a call meanwhile: with the reads held the
+transfer's next frames wait on the receiver, so the call is what the leader redials for. The
+hello meets the old link unread and is refused; the call is answered ok on the next link and
+`refused` is 0 (control `wins-while-reading`).
 
 `group-full`, `call-full`, `stream` and `reader` assert latency bounds a runner that stops the process can break (D100): they carry the ctest label `timing`, which `ctest -LE timing` skips; CI runs them.
 

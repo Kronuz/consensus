@@ -40,9 +40,9 @@ activity at its own tick before checking the timeout. The timeout counts from th
 transfer ends `timeout` after the last tick that saw a frame of it, never earlier.
 
 The timeout is the group's `Timing::snapshot_timeout` on a Driver (60 s by default). The
-leader's flight has the same length: a flight that fails (its frames lost, its session closed
-by a corrupt frame, the peer gone) ends at the leader's `snapshot_timeout` from its start,
-released `TimedOut`, and the leader starts a new flight once its retry delay passes.
+leader's flight ends on the same lack of progress (snapshot-progress.md): a flight that fails
+(its frames lost, its session closed by a corrupt frame, the peer gone) ends `snapshot_timeout`
+after its last Credit, or its start without one, released `TimedOut`, and the leader starts a new flight once its retry delay passes.
 
 `test/snapshot_first_flight_test.cc` runs both at the default flight length on a loop clock an
 hour past zero: `first` installs on the first flight, `gone` and `corrupt` end their first flight

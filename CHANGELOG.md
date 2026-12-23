@@ -6,6 +6,16 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-23
+
+### Added
+
+- `SnapshotProgress{peer, key}`, a Worker-internal `Event`: the Worker reports each chunk of a flight's image it verifies or the peer credits ([docs/mechanisms/snapshot-progress.md](docs/mechanisms/snapshot-progress.md)). A host submitting it gets `std::invalid_argument`, as for `SnapshotSourceReady`.
+
+### Fixed
+
+- A snapshot flight ends `TimedOut` `Timing::snapshot_timeout` after its last progress, not after its start: an image whose transfer takes longer than the timeout at the link's rate (750 MB at 100 Mbit/s under the 60 s default) restarted forever and never installed. A stalled flight is still released within one tick of the timeout (`snapshot_progress_test` `steady`, `stalled`, `silent`). A Core driven without a Worker keeps the flight length it had.
+
 ## 2026-12-22
 
 ### Added

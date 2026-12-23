@@ -451,7 +451,7 @@ public:
 			later(peer.retry_after, 0);
 			if (peer.snapshot_retry_clock) { later(*peer.snapshot_retry_clock, 1); }
 			if (!peer.flights.empty()) { later(peer.flights.front().sent, timing_.rpc_timeout); }
-			if (peer.snapshot) { later(peer.snapshot->started, timing_.snapshot_timeout); }
+			if (peer.snapshot) { later(peer.snapshot->active, timing_.snapshot_timeout); }
 			if (peer.snapshot && peer.keepalive) { later(peer.keepalive->sent, timing_.heartbeat); }
 		}
 		return at;
@@ -535,7 +535,8 @@ private:
 	// `recorded`: sent while a read lease may anchor at it (docs/mechanisms/read-lease.md).
 	struct Flight { Token rpc; Index previous, through; Token read_probe; std::uint64_t sent; bool keepalive = false, recorded = false; std::uint64_t bytes = 0; Index commit = 0; };
 	enum class SnapshotPhase { AwaitSource, Sending };
-	struct SnapshotFlight { SnapshotKey key; SnapshotPhase phase; std::uint64_t started; };
+	// `active`: when the flight began its phase or last progressed (docs/mechanisms/snapshot-progress.md).
+	struct SnapshotFlight { SnapshotKey key; SnapshotPhase phase; std::uint64_t active; };
 	// Up to `pipeline` Append RPCs and `window_bytes` in flight (D15), oldest first, `next`
 	// past the last; one flight at verified progress until a first success, and after a
 	// failure or timeout. A snapshot's keepalive flies outside the window. `lacks_base`: the
@@ -1020,13 +1021,19 @@ private:
 		auto found = peers_.find(ready.peer); if (found == peers_.end()) { return; } auto& peer = found->second;
 		if (!peer.snapshot || peer.snapshot->key != ready.key || peer.snapshot->phase != SnapshotPhase::AwaitSource || ready.key.leader_term != durable_.term) { return; }
 		if (ready.key.boundary != LogBoundary{base_index_, base_term_}) { release_snapshot(ready.peer, peer, SnapshotReleaseReason::Stale, output); return; }
-		peer.snapshot->phase = SnapshotPhase::Sending; peer.snapshot->started = now_; output.emplace_back(SnapshotTransmit{ready.peer, ready.key});
+		peer.snapshot->phase = SnapshotPhase::Sending; peer.snapshot->active = now_; output.emplace_back(SnapshotTransmit{ready.peer, ready.key});
 	}
 	void handle(SnapshotTransferFailed failure, Actions& output) {
 		if (busy() || role_ != Role::Leader || !valid_snapshot_key(failure.key)) { return; }
 		auto found = peers_.find(failure.peer); if (found == peers_.end() || !found->second.snapshot || found->second.snapshot->key != failure.key) { return; }
 		bool probe = found->second.snapshot->phase == SnapshotPhase::Sending;
 		release_snapshot(failure.peer, found->second, SnapshotReleaseReason::Unavailable, output, probe);
+	}
+	// Progress stamps the flight at this clock; it ends only snapshot_timeout without any.
+	void handle(SnapshotProgress progress, Actions&) {
+		if (role_ != Role::Leader) { return; }
+		auto found = peers_.find(progress.peer);
+		if (found != peers_.end() && found->second.snapshot && found->second.snapshot->key == progress.key) { found->second.snapshot->active = now_; }
 	}
 
 	std::optional<RejectReason> checkpoint_rejection(const LocalCheckpoint& request) const {
@@ -1909,7 +1916,7 @@ private:
 		bool heartbeat = now_ >= heartbeat_deadline_;
 		for (auto& [id, peer] : peers_) {
 			if (peer.snapshot && peer.snapshot->phase == SnapshotPhase::AwaitSource && peer.snapshot->key.boundary != LogBoundary{base_index_, base_term_}) { release_snapshot(id, peer, SnapshotReleaseReason::Stale, output); }
-			if (peer.snapshot && now_ - peer.snapshot->started >= timing_.snapshot_timeout) { release_snapshot(id, peer, SnapshotReleaseReason::TimedOut, output, true); }
+			if (peer.snapshot && now_ - peer.snapshot->active >= timing_.snapshot_timeout) { release_snapshot(id, peer, SnapshotReleaseReason::TimedOut, output, true); }
 			// A timed-out flight returns the peer to one flight at its verified progress, paced from the floor.
 			if (!peer.flights.empty() && now_ - peer.flights.front().sent >= timing_.rpc_timeout) { peer.reset_flights(peer.flights.front().previous + 1); peer.frame = frame_floor; }
 			if (peer.snapshot || (peer.flights.empty() && (heartbeat || peer.requested)) || peer.next <= last_index()) {

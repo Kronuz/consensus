@@ -576,7 +576,7 @@ public:
 		auto& oldest = source_->slots[source_->head]; source_->offset += oldest.count; auto final = oldest.final; oldest = {};
 		source_->head = (source_->head + 1) % source_->slots.size(); --source_->ready;
 		if (final) { source_->phase = SourcePhase::AwaitResult; }
-		return ValidationAck::Accepted;
+		source_progressed(); return ValidationAck::Accepted;
 	}
 	std::size_t snapshot_buffer_capacity() const noexcept { return (source_ ? source_->buffer.size() : 0) + (checkpoint_ ? 65536 : 0); }
 	ValidationAck source_peer_failed(NodeId peer) {
@@ -1120,7 +1120,7 @@ private:
 			if (source_ && source_->token == token && !closing_ && source_->phase != SourcePhase::Failed) {
 				auto& source = *source_;
 				if (kind == MaintenanceKind::SourceOpen) { source.verifier.emplace(std::static_pointer_cast<ArtifactOpen>(job)->take_verifier()); source.phase = SourcePhase::Verifying; }
-				else if (kind == MaintenanceKind::SourceVerify) { source.verifier->finish_read_next(std::static_pointer_cast<ArtifactRead>(job)); }
+				else if (kind == MaintenanceKind::SourceVerify) { source.verifier->finish_read_next(std::static_pointer_cast<ArtifactRead>(job)); source_progressed(); }
 				else {
 					auto bytes = std::static_pointer_cast<ArtifactRead>(job)->result(); auto slot = source.tail(); std::copy(bytes.begin(), bytes.end(), source.chunk(slot).begin());
 					if (next_source_chunk_ == std::numeric_limits<Token>::max()) { throw std::length_error("source chunk identity exhausted"); }
@@ -1182,6 +1182,10 @@ private:
 		for (auto peer : core_->peers()) { if (core_->awaiting_snapshot(peer)) { return true; } }
 		return false;
 	}
+	// A chunk of the source's image verified here or acknowledged by its peer: its flight progressed.
+	void source_progressed() {
+		if (core_->snapshot_active(source_->peer, source_->key)) { ingest(core_->step(SnapshotProgress{source_->peer, source_->key})); }
+	}
 	void source_one() {
 		refresh_source();
 		if (!source_) {
@@ -1207,7 +1211,7 @@ private:
 			source.verifier = store_.begin_published_verification(source.selection);
 			if (source.verifier) { source.phase = SourcePhase::Verifying; } else { source.phase = SourcePhase::Failed; }
 		} else if (source.phase == SourcePhase::Verifying) {
-			if (source.verifier->offset() < source.descriptor.application_bytes) { if (scheduling_.async_storage) { start_maintenance_io(source.verifier->begin_read_next(65536), MaintenanceKind::SourceVerify); } else { source.verifier->read_next(source.chunk(0)); } }
+			if (source.verifier->offset() < source.descriptor.application_bytes) { if (scheduling_.async_storage) { start_maintenance_io(source.verifier->begin_read_next(65536), MaintenanceKind::SourceVerify); } else { source.verifier->read_next(source.chunk(0)); source_progressed(); } }
 			else { source.reader.emplace(std::move(*source.verifier).finish()); source.verifier.reset(); source.phase = SourcePhase::Ready; }
 		} else if (source.phase == SourcePhase::Ready || source.phase == SourcePhase::Failed) {
 			if (core_->busy() || !output_.empty() || completion_ || persist_ || application_ || cutover_debt_) { return; }

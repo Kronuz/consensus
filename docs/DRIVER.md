@@ -473,7 +473,8 @@ per-frame rule admitted the source); a frame that does not decode, or does not f
 transfer's sequence, ends that peer's transfer here. Received frames queue per group
 (`GroupOptions::inbox` of them; more are dropped and counted). Nothing retransmits a frame: a
 transfer that lost one (a refused or dropped frame, a connection that ended) stalls until the
-leader's `Timing::snapshot_timeout`, and the leader then starts it over. The follower ends its
+leader's `Timing::snapshot_timeout` passes without a Credit, and the leader then starts it over
+(docs/mechanisms/snapshot-progress.md). The follower ends its
 side after its own `snapshot_timeout` without a frame, a resting group included (it wakes for
 that deadline). Once the final chunk arrives, the image waits for `validated` or
 `validation_failed` however long it takes. Until the image ends, the follower's `repair`,
@@ -492,8 +493,8 @@ its pinned files here), on its own time, then answers on the loop:
 - `validation_failed(group, token)`: the replacement is discarded and the follower keeps its
   state; the leader hears a failed transfer and tries again later.
 
-A transfer must finish, validation included, within the leader's `Timing::snapshot_timeout` of
-its start, or the leader cancels it (its `SnapshotReleased`, reason timed out); an answer for a
+A transfer must keep moving: its validation must finish within the leader's
+`Timing::snapshot_timeout` of its last Credit, or the leader cancels it (its `SnapshotReleased`, reason timed out); an answer for a
 transfer that ended, or a token that is not the current one, is dropped and counted. An
 application whose preparation is long keeps what it prepared and resumes it on the next try.
 

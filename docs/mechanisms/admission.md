@@ -254,6 +254,11 @@ node). The messages of the faults that existed before keep their text.
   the token's CA certificate (`ca`, it receives 0 bytes); nothing signed for any of them. Then two
   joins with one saved key at once and a retry get node 5 and one certificate, another key node
   6; node 5 calls node 1, which pins its key at its first join.
+- `pins` (D6, a member under A whose context trusts B and A, signing under B): pins {A, B} and
+  {B, A} join, `Joined::ca` B then A; signing under A, the offer's second CA, `Joined::ca` is A then
+  B; pins {B} refused (`ca`); a certificate under a CA outside the offer refused (`issued`); a leaf
+  under either CA of a same-subject pair verifies by its AKID (controls `join-first-pin`,
+  `join-ca-issuer-only`, `join-ca-offer-order`, `join-unpinned-ca`, `join-unchained-issuer`).
 - `save`: through the sync seam, by value: a key save syncs 2 files and a `Joined::save` 5, with
   `F_FULLFSYNC` for 2 and 3 of them in full mode on macOS and none in plain mode or on Linux; the
   key, the CA and the certificate are 0600 under umask 022; an IO whose mode lets others read

@@ -1248,6 +1248,7 @@ void pins_case() {
 	auto assign = [](const JoinRequest &) -> task::task<Issuer::Assignment> { co_return Issuer::Assignment{5, JoinFault::refused, {}}; };
 	const auto prefix = ClusterCa(context("n1")->native_handle(), 1).prefix();
 	Issuer under_b(certificate("ca2").get(), key_of("ca2").get(), prefix, assign);
+	Issuer under_a(certificate("ca").get(), key_of("ca").get(), prefix, assign);
 	Issuer outside(certificate("rogue").get(), key_of("rogue").get(), prefix, assign);
 	std::atomic<Issuer *> issuer{&under_b};
 	Host one(1, "n1", 2, [&](JoinRequest r) { return issuer.load()->issue(std::move(r)); });
@@ -1277,9 +1278,18 @@ void pins_case() {
 	}
 	check(got == std::vector<Fingerprint>{b, a}, "pins {B, A}: the member under A, the second pin, joins as well");
 	check(fault_of([&] { joining({b}); }) == JoinFault::ca, "pins {B} at a member under A: ca, before the secret goes out");
+	issuer = &under_a;
+	got.clear();
+	try {
+		got = pins_of_pem(joining({a}).ca);
+	} catch (const std::exception &e) {
+		std::printf("  pins {A}, issued under A: %s\n", e.what());
+	}
+	check(got == std::vector<Fingerprint>{a, b}, "issued under A, the offer's second CA: Joined::ca is A then B, the issuer first");
 	issuer = &outside;
 	check(fault_of([&] { joining({a, b}); }) == JoinFault::issued, "a certificate under a CA outside the offer: issued");
-	check(under_b.signatures() == 2 && outside.signatures() == 1, "the member signed for the two joins and the outside one only");
+	check(under_b.signatures() == 2 && under_a.signatures() == 1 && outside.signatures() == 1,
+		  "the member signed for each join once");
 	joiner.join();
 	one.stop();
 	// A same-subject pair: ca3 has ca's subject; the leaf's AKID picks it.

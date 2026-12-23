@@ -217,8 +217,16 @@ Two rules keep break-before-make. The end that closed first may still be reading
 frames when the peer, done, redials: `Links::wins` refuses a hello while the slot's draining
 link has not read its peer's stream to close_notify (`Connection::read_out`), so no frame sent on
 the old link arrives after its replacement and is refused as stale. The refused dialer redials
-after `redial`; a Bulk dial that made no link redials for queued groups' frames as for calls
-(`waiting`), so a transfer never waits for its own timeout. Control carries Raft messages, which
+after `redial`, so a transfer never waits for its own timeout. What a Bulk dial that made no link
+redials for (`waiting`):
+
+| Dial ended | Calls or a hold wait | Only groups' frames wait |
+|---|---|---|
+| `failed` (no connection: refused, unreachable, handshake failed) | redial after `redial`, to the calls' deadlines | no redial; the next send or link end dials |
+| `lost` (the hellos made no link: the peer refused, or its dial won) | redial after `redial` | redial after `redial` while within `dead_after` plus `redial` of the first lost dial in a row, the longest a peer's old link takes to read out or die |
+| `up`, or the lane takes a link | | the lost run ends |
+
+`remove_node` drops the node's queued Bulk frames, each counted `dropped`. Control carries Raft messages, which
 Raft resends; its end reports the node gone on each group loop, and the group's heartbeats over
 the redial keep its leader, so no term changes.
 
@@ -265,18 +273,19 @@ so calls wait for `calling`, `outgoing` and room (N4); its corpus `fuzz/corpus/r
 | Case | What it shows | Control |
 |---|---|---|
 | `calls` | a 64 KiB call held across a rotate at host 1 is answered ok, byte-equal; a call placed during the drain at each end waits and is answered ok after it; one after the drain ok; each end established Bulk twice, `rotated` 1; `connection_aborted` 0, `rotate_aborted` 0, `unverified` 0 | `rotate-early-redial` (make-before-break: the held call ends `connection_aborted`), `rotate-by-retire` |
-| `peer-calls` | 16 of host 2's calls in flight as host 1 rotates: host 2's ok equal host 1's served, the rest `not_processed` | |
+| `peer-calls` | 16 of host 2's calls in flight as host 1 rotates: host 2's ok equal host 1's served, the rest `not_processed`, at least one | |
 | `drain-by` | a call held past a 300 ms `drain_by` ends `connection_aborted` 302 ms after the rotate, `rotate_aborted` 1 | `rotate-drain-by-ignored` |
 | `handshake` | a Bulk dial held after its TLS handshake across a rotate: its link moves at once, the waiting call is answered ok on the next | `rotate-stale-kept` |
 | `control` | 40 control frames queued before a rotate and 20 sent while Control closes arrive once each | `rotate-skips-control` |
 | `applied` | `applied` waits for a held loop, runs once on loop 0; a plain reload moves no link | `applied-early` |
+| `redial` | one Bulk frame queued to a peer whose handshakes fail: at most 2 dials in 3 s, and `remove_node` drops it; to a peer whose `check_boot` refuses every hello (`dead_after` 1 s): 2 to 10 dials in 2.5 s, none in the next 2.5 s | `redial-after-failed`, `remove-keeps-frames`, `redial-unbounded`, `frames-not-waiting` (a lost dial does not redial for frames: 1 dial) |
 
 `groups_test rotate-sender` and `rotate-receiver` run `install`'s transfer with a 64 MiB image,
 a call held on the leader's Bulk link to the follower, and a rotate at either end mid-transfer:
 the image activated is byte-equal, every transfer frame sent is delivered once, `refused` and
 `malformed` 0 at the receiver, no node's term changes, the held call ok (control
 `rotate-drained-abort`, the drained close by `abort()`). `rotate-held` holds the receiver's reads
-of its old connection until the leader's redial hello is settled: `refused` 0 (control
+of its old connection until it refuses the leader's redial hello: `refused` 0 (control
 `wins-while-reading`).
 
 `group-full`, `call-full`, `stream` and `reader` assert latency bounds a runner that stops the process can break (D100): they carry the ctest label `timing`, which `ctest -LE timing` skips; CI runs them.

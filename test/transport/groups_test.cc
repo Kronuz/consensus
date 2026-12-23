@@ -1547,7 +1547,7 @@ bool checkpoint(Node &n, GroupId g) {
 	}
 	if (!until([&] { auto s = n.state(g); return s && s->applied >= at.index; }, 10'000))
 		return false;
-	auto e = n.attempt(g, [g, at, image](Driver<GroupSink> *d) { return checkpointing(d, g, at, image); }, 10s);
+	auto e = n.attempt(g, [g, at, image](Driver<GroupSink> *d) { return checkpointing(d, g, at, image); }, image_filler > (std::size_t{1} << 20) ? 60s : 10s);  // a 64 MiB image: 1,024 chunks
 	if (e) {
 		try {
 			std::rethrow_exception(e);

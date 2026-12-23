@@ -109,6 +109,15 @@ MUTANTS = {
                               "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.abort();")],
     # groups_test rotate-held (N14): a draining link's slot takes a hello before its peer's stream is read out
     "wins-while-reading": [(LINKS, "\t\tif (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())\n\t\t\treturn false;\n", "")],
+    # rotate_test redial (R4's bound): a failed dial re-arms the redial for queued frames
+    "redial-after-failed": [(HOST, "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
+    # rotate_test redial: lost dials re-arm for queued frames with no end
+    "redial-unbounded": [(HOST, "\t\treturn here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);", "\t\treturn window != 0;")],
+    # rotate_test redial: remove_node leaves the removed node's queued frames
+    "remove-keeps-frames": [(HOST, "\t\t\tif (auto it = there.lanes.find({node, LinkLane::Bulk}); it != there.lanes.end())\n\t\t\t\tdrop(there, it->second);\n", "")],
+    # rotate_test redial (R4): lost dials do not redial for queued frames
+    "frames-not-waiting": [(HOST, "\t\tif (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)\n\t\t\treturn false;",
+                            "\t\tif (true)\n\t\t\treturn false;")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE
     "sigpipe-default": [("test/transport/rpc_host_test.cc", "\tstd::signal(SIGPIPE, SIG_IGN);", "\t(void)0;")],
 }

@@ -533,6 +533,8 @@ class HostTransport {
 		on(bulk_loop_of_node(node), [this, node] {
 			auto &there = loops_[bulk_loop_of_node(node)];
 			there.links->unroute(node);
+			if (auto it = there.lanes.find({node, LinkLane::Bulk}); it != there.lanes.end())
+				drop(there, it->second);
 			if (auto it = there.rpc.find(node); it != there.rpc.end()) {
 				close_rpc(it->second);  // now, so a call posted before the aborted link ends dials anew
 				fail(it->second, rpc::Outcome::not_connected);
@@ -842,6 +844,7 @@ class HostTransport {
 		Ring rings[2];
 		const Link *link = nullptr;
 		std::uint64_t generation = 0, dial_after = 0;
+		std::uint64_t lost_since = 0;  // the first of the lost dials in a row, 0 after any other end
 		bool dialing = false, lane_turn = false;  // lane_turn: Bulk's next chunk is the RPC lane's (D1)
 		bool grouped = false;  // the connection carried a group's frame either way: no lane_idle (D7)
 	};
@@ -1004,6 +1007,16 @@ class HostTransport {
 		if (!a.in && a.control.empty() && a.data.empty() && !a.outstanding)
 			lane.active.erase(id);
 	}
+	// A removed node's queued frames go, each counted dropped.
+	static void drop(Loop &here, Lane &lane) {
+		for (auto &[id, a] : lane.active) {
+			here.stats.dropped += a.control.size() + a.data.size();
+			here.stats.uncredited -= a.outstanding;
+		}
+		lane.active.clear();
+		for (auto &r : lane.rings)
+			r = {};
+	}
 	// A batch's records join what the lane owes (Owing).
 	void owe(Lane &lane, std::vector<Owed> owed, HostTransportStats &stats) {
 		const auto held = lane.owed.held();
@@ -1085,10 +1098,11 @@ class HostTransport {
 					[this, k, node, which](std::exception_ptr, std::optional<Dialed> dialed) {
 						auto &lane = loops_[k].lanes[{node, which}];
 						lane.dialing = false;
+						const auto now = loops_[k].at.scheduler.now();
+						lane.lost_since = dialed == Dialed::lost ? (lane.lost_since ? lane.lost_since : now) : 0;
 						if (lane.link || dialed == Dialed::up)
 							return;
-						lane.dial_after = loops_[k].at.scheduler.now() +
-										  std::uint64_t(std::chrono::nanoseconds(options_.redial).count());
+						lane.dial_after = now + std::uint64_t(std::chrono::nanoseconds(options_.redial).count());
 						if (which != LinkLane::Bulk)
 							return;  // Control's frames dial again with the group's next send (Raft resends)
 						auto &peer = loops_[k].rpc[node];
@@ -1100,12 +1114,19 @@ class HostTransport {
 						}
 					});
 	}
-	// On Bulk to `node`: calls, a hold, or groups' frames (a transfer's) wait for a connection.
+	// On Bulk to `node`: calls or a hold wait for a connection, or groups' frames (a transfer's)
+	// after lost dials, a peer's hello refusing the redial while its old link reads out: a window
+	// of dead_after and one redial spacing from the first, as the old link reads out or dies by then.
 	bool waiting(std::uint32_t k, kronuz::consensus::NodeId node) {
 		auto &here = loops_[k];
 		const auto &peer = here.rpc[node];
+		if (!peer.pending.empty() || peer.holds)
+			return true;
 		const auto it = here.lanes.find({node, LinkLane::Bulk});
-		return !peer.pending.empty() || peer.holds || (it != here.lanes.end() && !it->second.active.empty());
+		if (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)
+			return false;
+		const auto window = std::chrono::nanoseconds(options_.links.connection.dead_after + options_.redial).count();
+		return here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);
 	}
 	// Links::dial in its halves: failed when it made no connection (refused, unreachable, or the
 	// TLS handshake failed), lost when the hellos did not make it the link (the peer's dial won,
@@ -1215,6 +1236,7 @@ class HostTransport {
 		auto &lane = loops_[k].lanes[{link.peer, link.lane}];
 		++loops_[k].stats.links;
 		lane.link = &link;
+		lane.lost_since = 0;
 		const auto generation = ++lane.generation;
 		reset(lane, loops_[k].stats);
 		link.connection->on_read = [this, k, &link, generation] { read(k, link, generation); };

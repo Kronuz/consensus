@@ -14,6 +14,11 @@
 //              (control: rotate-stale-kept)
 //   control    C5: every control frame queued before a rotate, and those sent while the Control link
 //              closes, arrive once (control: rotate-skips-control)
+//   redial     R4's bound: one Bulk frame queued to a peer whose every TLS handshake fails dials
+//              at most twice in 3 s, and remove_node drops it (controls: redial-after-failed,
+//              remove-keeps-frames); to a peer refusing every hello it redials only within
+//              dead_after and one redial spacing of the first refusal, at least twice (controls:
+//              redial-unbounded, frames-not-waiting)
 //   applied    C8: `applied` runs once, on loop 0, after every loop ran the reload; a held loop
 //              delays it (control: applied-early)
 //   consensus_transport_rotate_test <fixture dir> case
@@ -228,6 +233,7 @@ void peer_calls() {
 	std::printf("peer-calls: of %d calls, %llu ok (host 1 served %llu), %llu not_processed, %llu other\n", K, (unsigned long long)answered_ok,
 				(unsigned long long)served, (unsigned long long)refused, (unsigned long long)other);
 	check(c, other == 0 && answered_ok == served && answered_ok + refused == K, "C3: host 1's unstarted calls end not_processed at host 2, by count");
+	check(c, refused > 0, "C3: some call was unstarted at the Drain");
 	check(c, two.ended(rpc::Outcome::connection_aborted) == 0 && one.ended(rpc::Outcome::connection_aborted) == 0, "no call ends connection_aborted");
 	one.stop();
 	two.stop();
@@ -290,6 +296,84 @@ void handshake() {
 	check(c, one.ended(rpc::Outcome::connection_aborted) == 0 && one.total(&HostTransportStats::rotate_aborted) == 0, "C4: 0 aborts");
 	one.stop();
 	two.stop();
+}
+
+// Sums a host's LinkStats counter over its loops.
+std::uint64_t links_total(const Host &h, std::uint64_t LinkStats::*counter) {
+	std::uint64_t sum = 0;
+	for (std::uint32_t k = 0; k != h.loops.size(); ++k)
+		sum += h.transport->link_stats(k).*counter;
+	return sum;
+}
+void queue_frame(Host &h, NodeId to) {
+	const GroupId g = groups_on(h.groups, 0, 1)[0];
+	h.stores({g});
+	h.loops[0]->at([&] {
+		send_transfer(*h.transport, 0, g, h.node, to, to, std::string("RFTXFR01") + std::string(1000, 'x'));
+		return 0;
+	});
+}
+void redial() {
+	const char *c = "redial";
+	{
+		asio::io_context io;
+		tcp::acceptor dead(io, {asio::ip::address_v4::loopback(), 0});  // accepts and closes: every handshake fails
+		std::atomic<int> accepts{0};
+		std::function<void()> next = [&] {
+			dead.async_accept([&](asio::error_code e, tcp::socket s) {
+				if (e)
+					return;
+				++accepts;
+				asio::error_code ignored;
+				s.close(ignored);
+				next();
+			});
+		};
+		next();
+		auto guard = asio::make_work_guard(io);
+		std::thread t([&] { io.run(); });
+		Host one(1, 1);
+		one.open({{2, PeerAddress{"127.0.0.1", dead.local_endpoint().port()}}});
+		one.start();
+		queue_frame(one, 2);
+		std::this_thread::sleep_for(3s);
+		const int dials = accepts.load();
+		const auto dropped = one.total(&HostTransportStats::dropped);
+		one.control(2, [&] {
+			one.transport->remove_node(2);
+			return 0;
+		});
+		const bool gone = until([&] { return one.total(&HostTransportStats::dropped) == dropped + 1; }, 2s);
+		std::printf("redial: failed handshakes: %d dials in 3 s with one frame queued; remove_node dropped %llu\n", dials,
+					(unsigned long long)(one.total(&HostTransportStats::dropped) - dropped));
+		check(c, dials >= 1 && dials <= 2, "a frame queued to a peer whose handshakes fail dials at most twice");
+		check(c, gone, "remove_node drops the removed node's queued frame");
+		one.stop();
+		guard.reset();
+		io.stop();
+		t.join();
+	}
+	{
+		HostTransportOptions o1, o2;
+		o1.links.connection.dead_after = 1000ms;  // the lost-dial window: 1,000 + 200 ms
+		o2.links.check_boot = [](const NodeHello &, task::scheduler_ref) -> task::task<std::uint32_t> { co_return 1; };
+		Host one(1, 1), two(2, 1);
+		one.open(addresses({&two}), o1);
+		two.open(addresses({&one}), o2);
+		one.start();
+		two.start();
+		queue_frame(one, 2);
+		std::this_thread::sleep_for(2500ms);
+		const auto early = links_total(two, &LinkStats::boot_refused);
+		std::this_thread::sleep_for(2500ms);
+		const auto late = links_total(two, &LinkStats::boot_refused);
+		std::printf("redial: refused hellos: %llu dials in 2.5 s, %llu more in the next 2.5 s\n", (unsigned long long)early,
+					(unsigned long long)(late - early));
+		check(c, early >= 2 && early <= 10, "lost dials redial for the queued frame within the window");
+		check(c, late == early, "and stop past it");
+		one.stop();
+		two.stop();
+	}
 }
 
 void control() {
@@ -394,6 +478,8 @@ int main(int argc, char **argv) {
 		control();
 	else if (which == "applied")
 		applied();
+	else if (which == "redial")
+		redial();
 	else
 		return 2;
 	std::fflush(stdout);

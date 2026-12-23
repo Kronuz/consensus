@@ -298,11 +298,11 @@ void handshake() {
 	two.stop();
 }
 
-// Sums a host's LinkStats counter over its loops.
+// Sums a host's LinkStats counter over its loops, each read on its own loop (LinkStats are loop-owned).
 std::uint64_t links_total(const Host &h, std::uint64_t LinkStats::*counter) {
 	std::uint64_t sum = 0;
 	for (std::uint32_t k = 0; k != h.loops.size(); ++k)
-		sum += h.transport->link_stats(k).*counter;
+		sum += h.loops[k]->at([&] { return h.transport->link_stats(k).*counter; });
 	return sum;
 }
 void queue_frame(Host &h, NodeId to) {

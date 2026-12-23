@@ -1198,6 +1198,96 @@ template <class F> std::optional<JoinFault> fault_of(F f) {
 	return std::nullopt;
 }
 
+// consensus-rotate A4 (Xapiand's D6): join over a set of pins, a member mid-replacement. Node 1's
+// leaf is under ca (A), its context trusts ca2 (B) and A, and its issuer signs under B.
+std::vector<Fingerprint> pins_of_pem(const std::string &bundle) {
+	std::unique_ptr<BIO, decltype(&BIO_free)> input(BIO_new_mem_buf(bundle.data(), int(bundle.size())), BIO_free);
+	std::vector<Fingerprint> r;
+	while (X509 *c = PEM_read_bio_X509(input.get(), nullptr, nullptr, nullptr)) {
+		r.push_back(key_pin(c));
+		X509_free(c);
+	}
+	ERR_clear_error();
+	return r;
+}
+// Real TLS records over an OpenSSL BIO pair (authentication_test's): whether both ends finished.
+bool bio_handshake(SSL *server, SSL *client) {
+	BIO *first = nullptr, *second = nullptr;
+	if (BIO_new_bio_pair(&first, 0, &second, 0) != 1)
+		return false;
+	SSL_set_bio(server, first, first);
+	SSL_set_bio(client, second, second);
+	SSL_set_accept_state(server);
+	SSL_set_connect_state(client);
+	for (unsigned turn = 0; turn != 100; ++turn) {
+		for (auto *ssl : {client, server})
+			if (!SSL_is_init_finished(ssl)) {
+				const auto r = SSL_do_handshake(ssl);
+				if (r != 1 && SSL_get_error(ssl, r) != SSL_ERROR_WANT_READ && SSL_get_error(ssl, r) != SSL_ERROR_WANT_WRITE) {
+					ERR_clear_error();
+					return false;
+				}
+			}
+		if (SSL_is_init_finished(server) && SSL_is_init_finished(client))
+			return true;
+	}
+	return false;
+}
+// NodePins::verifies at node 1 trusting `bundle` for a peer presenting `leaf`'s certificate.
+bool verifies_under(const std::string &bundle, const std::string &leaf) {
+	auto own = context("n1", bundle), peer = context(leaf, "twin");
+	NodePins pins(1, {{1, pin_of("n1")}, {2, pin_of(leaf)}}, own->native_handle(), pre_approved_pins());
+	std::unique_ptr<SSL, decltype(&SSL_free)> server(SSL_new(own->native_handle()), SSL_free), client(SSL_new(peer->native_handle()), SSL_free);
+	return bio_handshake(server.get(), client.get()) && pins.verifies(server.get());
+}
+void pins_case() {
+	const auto a = pin_of("ca"), b = pin_of("ca2");
+	Identity cluster{};
+	cluster.fill('K');  // Host's
+	const std::string secret(join_secret_bytes, 's');
+	auto assign = [](const JoinRequest &) -> task::task<Issuer::Assignment> { co_return Issuer::Assignment{5, JoinFault::refused, {}}; };
+	const auto prefix = ClusterCa(context("n1")->native_handle(), 1).prefix();
+	Issuer under_b(certificate("ca2").get(), key_of("ca2").get(), prefix, assign);
+	Issuer outside(certificate("rogue").get(), key_of("rogue").get(), prefix, assign);
+	std::atomic<Issuer *> issuer{&under_b};
+	Host one(1, "n1", 2, [&](JoinRequest r) { return issuer.load()->issue(std::move(r)); });
+	one.transport->reload(context("n1", "bundle"));  // the offer and the checks: B and A
+	one.start();
+	const tcp::endpoint endpoint = one.acceptor.local_endpoint();
+	Loop joiner;
+	joiner.thread = std::thread([&] { joiner.io.run(); });
+	auto joining = [&](std::vector<Fingerprint> pins) {
+		return run(joiner, join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), endpoint, cluster, std::move(pins),
+								secret, fresh_join_key()));
+	};
+	std::vector<Fingerprint> got;
+	try {
+		const auto joined = joining({a, b});
+		got = pins_of_pem(joined.ca);
+		std::printf("  pins {A, B}: node %llu, Joined::ca holds %zu CAs\n", (unsigned long long)joined.node, got.size());
+	} catch (const std::exception &e) {
+		std::printf("  pins {A, B}: %s\n", e.what());
+	}
+	check(got == std::vector<Fingerprint>{b, a}, "pins {A, B} at a member under A, issued under B: joins, Joined::ca is B then A");
+	got.clear();
+	try {
+		got = pins_of_pem(joining({b, a}).ca);
+	} catch (const std::exception &e) {
+		std::printf("  pins {B, A}: %s\n", e.what());
+	}
+	check(got == std::vector<Fingerprint>{b, a}, "pins {B, A}: the member under A, the second pin, joins as well");
+	check(fault_of([&] { joining({b}); }) == JoinFault::ca, "pins {B} at a member under A: ca, before the secret goes out");
+	issuer = &outside;
+	check(fault_of([&] { joining({a, b}); }) == JoinFault::issued, "a certificate under a CA outside the offer: issued");
+	check(under_b.signatures() == 2 && outside.signatures() == 1, "the member signed for the two joins and the outside one only");
+	joiner.join();
+	one.stop();
+	// A same-subject pair: ca3 has ca's subject; the leaf's AKID picks it.
+	check(verifies_under("twin", "n2c3") && verifies_under("twin", "n2"),
+		  "NodePins::verifies takes a leaf under either CA of a same-subject pair (by AKID)");
+	check(!verifies_under("ca", "n2c3"), "and refuses one under ca3 when only ca is trusted");
+}
+
 // Token v2 and the DTJN0002 exchange (A1, A2), on the member's transport port.
 void issue_case() {
 	const auto ca = certificate("ca");
@@ -1250,7 +1340,7 @@ void issue_case() {
 	kronuz::journal::PosixIO identity(dir, {kronuz::journal::FlushMode::full});
 	save_join_key(identity, key);
 	auto joining = [&](JoinToken t, std::string k, NodeId requested = 0) {
-		return join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), endpoint, std::move(t), std::move(k),
+		return join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), endpoint, t.cluster, {t.ca}, t.secret, std::move(k),
 					"detail", requested);
 	};
 	auto attempt = [&](JoinToken t, NodeId requested = 0) {
@@ -1283,7 +1373,7 @@ void issue_case() {
 		auto received = start(fake, impostor(listener, context("rogue3"), ca.get(), task::scheduler_ref::of(fake.scheduler)));
 		std::optional<JoinFault> fault;
 		try {
-			run(joiner, join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), listener.local_endpoint(), token, key));
+			run(joiner, join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), listener.local_endpoint(), token.cluster, {token.ca}, token.secret, key));
 		} catch (const JoinRefused &e) {
 			std::printf("  %s\n", e.what());
 			fault = e.fault;
@@ -1386,7 +1476,7 @@ void flood_case() {
 		workers.emplace_back([&] {
 			while (flooding) {
 				try {
-					run(joiner, join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), one.endpoint6(), token,
+					run(joiner, join(joiner.io.get_executor(), task::scheduler_ref::of(joiner.scheduler), one.endpoint6(), token.cluster, {token.ca}, token.secret,
 									 fresh_join_key()));
 					++joined;
 				} catch (...) {
@@ -1739,17 +1829,19 @@ void crash_case() {
 
 int main(int argc, char **argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> policy|join|refused|renew|remove|epoch|issue|save|crash|expired|reload|flood|boot|redial|forged|short [ca|pins]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> policy|pins|join|refused|renew|remove|epoch|issue|save|crash|expired|reload|flood|boot|redial|forged|short [ca|pins]\n", argv[0]);
 		return 2;
 	}
 	fixture = argv[1];
 	const std::string which = argv[2];
 	by_ca = argc < 4 || std::string(argv[3]) == "ca" || std::string(argv[3]) == "crossed";
-	const bool one_policy = which == "policy" || which == "issue" || which == "save" || which == "crash" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged" || which == "short";
+	const bool one_policy = which == "policy" || which == "pins" || which == "issue" || which == "save" || which == "crash" || which == "expired" || which == "reload" || which == "flood" || which == "boot" || which == "redial" || which == "forged" || which == "short";
 	std::printf("%s (%s)\n", which.c_str(), one_policy || by_ca ? "cluster CA" : "pre-approved pins");
 	watchdog(120s);
 	if (which == "policy")
 		policy_case();
+	else if (which == "pins")
+		pins_case();
 	else if (which == "join")
 		join_case();
 	else if (which == "refused")

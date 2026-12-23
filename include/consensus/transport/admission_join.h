@@ -897,7 +897,7 @@ inline reactor::tls::Options joined_files(const std::filesystem::path &directory
 // What a joiner holds once issued: its node, its own key, its certificate and the CA's, as PEM.
 struct Joined {
 	kronuz::consensus::NodeId node = 0;
-	std::string key, certificate, ca;
+	std::string key, certificate, ca;  // ca: the issuing CA's PEM, then the offer's other CAs'
 	// Writes the key, the CA and the certificate (joined_files) through `io`, as save_join_key
 	// does, the key owner-only. The certificate goes last, so a crash before it leaves the saved
 	// key and the old certificate, which joins again as the same node. Throws std::system_error
@@ -908,17 +908,19 @@ struct Joined {
 	}
 };
 
-// Joins the cluster through the member at `endpoint` with `token` and the caller's saved `key`
-// (PEM), asking to be node `requested` (0: the hook's choice), with `detail` for the hook. The
-// member's cluster, and its leaf's chain to the CA the token pins, are checked before the secret
-// goes out; the issued certificate against the key and the CA. Throws JoinRefused with the
-// fault, or std::system_error when the connection fails or `limit` passes.
+// Joins `cluster` through the member at `endpoint` with `secret` and the caller's saved `key`
+// (PEM), asking to be node `requested` (0: the hook's choice), with `detail` for the hook; a
+// token's caller passes {token.cluster, {token.ca}, token.secret}. Before the secret goes out, the
+// member's cluster is checked, and its leaf must chain to an offered CA whose key pin is in
+// `pins`; the issued certificate must hold the key and chain to any CA of the offer, which the
+// member vouched for. Joined::ca is the issuing CA, then the offer's others. Throws JoinRefused
+// with the fault, or std::system_error when the connection fails or `limit` passes.
 inline task::task<Joined> join(asio::any_io_executor executor, task::scheduler_ref loop, asio::ip::tcp::endpoint endpoint,
-							   JoinToken token, std::string key_pem, std::string detail = {},
-							   kronuz::consensus::NodeId requested = 0,
+							   kronuz::consensus::Identity cluster, std::vector<Fingerprint> pins, std::string secret,
+							   std::string key_pem, std::string detail = {}, kronuz::consensus::NodeId requested = 0,
 							   std::chrono::milliseconds limit = std::chrono::milliseconds(10000)) {
 	using namespace join_detail;
-	if (token.secret.size() > 255)
+	if (secret.size() > 255)
 		throw std::invalid_argument("join: a secret past 255 bytes");
 	auto key = key_of(key_pem);
 	Request csr(X509_REQ_new());
@@ -939,18 +941,19 @@ inline task::task<Joined> join(asio::any_io_executor executor, task::scheduler_r
 	co_await write_bytes(stream.next_layer(), std::string(join_magic));
 	co_await handshake(stream, asio::ssl::stream_base::client);
 	const auto offer = decode_join_offer(co_await read_frame(stream));
-	if (offer.cluster != token.cluster)
+	if (offer.cluster != cluster)
 		throw JoinRefused(JoinFault::cluster, "the member is another cluster's");
-	Certificate ca;
+	std::vector<Certificate> cas;
 	for (const auto &bytes : offer.cas)
-		if (auto c = certificate_of(bytes); c && key_pin(c.get()) == token.ca) {
-			ca = std::move(c);
-			break;
-		}
+		if (auto c = certificate_of(bytes))
+			cas.push_back(std::move(c));
 	Certificate member(SSL_get1_peer_certificate(stream.native_handle()));
-	if (!ca || !member || !chains_to(member.get(), SSL_get_peer_cert_chain(stream.native_handle()), ca.get()))
-		throw JoinRefused(JoinFault::ca, "the member does not hold the token's CA");
-	co_await write_frame(stream, encode_join_request({token.cluster, token.secret, requested, std::move(detail), der(csr.get()), {}}));
+	const auto pinned = [&](const Certificate &c) { return std::find(pins.begin(), pins.end(), key_pin(c.get())) != pins.end(); };
+	if (!member || std::none_of(cas.begin(), cas.end(), [&](const Certificate &c) {
+			return pinned(c) && chains_to(member.get(), SSL_get_peer_cert_chain(stream.native_handle()), c.get());
+		}))
+		throw JoinRefused(JoinFault::ca, "the member does not hold a pinned CA");
+	co_await write_frame(stream, encode_join_request({cluster, std::move(secret), requested, std::move(detail), der(csr.get()), {}}));
 	const auto answer = decode_join_answer(co_await read_frame(stream));
 	close(stream);
 	if (answer.fault)
@@ -959,14 +962,19 @@ inline task::task<Joined> join(asio::any_io_executor executor, task::scheduler_r
 							  (answer.reason.empty() ? std::string() : " (" + answer.reason + ")"),
 						  answer.reason);
 	auto certificate = certificate_of(answer.certificate);
-	if (!certificate || EVP_PKEY_eq(X509_get0_pubkey(certificate.get()), key.get()) != 1 ||
-		!chains_to(certificate.get(), nullptr, ca.get()) || ClusterCa::prefix_of(certificate.get(), answer.node).empty())
+	const auto issuer = !certificate ? cas.end() : std::find_if(cas.begin(), cas.end(), [&](const Certificate &c) {
+		return chains_to(certificate.get(), nullptr, c.get());
+	});
+	if (issuer == cas.end() || EVP_PKEY_eq(X509_get0_pubkey(certificate.get()), key.get()) != 1 ||
+		ClusterCa::prefix_of(certificate.get(), answer.node).empty())
 		throw JoinRefused(JoinFault::issued, "the issued certificate is not this joiner's");
+	std::rotate(cas.begin(), issuer, issuer + 1);  // the issuing CA first, the others in the offer's order
 	Joined joined;
 	joined.node = answer.node;
 	joined.key = std::move(key_pem);
 	joined.certificate = pem([&](BIO *b) { return PEM_write_bio_X509(b, certificate.get()); });
-	joined.ca = pem([&](BIO *b) { return PEM_write_bio_X509(b, ca.get()); });
+	for (const auto &c : cas)
+		joined.ca += pem([&](BIO *b) { return PEM_write_bio_X509(b, c.get()); });
 	co_return joined;
 }
 } // namespace kronuz::consensus::transport

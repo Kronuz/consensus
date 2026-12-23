@@ -1,7 +1,9 @@
 # The admission tests' certificates: a cluster CA, and leaves whose URI names a node of cluster
 # kronuz.test (n1 to n4, n3b a re-keyed n3, n3r a renewed n3: its key, a new certificate), another
 # cluster's (other), none (bare), two nodes (twice), and node 3 signed by another CA (rogue3); a
-# second CA (ca2) signs n1's and n2's keys again (n1c2, n2c2), and a new key for node 1 (n1k).
+# second CA (ca2) signs n1's and n2's keys again (n1c2, n2c2), and a new key for node 1 (n1k);
+# ca3 has ca's subject and another key, and signs n2's key (n2c3); bundles: ca2 then ca
+# (bundle.pem), ca then ca3 (twin.pem).
 if(NOT DEFINED OUTPUT OR NOT DEFINED OPENSSL)
   message(FATAL_ERROR "admission fixture arguments missing")
 endif()
@@ -52,3 +54,15 @@ renewed(n3r n3 ca "spiffe://kronuz.test/node/3")
 renewed(n1c2 n1 ca2 "spiffe://kronuz.test/node/1")
 renewed(n2c2 n2 ca2 "spiffe://kronuz.test/node/2")
 leaf(n1k ca2 "spiffe://kronuz.test/node/1")
+run_openssl(req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=Admission-ca
+  -keyout ca3.key -out ca3.pem -addext basicConstraints=critical,CA:TRUE
+  -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash)
+renewed(n2c3 n2 ca3 "spiffe://kronuz.test/node/2")
+foreach(pair IN ITEMS "bundle;ca2;ca" "twin;ca;ca3")
+  list(GET pair 0 name)
+  list(GET pair 1 first)
+  list(GET pair 2 second)
+  file(READ "${OUTPUT}/${first}.pem" a)
+  file(READ "${OUTPUT}/${second}.pem" b)
+  file(WRITE "${OUTPUT}/${name}.pem" "${a}${b}")
+endforeach()

@@ -61,12 +61,17 @@ struct Link {
 	bool dialed = false;
 	std::uint32_t rpc = 0;   // the RPC lane's negotiated version, 0 when off (T1)
 	std::uint32_t wire = 0;  // the host transport's negotiated version (hello.md, "Versions")
+	std::uint64_t rotation = 0;  // the rotating reloads its Links had run when its handshake began
 };
 
 class Links {
   public:
 	using FrameHandler = std::function<void(const Link &, std::string_view)>;
 	using LinkHandler = std::function<void(const Link &)>;
+	// Where a connection began authenticating: the pins epoch and the rotation.
+	struct Since {
+		std::uint64_t epoch = 0, rotation = 0;
+	};
 
 	Links(asio::any_io_executor executor, task::scheduler_ref loop, std::shared_ptr<asio::ssl::context> tls,
 		  NodePins pins, kronuz::consensus::Identity cluster, std::map<kronuz::consensus::NodeId, PeerAddress> addresses,
@@ -145,9 +150,11 @@ class Links {
 						link->connection->abort();
 	}
 	// Takes `tls` for new connections (HostTransport::reload, after NodePins::reload) and aborts
-	// every link, established or offered, whose peer's chain no longer verifies.
-	void reload(std::shared_ptr<asio::ssl::context> tls) {
+	// every link, established or offered, whose peer's chain no longer verifies. A rotating reload
+	// also counts in rotation(): a link whose handshake began before it carries a lower one.
+	void reload(std::shared_ptr<asio::ssl::context> tls, bool rotate = false) {
 		tls_ = std::move(tls);
+		rotations_ += rotate;
 		for (auto &[key, slot] : slots_)
 			for (const auto *link : {slot.link.get(), slot.offered.get()})
 				if (link && !pins_.verifies(link->connection->native_handle())) {
@@ -161,6 +168,8 @@ class Links {
 		options_.directory = directory;
 	}
 	bool drained() const noexcept { return !tasks_ && !incoming_.load(std::memory_order_acquire); }
+	// The rotating reloads run here so far (Link::rotation).
+	std::uint64_t rotation() const noexcept { return rotations_; }
 	// The established, undrained link to `peer` on `lane`, or null.
 	const Link *find(kronuz::consensus::NodeId peer, LinkLane lane) const noexcept {
 		const auto it = slots_.find({peer, lane});
@@ -184,7 +193,7 @@ class Links {
 			co_return nullptr;
 		Task running(*this);
 		slot.dialing = true;
-		const auto since = pins_.epoch();  // before the handshake authenticates against the pins
+		const Since since{pins_.epoch(), rotations_};  // before the handshake authenticates against the pins
 		std::shared_ptr<Connection> connection;
 		try {
 			auto socket = co_await race(peer);
@@ -285,7 +294,7 @@ class Links {
 			}
 		}
 		auto connection = std::make_shared<Connection>(loop_, std::move(socket), tls_, false, options_.connection);
-		const auto since = pins_.epoch();
+		const Since since{pins_.epoch(), rotations_};
 		live(connection, since);
 		admit(source, connection.get(), [connection] { connection->abort(); });
 		kronuz::consensus::NodeId peer = 0;
@@ -328,9 +337,9 @@ class Links {
 	}
 	// The accepted side once `peer` is authenticated and its hello `remote` read: the tie-break and
 	// the reply. `moved`: the connection came from another loop's accept, which began
-	// authenticating it at that pins epoch.
+	// authenticating it at that pins epoch and rotation.
 	task::task<bool> adopt(kronuz::consensus::NodeId peer, std::shared_ptr<Connection> connection, NodeHello remote,
-						   std::optional<std::uint64_t> moved = std::nullopt) {
+						   std::optional<Since> moved = std::nullopt) {
 		Task running(*this);
 		if (moved) {
 			live(connection, *moved);
@@ -492,13 +501,17 @@ class Links {
 		return {pins_.local(), lane, false, cluster_, fresh_connection_identity(), options_.rpc_min, options_.rpc_max,
 				options_.wire_min, options_.wire_max, options_.limits, options_.boot, options_.directory, 0};
 	}
-	// The tie-break (T6) for an incoming hello from `peer`: an undrained link of the lane wins;
-	// else, when this host's own dial already offered its hello, the dial of the lower node wins.
-	// `lapsed`, a held or offered link whose boot check refuses now, never wins.
+	// The tie-break (T6) for an incoming hello from `peer`: an undrained link of the lane wins, and
+	// so does a draining one until the peer's stream on it is read out, so no frame the peer sent
+	// there arrives after its replacement (rpc-lane.md, Rotation); else, when this host's own dial
+	// already offered its hello, the dial of the lower node wins. `lapsed`, a held or offered link
+	// whose boot check refuses now, never wins.
 	bool wins(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed) const {
 		if (const auto *held = find(peer, lane))
 			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
+		if (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())
+			return false;
 		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
 		return !offered || offered == lapsed || peer < pins_.local();
 	}
@@ -520,7 +533,7 @@ class Links {
 		if (!pins_.verifies(link.connection->native_handle()))
 			return false;
 		const auto it = since_.find(link.connection.get());
-		return it != since_.end() && pins_.current(link.peer, it->second);
+		return it != since_.end() && pins_.current(link.peer, it->second.epoch);
 	}
 	// Makes `link` the lane's link: false when stopping, or its peer is not current().
 	bool reserve(const std::shared_ptr<Link> &link) {
@@ -528,6 +541,7 @@ class Links {
 			return false;
 		link->rpc = negotiate_rpc(link->local, link->remote);
 		link->wire = negotiate_wire(link->local, link->remote);
+		link->rotation = since_.at(link->connection.get()).rotation;
 		slots_[{link->peer, link->lane}].link = link;
 		return true;
 	}
@@ -554,7 +568,7 @@ class Links {
 		if (on_ended)
 			on_ended(*link);
 	}
-	void live(const std::shared_ptr<Connection> &connection, std::uint64_t since) {
+	void live(const std::shared_ptr<Connection> &connection, Since since) {
 		live_.push_back(connection);
 		since_[connection.get()] = since;
 	}
@@ -722,13 +736,14 @@ class Links {
 	std::shared_ptr<Shared> state_;
 	std::map<std::pair<kronuz::consensus::NodeId, LinkLane>, Slot> slots_;
 	std::vector<std::shared_ptr<Connection>> live_;
-	std::map<const Connection *, std::uint64_t> since_;  // the pins epoch each live connection began authenticating at
+	std::map<const Connection *, Since> since_;  // where each live connection began authenticating
 	std::vector<std::shared_ptr<Race>> races_;
 	task::cancel_source stop_;  // requested by stop(): the joins being served end
 	std::vector<Handshake> handshaking_;
 	std::vector<asio::ip::tcp::acceptor *> acceptors_;  // serve()'s, one per listening address
 	LinkStats stats_;
 	std::size_t tasks_ = 0;
+	std::uint64_t rotations_ = 0;
 	std::atomic<std::size_t> incoming_{0};  // accepts moving here from another loop's Links
 	bool stopping_ = false;
 };

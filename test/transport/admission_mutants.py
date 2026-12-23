@@ -24,9 +24,15 @@ mutant_commit.MUTANTS = {
     "any-token": (T + "admission_join.h", "\treturn CRYPTO_memcmp(presented.data(), digest.data(), digest.size()) == 0;",
                   "\treturn (void)presented, true;"),
     # A1: the joiner takes a member of another cluster (issue: the cluster token's secret goes out)
-    "join-any-cluster": (T + "admission_join.h", "\tif (offer.cluster != token.cluster)\n", "\tif (false)\n"),
-    # A1: the joiner takes the offer's first CA, whatever key the token pins (issue: ca)
-    "join-unpinned-ca": (T + "admission_join.h", "c && key_pin(c.get()) == token.ca) {", "c) {"),
+    "join-any-cluster": (T + "admission_join.h", "\tif (offer.cluster != cluster)\n", "\tif (false)\n"),
+    # A1: the joiner takes any offered CA, whatever keys it pins (issue: ca)
+    "join-unpinned-ca": (T + "admission_join.h", "return pinned(c) && chains_to(", "return chains_to("),
+    # consensus-rotate A4: the joiner checks its first pin only (pins: {B, A} at a member under A is refused ca)
+    "join-first-pin": (T + "admission_join.h", "std::find(pins.begin(), pins.end(), key_pin(c.get())) != pins.end()",
+                       "!pins.empty() && pins.front() == key_pin(c.get())"),
+    # consensus-rotate A4: Joined::ca holds the issuing CA alone (pins: B then A)
+    "join-ca-issuer-only": (T + "admission_join.h", "\tfor (const auto &c : cas)\n\t\tjoined.ca +=",
+                            "\tfor (const auto &c : std::span(cas).first(1))\n\t\tjoined.ca +="),
     # A1: a version 1 token reads as malformed, not version (issue)
     "token-no-version": (T + "admission_join.h", "\t\tthrow JoinRefused(JoinFault::version, \"the token is not version 2\");",
                          "\t\tthrow JoinRefused(JoinFault::malformed, \"the token is not version 2\");"),
@@ -58,10 +64,10 @@ mutant_commit.MUTANTS = {
     # connection_test peer_gone: a connection's writes raise SIGPIPE on a closed peer
     "send-signals": (T + "connection.h", "data, std::size_t(n), MSG_NOSIGNAL);", "data, std::size_t(n), 0);"),
     # R5: a connection authenticated before its node's removal still becomes a link (epoch_*)
-    "links-no-epoch": (T + "links.h", "return it != since_.end() && pins_.current(link.peer, it->second);", "return true;"),
+    "links-no-epoch": (T + "links.h", "return it != since_.end() && pins_.current(link.peer, it->second.epoch);", "return true;"),
     # the joiner sends its secret to a member whose own leaf is another CA's (issue)
     "join-unchained-issuer": (T + "admission_join.h",
-                              "!chains_to(member.get(), SSL_get_peer_cert_chain(stream.native_handle()), ca.get()))", "false)"),
+                              "return pinned(c) && chains_to(member.get(), SSL_get_peer_cert_chain(stream.native_handle()), c.get());", "return pinned(c);"),
     # Joined::save takes any IO's file mode for the key (save: a 0644 IO's key is written)
     "save-key-any-mode": (T + "admission_join.h", "\t\tif (file.secret && (handle->inspect().permissions & 077))\n",
                           "\t\tif (false)\n"),

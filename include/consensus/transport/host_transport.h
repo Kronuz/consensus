@@ -376,6 +376,19 @@ struct HostTransportStats {
 	// Links ended by a dead_after rule: the peer sent nothing (dead), or a write waited with no
 	// drain (stuck); and by any other failure (a socket, TLS or framing error, or an abort).
 	std::atomic<std::uint64_t> dead{0}, stuck{0}, failed{0};
+	// Rotating reloads (rpc-lane.md, Rotation): links this loop moved off an older context, and
+	// calls on them still started at the rotation's drain_by, which ended connection_aborted.
+	std::atomic<std::uint64_t> rotated{0}, rotate_aborted{0};
+};
+
+// How HostTransport::reload takes a new context. `rotate` moves every link made under an older one
+// with no call aborted before `drain_by`: Bulk drains its lane, then closes gracefully, and
+// Control closes gracefully; each dials again on demand. `applied` runs on loop 0 once every
+// loop ran the reload.
+struct Reload {
+	bool rotate = false;
+	std::chrono::milliseconds drain_by{5'000};
+	std::function<void()> applied;
 };
 
 // A loop of the host: where its tasks run and its sockets wait.
@@ -529,17 +542,26 @@ class HostTransport {
 
 	// From any thread: `tls`, a context with this node's renewed certificate (the same key) or a
 	// new CA bundle, replaces the host's. New connections use it, every check verifies against
-	// its CAs, and each loop then aborts the links whose peer's chain no longer verifies. Throws
-	// std::invalid_argument when its certificate is not this node's key.
-	void reload(std::shared_ptr<asio::ssl::context> tls) {
+	// its CAs, and each loop then aborts the links whose peer's chain no longer verifies, and
+	// with `how.rotate` moves the others (Reload). Throws std::invalid_argument when its
+	// certificate is not this node's key.
+	void reload(std::shared_ptr<asio::ssl::context> tls, Reload how = {}) {
 		if (!tls)
 			throw std::invalid_argument("host transport: reload without a context");
 		cache_certificates(*tls);  // before any loop handshakes with it
 		loops_[0].links->pins().reload(tls->native_handle());
 		if (joins_)
 			joins_->reload(tls);
-		for (auto &loop : loops_)
-			asio::post(loop.at.executor, [links = loop.links.get(), tls] { links->reload(tls); });
+		auto left = std::make_shared<std::atomic<std::size_t>>(loops_.size());
+		auto applied = std::make_shared<std::function<void()>>(std::move(how.applied));
+		for (std::uint32_t k = 0; k != loops_.size(); ++k)
+			on(k, [this, k, tls, rotate = how.rotate, by = how.drain_by, left, applied] {
+				loops_[k].links->reload(tls, rotate);
+				if (rotate)
+					rotate_links(k, by);
+				if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && *applied)
+					on(0, [applied] { (*applied)(); });
+			});
 	}
 	// From any thread: the boot this host's hellos carry, and the directory version that admitted
 	// it (0 before admission, M7), on every loop from its next connection on.
@@ -690,7 +712,7 @@ class HostTransport {
 				loop.draining = true;
 				for (auto &[node, peer] : loop.rpc) {
 					fail(peer, rpc::Outcome::not_processed);
-					start_drain(k, node);
+					start_drain(k, node, options_.rpc.drain_deadline);
 				}
 			});
 	}
@@ -854,6 +876,7 @@ class HostTransport {
 		std::size_t holds = 0;     // hold(node) without its release (T3)
 		std::size_t fetching = 0;  // this host's fetches awaiting the peer (D8)
 		bool feeding = false;
+		bool rotating = false;  // its drain is a rotation's: what drain_by ends counts in rotate_aborted
 	};
 	struct Loop {
 		HostLoop at;
@@ -871,6 +894,7 @@ class HostTransport {
 		std::uint64_t serial = 0;
 		HostTransportStats stats;
 		bool flushing = false, stopping = false, draining = false;  // draining: drain() ran, calls end not_processed
+		std::chrono::milliseconds rotate_by{};  // the last rotating reload's drain_by
 		std::map<kronuz::consensus::NodeId, RpcPeer> rpc;  // by peer node, for the connections here
 		std::uint64_t rpc_ids = 0;
 		LaneStats lane_stats;
@@ -1049,10 +1073,9 @@ class HostTransport {
 		if (lane.dialing || here.stopping)
 			return;
 		if (const auto now = here.at.scheduler.now(); now < lane.dial_after) {
-			// Calls or a hold waiting on Bulk dial once the spacing passes, not at their deadlines.
-			if (auto it = here.rpc.find(node); which == LinkLane::Bulk && it != here.rpc.end() &&
-											   (!it->second.pending.empty() || it->second.holds) && !it->second.redial) {
-				it->second.redial = rpc::Clock::now() + std::chrono::nanoseconds(lane.dial_after - now);
+			// What waits on Bulk dials once the spacing passes, not at its calls' deadlines.
+			if (which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {
+				here.rpc[node].redial = rpc::Clock::now() + std::chrono::nanoseconds(lane.dial_after - now);
 				arm(k, node);
 			}
 			return;
@@ -1066,16 +1089,23 @@ class HostTransport {
 							return;
 						lane.dial_after = loops_[k].at.scheduler.now() +
 										  std::uint64_t(std::chrono::nanoseconds(options_.redial).count());
-						const auto it = loops_[k].rpc.find(node);
-						if (which != LinkLane::Bulk || it == loops_[k].rpc.end())
-							return;
+						if (which != LinkLane::Bulk)
+							return;  // Control's frames dial again with the group's next send (Raft resends)
+						auto &peer = loops_[k].rpc[node];
 						if (dialed != Dialed::lost)
-							fail_again(it->second);
-						if (!it->second.pending.empty() || it->second.holds) {
-							it->second.redial = rpc::Clock::now() + options_.redial;  // calls wait to their deadlines
+							fail_again(peer);
+						if (waiting(k, node)) {
+							peer.redial = rpc::Clock::now() + options_.redial;  // calls wait to their deadlines
 							arm(k, node);
 						}
 					});
+	}
+	// On Bulk to `node`: calls, a hold, or groups' frames (a transfer's) wait for a connection.
+	bool waiting(std::uint32_t k, kronuz::consensus::NodeId node) {
+		auto &here = loops_[k];
+		const auto &peer = here.rpc[node];
+		const auto it = here.lanes.find({node, LinkLane::Bulk});
+		return !peer.pending.empty() || peer.holds || (it != here.lanes.end() && !it->second.active.empty());
 	}
 	// Links::dial in its halves: failed when it made no connection (refused, unreachable, or the
 	// TLS handshake failed), lost when the hellos did not make it the link (the peer's dial won,
@@ -1193,9 +1223,38 @@ class HostTransport {
 			if (lane.link)
 				feed(k, lane);
 		};
+		// A handshake begun before a rotating reload makes a link that moves at once (Rotation).
+		const bool moved = link.rotation < loops_[k].links->rotation();
 		if (link.lane == LinkLane::Bulk)
-			open_rpc(k, link);
+			open_rpc(k, link, moved);
+		if (moved)
+			rotate(k, link);
 		feed(k, lane);
+	}
+	// On loop k, a rotating reload: each link made under an older context moves.
+	void rotate_links(std::uint32_t k, std::chrono::milliseconds by) {
+		auto &here = loops_[k];
+		here.rotate_by = by;
+		for (auto &[key, lane] : here.lanes)
+			if (lane.link && lane.link->rotation < here.links->rotation())
+				rotate(k, *lane.link);
+	}
+	// A link moves off its context: on Bulk its lane drains by the rotation's drain_by, and feed
+	// closes it gracefully once drained; Control, or Bulk without the lane, closes gracefully now,
+	// its queued frames first. A link already closing, or draining, ends as it is.
+	void rotate(std::uint32_t k, const Link &link) {
+		auto &here = loops_[k];
+		if (link.connection->draining())
+			return;
+		if (link.lane == LinkLane::Bulk)
+			if (const auto it = here.rpc.find(link.peer); it != here.rpc.end() && it->second.link == &link && it->second.lane) {
+				if (it->second.drain_by)
+					return;  // a drain under way keeps its own deadline
+				++here.stats.rotated;
+				return start_drain(k, link.peer, here.rotate_by, true);
+			}
+		++here.stats.rotated;
+		link.connection->close();
 	}
 	void ended(std::uint32_t k, const Link &link) {
 		auto &stats = loops_[k].stats;
@@ -1508,8 +1567,9 @@ class HostTransport {
 			events.done({rpc::Outcome::connection_aborted});
 	}
 	// A Bulk link is up: its call table, at the version the hellos agreed (T1), takes the calls
-	// that waited for it. A link with the lane off ends them protocol_not_supported.
-	void open_rpc(std::uint32_t k, const Link &link) {
+	// that waited for it, unless it moves at once (`moved`): they wait for the redial. A link with
+	// the lane off ends them protocol_not_supported.
+	void open_rpc(std::uint32_t k, const Link &link, bool moved) {
 		auto &peer = loops_[k].rpc[link.peer];
 		close_rpc(peer);
 		peer.link = &link;
@@ -1526,24 +1586,27 @@ class HostTransport {
 			link.dialed, rpc::Pools{serving_, calling_, outgoing_}, options,
 			[this, k, node](const rpc::Incoming &in) { return accept_rpc(k, node, in); },
 			[this, k](std::function<void()> f) { on(k, std::move(f)); }, [this, k, node] { rpc_ready(k, node); });
-		auto pending = std::move(peer.pending);
-		peer.pending.clear();
-		for (auto &p : pending)
-			if (peer.lane)
-				begin(peer, p.id, std::move(p.call));
+		if (!moved) {
+			auto pending = std::move(peer.pending);
+			peer.pending.clear();
+			for (auto &p : pending)
+				if (peer.lane)
+					begin(peer, p.id, std::move(p.call));
+		}
 		if (loops_[k].draining)
-			start_drain(k, node);
+			start_drain(k, node, options_.rpc.drain_deadline);
 		arm(k, node);
 	}
 	// Sends the lane's Drain (D4): feed closes the connection once the lane is drained, and the
-	// connection aborts at drain_deadline if it is not.
-	void start_drain(std::uint32_t k, kronuz::consensus::NodeId node) {
+	// connection aborts `by` later if it is not (`rotating`: a rotation's, counted).
+	void start_drain(std::uint32_t k, kronuz::consensus::NodeId node, std::chrono::milliseconds by, bool rotating = false) {
 		auto &peer = loops_[k].rpc[node];
 		if (!peer.lane || peer.drain_by)
 			return;
 		++loops_[k].lane_stats.drains;
 		peer.idle.reset();
-		peer.drain_by = rpc::Clock::now() + options_.rpc.drain_deadline;
+		peer.rotating = rotating;
+		peer.drain_by = rpc::Clock::now() + by;
 		peer.lane->drain();
 		rpc_ready(k, node);
 		arm(k, node);
@@ -1644,6 +1707,7 @@ class HostTransport {
 		peer.link = nullptr;
 		peer.idle.reset();
 		peer.drain_by.reset();
+		peer.rotating = false;
 		if (auto lane = std::move(peer.lane))
 			lane->close();
 	}
@@ -1819,12 +1883,15 @@ class HostTransport {
 		if (peer.lane)
 			peer.lane->expire();
 		if (peer.idle && *peer.idle <= now && lane_idle(k, node, peer))
-			start_drain(k, node);
-		if (peer.drain_by && *peer.drain_by <= now && peer.link)
+			start_drain(k, node, options_.rpc.drain_deadline);
+		if (peer.drain_by && *peer.drain_by <= now && peer.link) {
+			if (std::exchange(peer.rotating, false))
+				loops_[k].stats.rotate_aborted += std::size_t(std::count_if(peer.calls.begin(), peer.calls.end(), [](const auto &c) { return c.second != 0; }));
 			peer.link->connection->abort();  // the drain's calls did not end in time
+		}
 		if (peer.redial && *peer.redial <= now) {
 			peer.redial.reset();
-			if (!peer.pending.empty() || peer.holds) {
+			if (waiting(k, node)) {
 				pump(k, node, LinkLane::Bulk);
 				if (const auto &lane = loops_[k].lanes[{node, LinkLane::Bulk}]; !lane.link && !lane.dialing)
 					peer.redial = now + std::chrono::milliseconds(10);  // the dial's own spacing has not passed

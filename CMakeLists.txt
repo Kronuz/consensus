@@ -405,7 +405,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(consensus_transport_admission_nodes_test test/transport/admission_nodes_test.cc)
 	target_link_libraries(consensus_transport_admission_nodes_test PRIVATE consensus::transport faultlab::faultlab)
 	target_compile_options(consensus_transport_admission_nodes_test PRIVATE -UNDEBUG)
-	foreach(c policy issue save crash expired reload flood boot redial forged short)
+	foreach(c policy pins issue save crash expired reload flood boot redial forged short)
 		add_test(NAME consensus_transport_admission_nodes_${c}
 			COMMAND consensus_transport_admission_nodes_test ${CMAKE_CURRENT_BINARY_DIR}/admission-fixture ${c})
 		set_tests_properties(consensus_transport_admission_nodes_${c} PROPERTIES FIXTURES_REQUIRED consensus_admission TIMEOUT 60)
@@ -443,6 +443,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# Latency bounds a runner that stops the process can break (D100): `ctest -LE timing` skips them; CI runs them.
 	set_tests_properties(consensus_transport_rpc_host_group-full consensus_transport_rpc_host_call-full
 		consensus_transport_rpc_host_stream consensus_transport_rpc_host_reader PROPERTIES LABELS timing)
+	# A rotating reload (rpc-lane.md, Rotation), one ctest entry per case.
+	add_executable(consensus_transport_rotate_test test/transport/rotate_test.cc)
+	target_link_libraries(consensus_transport_rotate_test PRIVATE consensus::transport)
+	target_compile_options(consensus_transport_rotate_test PRIVATE -UNDEBUG)
+	foreach(c calls peer-calls drain-by handshake control applied)
+		add_test(NAME consensus_transport_rotate_${c} COMMAND consensus_transport_rotate_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
+		set_tests_properties(consensus_transport_rotate_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 120)
+	endforeach()
 	# Calls, fetches and group frames on every loop beside remove/admit churn, then stop() (host-transport.md, Bulk loops).
 	add_executable(consensus_transport_bulk_loops_stress_test test/transport/bulk_loops_stress_test.cc)
 	target_link_libraries(consensus_transport_bulk_loops_stress_test PRIVATE consensus::transport)

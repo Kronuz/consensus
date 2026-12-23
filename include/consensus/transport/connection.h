@@ -51,11 +51,15 @@ inline BIO *socket_writes(int fd) {
 }
 } // namespace connection_detail
 
+class Connection;
 struct ConnectionOptions {
 	std::chrono::milliseconds handshake{5000};  // TLS and the hellos
 	std::chrono::milliseconds keepalive{1000};  // a connection that sent nothing for this long sends a keepalive
 	std::chrono::milliseconds dead_after{5000}; // nothing received, or a write wait with no drain, this long ends it
 	std::size_t maximum_frame = 4 * 1024 * 1024;
+	// Test hooks, on the connection's loop, none in production: `handshaken` holds a connection
+	// once its TLS handshake is through, `reading` a running one before each read.
+	std::function<task::task<void>(const Connection &)> handshaken, reading;
 };
 // How run() ended: both ends sent close_notify, a socket, TLS or framing failure, or a peer
 // silent for dead_after.
@@ -92,6 +96,8 @@ class Connection {
 
 	bool dialer() const noexcept { return dialer_; }
 	bool draining() const noexcept { return closing_; }
+	// The peer's stream is read to its end: its close_notify, or a failure.
+	bool read_out() const noexcept { return reading_done_; }
 	ConnectionEnd end() const noexcept { return end_; }
 	std::size_t queued() const noexcept { return out_.size() + sending_.size() - sent_; }
 	std::uint64_t keepalives_sent() const noexcept { return keepalives_sent_; }
@@ -127,6 +133,8 @@ class Connection {
 				break;
 			co_await want(SSL_get_error(ssl_.get(), r), deadline, "TLS handshake");
 		}
+		if (options_.handshaken)
+			co_await options_.handshaken(*this);
 		co_return pins.authenticate(ssl_.get(), expected);
 	}
 	task::task<void> write_hello(const NodeHello &hello, task::cancel_token deadline) {
@@ -336,6 +344,8 @@ class Connection {
 					on_read();  // the frames this read handed over, even when it then failed
 				if (failed)
 					std::rethrow_exception(failed);
+				if (options_.reading)
+					co_await options_.reading(*this);
 				late_deadline dead(loop_, options_.dead_after);
 				try {
 					more = co_await fill(dead.token());

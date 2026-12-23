@@ -37,8 +37,9 @@
 //            at the follower (the receiver) mid-transfer: the image activated is byte-equal, every
 //            transfer frame sent is delivered once, refused and malformed 0 at the receiver, no
 //            node's term changes, the held call ok (control: rotate-drained-abort)
-//   rotate-held  N14: rotate-receiver with the old connection's reads held at the receiver until
-//            the leader's redial hello is settled: refused 0 (control: wins-while-reading)
+//   rotate-held  N14: rotate-receiver with the old connection's reads held at the receiver from
+//            the rotate until the leader's redial hello is settled: refused 0 (control:
+//            wins-while-reading)
 // A timing case the host stalled (a 250 ms oversleep) runs again, at most twice. Each step prints
 // as it starts; a case still running after 100 s prints its step, which loops stopped turning
 // and every thread's stack, then exits 3.
@@ -1647,7 +1648,8 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 			return e;
 		});
 	};
-	// N14: node 3's reads of a draining Bulk connection wait until a hello for its lane is settled.
+	// N14: from the rotate on, node 3's Bulk connection reads nothing more until a hello for its
+	// lane is settled, so the leader's chunks in flight are still unread when it redials.
 	std::atomic<bool> reads_armed{false}, reads_held{false}, hello_settled{false};
 	c.options_of = [&](NodeId n) {
 		HostTransportOptions o;
@@ -1656,7 +1658,7 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 		o.links.connection.reading = [&](const Connection &connection) -> task::task<void> {
 			auto &three = *c.nodes[3];
 			const auto k = three.host.transport->bulk_loops() ? three.host.loops.size() - 1 : 0;
-			if (!connection.draining() || std::this_thread::get_id() != three.host.loops[k]->thread.get_id() || !reads_armed.exchange(false))
+			if (std::this_thread::get_id() != three.host.loops[k]->thread.get_id() || !reads_armed.exchange(false))
 				co_return;
 			reads_held = true;
 			const auto &links = three.host.transport->link_stats(std::uint32_t(k));

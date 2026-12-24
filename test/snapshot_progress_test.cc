@@ -43,7 +43,8 @@
 //   over-validate, over-activate  past the final Credit, node 3's validation (or activation)
 //            answer alone waits 1.5x snapshot_timeout: no step moves the install, so the flight
 //            ends TimedOut snapshot_timeout after node 3's last Accepted, within a tick; node 3
-//            then installs, at the leader's boundary, term and image bytes
+//            then installs, at the leader's boundary, term and image bytes. No end within 3x
+//            snapshot_timeout of that Accepted, or node 3 sending over 500, ends the case on a FAIL
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
@@ -221,6 +222,10 @@ struct Cluster {
 	// The Chunk frames to node 3 wait here and pass one per `period` ms (0: unthrottled).
 	std::uint64_t period = 0, next_chunk = 0;
 	std::deque<Packet> slow;
+	// Past `repeat_cap` Accepted sent by node 3 (0: no cap), `repeating` is a FAIL line and the case
+	// ends: node 3's loop repeating without a step never idles, so the cluster's clock stands still.
+	int sent_accepted = 0, repeat_cap = 0;
+	std::string repeating;
 	Cluster() {
 		for (NodeId id = 1; id <= 3; ++id) { auto& n = nodes[id]; n.id = id; n.boot(*this); }
 		for (auto& [id, n] : nodes) { create(n); }
@@ -334,7 +339,14 @@ void Node::boot(Cluster& c) {
 }
 
 void Sink::operator()(GroupId, Send s) { cluster->network.push_back({node->id, s.peer, std::move(s.message)}); }
-void Sink::operator()(GroupId, SendTransfer t) { cluster->network.push_back({node->id, t.peer, std::move(t.frame)}); }
+void Sink::operator()(GroupId, SendTransfer t) {
+	if (node->id == 3 && kind(t.frame) == TransferKind::Accepted) { ++cluster->sent_accepted; }
+	if (cluster->repeat_cap && cluster->sent_accepted > cluster->repeat_cap) {
+		check(false, cluster->repeating + ": node 3 sent " + std::to_string(cluster->sent_accepted) + " Accepted, " + std::to_string(cluster->now - cluster->last_accepted) + " ms after its last delivered");
+		std::exit(1);
+	}
+	cluster->network.push_back({node->id, t.peer, std::move(t.frame)});
+}
 void Sink::operator()(GroupId, Committed c) {
 	check(c.first == node->applied.size() + 1, "node " + std::to_string(node->id) + " gets the range after what it applied");
 	for (auto& e : c.entries) { node->applied.push_back(e.payload); cluster->terms[e.index] = e.term; }
@@ -506,12 +518,19 @@ void overhold(const std::string& name, bool activation) {
 	auto& three = c.nodes.at(3);
 	(activation ? three.activation_hold : three.hold) = 3 * flight / 2;
 	c.isolated.clear();
-	// A step moves the install a few dozen times; Accepted past 500 is a repeat without one.
-	const bool ended = c.until([&] { return (!c.flights.empty() && c.flights[0].released) || c.from_three[TransferKind::Accepted] > 500; }, 12 * flight);
+	// A step moves the install a few dozen times; Accepted past `repeats` is a repeat without one.
+	// Either bound ends the case on a FAIL line naming the expected end of the first flight.
+	constexpr int repeats = 500;
+	const auto expected = name + ": the first flight ends TimedOut snapshot_timeout after node 3's last Accepted";
+	c.repeat_cap = repeats; c.repeating = expected;
+	const auto deadline = [&] { return c.final_to_three && c.now >= std::max(c.last_accepted, c.last_credit) + 3 * flight; };
+	const bool ended = c.until([&] { return (!c.flights.empty() && c.flights[0].released) || deadline(); }, 12 * flight);
+	c.repeat_cap = 0;
 	three.hold = three.activation_hold = 0;
-	check(ended && c.from_three[TransferKind::Accepted] <= 500, name + ": the first flight ends, node 3 repeating Accepted only on a step: " + std::to_string(c.from_three[TransferKind::Accepted]));
-	if (c.from_three[TransferKind::Accepted] > 500) { return; }
-	if (!ended) { return; }
+	if (!ended || c.flights.empty() || !c.flights[0].released) {
+		check(false, expected + ", not 3x snapshot_timeout after it: Accepted " + std::to_string(c.from_three[TransferKind::Accepted]));
+		return;
+	}
 	const auto& one = c.flights[0];
 	const auto quiet = one.ended - std::max(c.last_accepted, c.last_credit);
 	const int accepted = c.from_three[TransferKind::Accepted];

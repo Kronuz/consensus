@@ -495,7 +495,7 @@ its pinned files here), on its own time, then answers on the loop:
   state; the leader hears a failed transfer and tries again later.
 
 A transfer must keep moving: past the final Credit, the follower repeats Accepted each time its
-install moves (each storage step, each chunk read back, each answer), and the leader cancels the
+install moves (each storage step, each 64 KiB read back), and the leader cancels the
 transfer `Timing::snapshot_timeout` after the last one (its `SnapshotReleased`, reason timed out).
 Each of `ValidateImage` and `ActivateImage` must therefore be answered within `snapshot_timeout`
 of its call, however long the whole install takes. An answer for a

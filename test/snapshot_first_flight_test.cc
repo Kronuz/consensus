@@ -179,6 +179,7 @@ struct Cluster {
 	std::uint64_t now = uptime;
 	std::vector<Flight> flights;  // to node 3
 	std::map<TransferKind, int> to_three, from_three;  // transfer frames to and from node 3, by kind
+	int accepted_by_last_credit = 0;  // node 3's Accepted delivered before its last Credit
 	Cluster() {
 		for (NodeId id = 1; id <= 3; ++id) { auto& n = nodes[id]; n.id = id; n.boot(*this); }
 		for (auto& [id, n] : nodes) { create(n); }
@@ -210,7 +211,8 @@ struct Cluster {
 			if (auto* m = std::get_if<Message>(&p.body)) { to.driver->receive(group, Receive{p.from, std::move(*m)}); }
 			else {
 				auto& frame = std::get<std::string>(p.body);
-				if (p.to == 3) { ++to_three[kind(frame)]; } else if (p.from == 3) { ++from_three[kind(frame)]; }
+				if (p.to == 3) { ++to_three[kind(frame)]; }
+			else if (p.from == 3) { ++from_three[kind(frame)]; if (kind(frame) == TransferKind::Credit) { accepted_by_last_credit = from_three[TransferKind::Accepted]; } }
 				to.driver->transfer(group, p.from, std::move(frame));
 			}
 			to.run();
@@ -338,8 +340,11 @@ void first() {
 	check(installed, "node 3 installs within half a flight of the heal");
 	installed_state(c, boundary, "first");
 	check(c.flights.size() == 1 && c.flights[0].released == SnapshotReleaseReason::Installed, "one flight, released Installed");
-	// Past the final Credit node 3 repeats Accepted as its install moves (snapshot-progress.md).
-	check(c.to_three[TransferKind::Begin] == 1 && c.from_three[TransferKind::Accepted] >= 1 && c.from_three[TransferKind::Result] == 1, "node 3 answers its one Begin with Accepted and a Result: Accepted " + std::to_string(c.from_three[TransferKind::Accepted]) + ", Result " + std::to_string(c.from_three[TransferKind::Result]));
+	// One Accepted answers the Begin; past the final Credit node 3 repeats it as its install moves
+	// (snapshot-progress.md), never before.
+	const auto accepted = c.from_three[TransferKind::Accepted], before = c.accepted_by_last_credit;
+	check(c.to_three[TransferKind::Begin] == 1 && c.from_three[TransferKind::Result] == 1, "node 3 answers its one Begin with a Result: Result " + std::to_string(c.from_three[TransferKind::Result]));
+	check(before == 1 && accepted > before, "node 3 sends one Accepted until its final Credit and repeats it after: " + std::to_string(before) + " before, " + std::to_string(accepted - before) + " after");
 }
 
 // A first flight that fails: `tamper` acts on its frames to node 3. The flight ends at the flight

@@ -1891,6 +1891,36 @@ void source_verification_progress(bool async) {
 	check(timed_out == 0, name + ": no flight ends TimedOut while its source verifies");
 }
 
+// Each storage step of an incoming install moves its position (Worker::snapshot_position), on sync
+// and async storage: each 64 KiB read back and each step past validation (docs/mechanisms/snapshot-progress.md).
+void install_position(bool async) {
+	const std::string name = std::string("install-position ") + (async ? "async" : "sync");
+	const std::string image(64 * 65536, 'p');
+	SnapshotFixture fixture(std::string("install-position-") + (async ? "async" : "sync"), SnapshotLimits{7, image.size()}, {{64u << 20, 4096}, {16 * 1024, 3}, {32u << 20, 4}, 8, 3}, true, async);
+	auto& worker = fixture.worker;
+	auto id = worker.reserve_snapshot(fixture.context(image)); if (!id) { check(false, name + ": the fixture reserves its incoming image"); return; }
+	fixture.send(*id, image);
+	auto position = worker.snapshot_position(*id); unsigned moves = 0; Token eof = 0;
+	auto observe = [&] { auto now = worker.snapshot_position(*id); if (now && now != position) { ++moves; } position = now; };
+	const auto reads = fixture.io.payload_reads;
+	for (unsigned turn = 0; turn < 2000 && !eof; ++turn) {
+		fixture.pump(); observe();
+		if (auto view = worker.validation_chunk()) { if (view->verified_eof) { eof = view->chunk; } worker.consume_validation(*id, view->chunk); }
+	}
+	const auto read = fixture.io.payload_reads - reads;
+	std::cerr << name << ": " << read << " readback reads, the position moved " << moves << " times\n";
+	check(read >= 64 && moves >= read, name + ": the position moves at each 64 KiB read back: " + std::to_string(moves) + " moves, " + std::to_string(read) + " reads");
+	check(eof && worker.validation_succeeded(*id, eof) == ValidationAck::Accepted, name + ": the fixture validates its image"); worker.request_install(*id);
+	moves = 0;
+	for (unsigned turn = 0; turn < 2000 && !worker.snapshot_activation(); ++turn) { fixture.pump(); observe(); }
+	// Cutover, the bundle's encoding, its begin, chunk and seal, the publication.
+	check(worker.snapshot_activation() && moves >= 6, name + ": the position moves at each step past validation: " + std::to_string(moves));
+	if (auto activation = worker.snapshot_activation()) { worker.snapshot_activated(*id, activation->token); }
+	for (unsigned turn = 0; turn < 100 && worker.busy(); ++turn) { fixture.pump(); }
+	auto result = worker.take_snapshot_result();
+	check(result && result->reason == SnapshotReason::Installed, name + ": the install completes");
+}
+
 // Returns the turns the leader held a snapshot source; window is D18's chunks in flight, and
 // rtt delivers the receiver's frames every rtt turns, modelling a round trip.
 unsigned binary_transfer_integration(std::size_t length, unsigned mode = 0, bool measure = false, bool async = false, std::uint32_t window = 1, std::uint64_t receiver_timeout = 60000, unsigned rtt = 1) {
@@ -3211,6 +3241,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--terminal-regressions") { terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); std::cout << checks << " terminal checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); founding_and_join_records(); retained_checkpoint_funding(); snapshot_senders(); worker_rejoin_by_install();
 		if (argc == 2 && std::string_view(argv[1]) == "--retained-admission-benchmark") { admission_benchmark = true; real_worker(); return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--install-position") { install_position(false); install_position(true); std::cout << checks << " install-position checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--verify-progress") { source_verification_progress(false); source_verification_progress(true); std::cout << checks << " verify-progress checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--source-regressions") { owned_snapshot_sources(); std::cout << checks << " source checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }

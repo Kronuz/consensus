@@ -36,16 +36,26 @@ after the last stamp, before its final Chunk. The Driver wakes a group for that 
 the time its channel last took a frame.
 
 After the final Chunk the reception never times out on the receiver: its install runs to the
-Result. Its progress reaches the leader as a repeated Accepted: the channel takes `Worker::snapshot_position` when it takes the final
-Chunk, and at each `run_one` sends Accepted when the position changed and its control slot is
-free. The position changes at each step of the install: a storage step (the last chunk's write,
-the seal, the readback open, each 64 KiB read back, the bundle's chunks, its publication), the
-application's validation answer, the cutover, `ActivateImage` and its answer. A full slot
-coalesces steps into the next Accepted. The leader takes an Accepted after its final Credit as
-progress, so its flight ends `snapshot_timeout` after the install last moved; the
-application's `ValidateImage` and `ActivateImage` are each bounded by `snapshot_timeout` of
-their call, not the whole install. A leader without this rule ignores the repeats, and a
-receiver without it sends none: either end keeps the last-Credit bound.
+Result. Its progress reaches the leader as a repeated Accepted. `Worker::snapshot_position` is
+the count of storage steps the install completed, and one function, `Worker::advance_install`,
+moves it:
+
+| Event | Position |
+|---|---|
+| a step done in `prepare_one`: any step on sync storage; the verification's end, the cutover and the bundle's encoding on async | +1 |
+| a storage IO completes (`finish_maintenance_io`): each chunk written, each seal, the verification's open, each 64 KiB read back, each bundle chunk, the publication | +1 |
+| a step handed to IO, or refused (a cutover not funded, no verification open yet) | unchanged |
+| the application's answers, the cutover's record becoming durable | unchanged: each waits between two steps |
+
+The channel takes the position when it takes the final Chunk, and at each `run_one` sends
+Accepted when it changed and its control slot is free; a full slot coalesces steps into the
+next Accepted. The count is 64 bits and moves by one, so it differs from the last value sent
+after any step. The leader takes an Accepted after its final Credit as progress, so its flight
+ends `snapshot_timeout` after the install's last step. A wait between two steps is bounded by
+`snapshot_timeout`, not the whole install: the application's `ValidateImage` (asked after the
+last readback, followed by the cutover) and `ActivateImage` (asked after the publication,
+followed by the Result) must each be answered within it. A leader without this rule ignores
+the repeats, and a receiver without it sends none: either end keeps the last-Credit bound.
 
 ## Tests
 
@@ -56,6 +66,15 @@ Chunks after the fourth: the flight ends `TimedOut` within one tick of `snapshot
 the last Credit, and the second installs; `silent` also checks that node 3 drops its reception
 `snapshot_timeout` after its last Chunk, within a tick. `answering` holds node 3's validation and
 activation answers 1.5 s each: the install ends 3 s after the final Credit in one flight.
+`step-readback` and `step-storage` slow node 3's storage past its final Chunk on the loop's
+clock: each of its 25 reads back by 150 ms, or each of its 6 other storage steps (the seals,
+the verification's open, the bundle's, the publication) by 1.2 s. Either install outlasts the timeout, each
+step within it, in one flight released `Installed`, at the leader's boundary, term and image
+bytes. `snapshot_first_flight_test first` checks node 3 sends one Accepted until its final
+Credit and repeats it after.
+
+`test/worker_test.cc --install-position`, a receiver Worker on sync and async storage: its
+position moves at each of 64 reads back and at each of the six steps past validation.
 
 `test/worker_test.cc --verify-progress`, a Worker with a 500 ms `snapshot_timeout`: verifying a
 64-chunk published source takes over 3x the timeout, a chunk at most 150 ms apart, sync and

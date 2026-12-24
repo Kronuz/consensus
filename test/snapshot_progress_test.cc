@@ -35,10 +35,16 @@
 //   answering node 3's application takes 0.75x snapshot_timeout to validate the image and as
 //            long to activate it, past snapshot_timeout after the final Credit: the receiver's
 //            repeated Accepted keeps the one flight, released Installed, none TimedOut
+//   step-readback, step-storage  past its final Chunk, node 3's storage steps of one kind wait on
+//            the loop's clock: each 64 KiB read back 150 ms (25 of them), or each other storage
+//            step (the seals, the verification's open, the bundle's, the publication) 0.6x
+//            snapshot_timeout. The install outlasts snapshot_timeout, each step within it: one
+//            flight, released Installed, node 3 at the leader's boundary, term and image bytes
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -116,6 +122,19 @@ TransferKind kind(const std::string& frame) { return static_cast<TransferKind>(s
 struct Cluster;
 struct Node;
 
+// The Driver's storage, inline, but an operation `delay` names first waits that many ms of the
+// loop's clock: a step made slow (step-readback, step-storage).
+struct SlowedCompletion {
+	j::InlineCompletion inline_io;
+	std::function<std::uint64_t(const j::IOOperation&)> delay;
+	task::task<void> run(std::shared_ptr<j::IOOperation> operation, task::cancel_token token = {}) {
+		if (const auto wait = delay ? delay(*operation) : 0) {
+			if (!co_await task::sleep_for(std::chrono::milliseconds(wait), token)) { throw task::cancelled{}; }
+		}
+		co_await inline_io.run(std::move(operation), std::move(token));
+	}
+};
+
 struct Sink {
 	Cluster* cluster = nullptr;
 	Node* node = nullptr;
@@ -140,6 +159,7 @@ struct Node {
 	fl::filesystem disk;
 	task::inline_scheduler scheduler;
 	j::InlineCompletion io;
+	SlowedCompletion storage;  // the Driver's
 	std::unique_ptr<j::Host> host;
 	Sink sink;
 	std::unique_ptr<Driver<Sink>> driver;
@@ -150,6 +170,8 @@ struct Node {
 	std::optional<std::pair<Token, std::string>> validation;
 	std::optional<Token> activation;
 	std::vector<std::string> validated_image;
+	std::string validated_bytes;
+	LogBoundary activated_boundary{};
 	int validations = 0, activations = 0;
 	std::uint64_t activated = 0;  // the cluster's clock at the first ActivateImage
 	// The application answers ValidateImage and ActivateImage `hold` ms after each is asked.
@@ -190,6 +212,7 @@ struct Cluster {
 	std::map<TransferKind, int> to_three, from_three;  // transfer frames delivered to and from node 3, by kind
 	std::uint64_t first_chunk = 0, last_chunk = 0, last_credit = 0;  // when node 3 got its first and last Chunk, and the leader its last Credit
 	std::uint64_t received = 0, unreceived = 0;  // when node 3 first held a reception, and first held none after it
+	bool final_to_three = false;  // node 3 got its final Chunk
 	// The Chunk frames to node 3 wait here and pass one per `period` ms (0: unthrottled).
 	std::uint64_t period = 0, next_chunk = 0;
 	std::deque<Packet> slow;
@@ -222,7 +245,7 @@ struct Cluster {
 		else {
 			auto& frame = std::get<std::string>(p.body);
 			const auto k = kind(frame);
-			if (p.to == 3) { ++to_three[k]; if (k == TransferKind::Chunk) { last_chunk = now; if (!first_chunk) { first_chunk = now; } } }
+			if (p.to == 3) { ++to_three[k]; if (k == TransferKind::Chunk) { last_chunk = now; if (!first_chunk) { first_chunk = now; } final_to_three |= frame.at(transfer_header_bytes + 20) != 0; } }
 			else if (p.from == 3) { ++from_three[k]; if (k == TransferKind::Credit) { last_credit = now; } }
 			to.driver->transfer(group, p.from, std::move(frame));
 		}
@@ -297,7 +320,7 @@ void Node::boot(Cluster& c) {
 	host = std::make_unique<j::Host>(std::make_shared<fl::io>(disk, "host"), j::Identity{'Q', static_cast<char>('0' + id)}, j::HostOptions{1, turn_options});
 	sink = Sink{&c, this};
 	scheduler.advance(c.now * ms);
-	driver = std::make_unique<Driver<Sink>>(Seams{ref, j::completion_ref::of(io), *host, 0, 41 + id}, sink);
+	driver = std::make_unique<Driver<Sink>>(Seams{ref, j::completion_ref::of(storage), *host, 0, 41 + id}, sink);
 	stop = std::make_unique<task::cancel_source>();
 	turns_done = driver_done = false;
 	task::spawn(ref, host->driver(0).run(j::completion_ref::of(io), stop->token()), [this](std::exception_ptr) { turns_done = true; });
@@ -312,10 +335,10 @@ void Sink::operator()(GroupId, Committed c) {
 	for (auto& e : c.entries) { node->applied.push_back(e.payload); cluster->terms[e.index] = e.term; }
 	node->applying = c.entries.back().index;
 }
-void Sink::operator()(GroupId, ValidateImage v) { ++node->validations; node->asked_validation = cluster->now; node->validation.emplace(v.token, read_all(v.image)); }
+void Sink::operator()(GroupId, ValidateImage v) { ++node->validations; node->asked_validation = cluster->now; node->validation.emplace(v.token, read_all(v.image)); node->validated_bytes = node->validation->second; }
 void Sink::operator()(GroupId, ActivateImage a) {
 	if (!node->activations++) { node->activated = cluster->now; }
-	node->asked_activation = cluster->now;
+	node->asked_activation = cluster->now; node->activated_boundary = a.boundary;
 	auto image = decode_image(read_all(a.image));
 	check(image.size() == a.boundary.index, "the activated image holds the state through its boundary");
 	check(image == node->validated_image, "the activated image is the one validated");
@@ -430,10 +453,46 @@ void answering() {
 	installed_state(c, boundary, "answering");
 }
 
+// Past node 3's final Chunk, its storage steps of one kind each wait `wait` ms: together they
+// outlast snapshot_timeout, each within it. Each step moves the install, so the one flight holds.
+void step(const std::string& name, bool readback) {
+	Cluster c;
+	const Index boundary = lag(c);
+	auto* l = c.leader();
+	if (!l) { check(false, name + ": a leader"); return; }
+	const auto image = encode_image(std::vector<std::string>(l->applied.begin(), l->applied.begin() + static_cast<std::ptrdiff_t>(boundary)));
+	auto& three = c.nodes.at(3);
+	const std::uint64_t wait = readback ? 150 : 3 * flight / 5;
+	int slowed = 0;
+	three.storage.delay = [&](const j::IOOperation& operation) -> std::uint64_t {
+		const bool read = dynamic_cast<const j::ArtifactRead*>(&operation) != nullptr;
+		const bool other = dynamic_cast<const j::StoreArtifactOperation*>(&operation) || dynamic_cast<const j::ArtifactOpen*>(&operation) || dynamic_cast<const j::StorePublication*>(&operation);
+		if (!c.final_to_three || (readback ? !read : !other)) { return 0; }
+		++slowed; return wait;
+	};
+	c.isolated.clear();
+	const bool answered = c.until([&] { return three.answered > 0; }, 12 * flight);
+	const auto took = answered ? three.answered - c.last_credit : 0;
+	const bool released = c.until([&] { return !c.flights.empty() && c.flights[0].released; }, flight);
+	three.storage.delay = nullptr;
+	std::cerr << name << ": " << slowed << " step(s) slowed " << wait << " ms, " << c.flights.size() << " flight(s), " << c.timed_out() << " timed out, Accepted " << c.from_three[TransferKind::Accepted]
+		<< ", installed " << took << " ms after the final Credit\n";
+	check(answered, name + ": node 3 installs");
+	check(slowed >= (readback ? 25 : 6), name + ": the install's steps of the kind wait: " + std::to_string(slowed));
+	check(took >= flight, name + ": the install takes at least snapshot_timeout past the final Credit: " + std::to_string(took) + " ms");
+	check(c.timed_out() == 0, name + ": no flight ends TimedOut");
+	check(c.to_three[TransferKind::Begin] == 1, name + ": one Begin");
+	check(released && c.flights.size() == 1 && c.flights[0].released == SnapshotReleaseReason::Installed, name + ": one flight, released Installed");
+	check(three.activated_boundary.index == boundary && three.activated_boundary.term == c.terms.at(boundary), name + ": node 3 activates the leader's boundary and its term");
+	check(three.validated_bytes == image, name + ": node 3 holds the leader's image, byte for byte");
+	installed_state(c, boundary, name);
+}
+
 void stalled() { stall("stalled", true); }
 void silent() { stall("silent", false); }
 
-const std::map<std::string, void (*)()> cases{{"steady", &steady}, {"stalled", &stalled}, {"silent", &silent}, {"answering", &answering}};
+const std::map<std::string, void (*)()> cases{{"steady", &steady}, {"stalled", &stalled}, {"silent", &silent}, {"answering", &answering},
+	{"step-readback", [] { step("step-readback", true); }}, {"step-storage", [] { step("step-storage", false); }}};
 
 }  // namespace
 

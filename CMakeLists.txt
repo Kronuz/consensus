@@ -445,6 +445,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	set_tests_properties(consensus_transport_rpc_host_group-full consensus_transport_rpc_host_call-full
 		consensus_transport_rpc_host_stream consensus_transport_rpc_host_reader PROPERTIES LABELS timing)
 	# A rotating reload (rpc-lane.md, Rotation), one ctest entry per case.
+	# A graceful Control close and the node-gone report (host_transport.h), one ctest entry per case.
+	add_executable(consensus_transport_graceful_test test/transport/graceful_test.cc)
+	target_link_libraries(consensus_transport_graceful_test PRIVATE consensus::transport)
+	target_compile_options(consensus_transport_graceful_test PRIVATE -UNDEBUG)
+	foreach(c rotate stopped back)
+		add_test(NAME consensus_transport_graceful_${c} COMMAND consensus_transport_graceful_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
+		set_tests_properties(consensus_transport_graceful_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 60)
+	endforeach()
 	add_executable(consensus_transport_rotate_test test/transport/rotate_test.cc)
 	target_link_libraries(consensus_transport_rotate_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_rotate_test PRIVATE -UNDEBUG)

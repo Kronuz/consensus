@@ -1,8 +1,8 @@
 // The host connection over loopback TCP with the TLS fixture: node authentication by the
 // host's pins (A2), frames, the keepalive and the dead-peer deadline, graceful close (A4), the
 // fd kept until run() returns, a slow but steady reader and a busy one (security review S1, N2),
-// a peer that never reads, loops handshaking at once with the context Links took, and writes
-// to a closed peer that raise no SIGPIPE.
+// a peer that never reads, loops handshaking at once with the context Links took, writes to a
+// closed peer that raise no SIGPIPE, and a stale error on the loop's OpenSSL queue that ends nothing.
 //   consensus_transport_connection_test <fixture dir> [case]
 #include "consensus/transport/connection.h"
 #include "consensus/transport/links.h"
@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <netinet/in.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <mutex>
 #include <optional>
@@ -444,6 +445,35 @@ void graceful_close() {
 	assert(ends.to_acceptor.size() == 200);
 	for (int i = 0; i != 200; ++i)
 		assert(ends.to_acceptor[i] == std::to_string(i) + std::string(10000, 'x'));
+	assert(ends.dialer == ConnectionEnd::closed && ends.acceptor == ConnectionEnd::closed);
+}
+
+// An established idle link whose loop thread holds a stale OpenSSL error (as a failed
+// X509_verify elsewhere on the loop leaves one) delivers the peer's next frame and stays open:
+// every SSL call starts with the queue cleared, so a would-block read is no SSL_ERROR_SSL.
+void queued_error() {
+	Loop loop;
+	auto one = pins_of(1, "one"), two = pins_of(2, "two");
+	Pair p(loop, context("one"), context("two"));
+	p.establish(one, two);
+	Ends ends;
+	run_both(p, ends);
+	loop.until([] { return false; }, 50ms);  // both readers wait, would-block
+	loop.call([&] {
+		ERR_raise(ERR_LIB_X509, X509_R_CERT_ALREADY_IN_HASH_TABLE);
+		p.acceptor->send("after");
+	});
+	const bool delivered = loop.until([&] { return ends.to_dialer.size() == 1 || ends.dialer || ends.acceptor; });
+	loop.until([] { return false; }, 300ms);  // the reads after it would block again
+	std::printf("queued_error: %zu frame(s) delivered; dialer %s, acceptor %s\n", ends.to_dialer.size(),
+				ends.dialer ? (ends.dialer == ConnectionEnd::failed ? "failed" : "ended") : "open",
+				ends.acceptor ? (ends.acceptor == ConnectionEnd::failed ? "failed" : "ended") : "open");
+	if (!delivered || ends.to_dialer.size() != 1 || ends.to_dialer[0] != "after" || ends.dialer || ends.acceptor) {
+		std::printf("FAIL: queued_error: the frame arrives and both ends stay open\n");
+		std::exit(1);
+	}
+	loop.call([&] { p.dialer->close(); });
+	assert(loop.until([&] { return ends.dialer && ends.acceptor; }));
 	assert(ends.dialer == ConnectionEnd::closed && ends.acceptor == ConnectionEnd::closed);
 }
 
@@ -1168,6 +1198,7 @@ struct Case {
 constexpr Case cases[] = {{"authenticate", authenticate}, {"wrong_node", wrong_node}, {"unpinned", unpinned},
 						  {"no_certificate", no_certificate}, {"pins", pins},		 {"frames", frames},
 						  {"keepalive", keepalive},	   {"dead_peer", dead_peer}, {"dead_extends", dead_extends}, {"graceful_close", graceful_close},
+						  {"queued_error", queued_error},
 						  {"abort_truncates", abort_truncates}, {"peer_gone", peer_gone}, {"fd_reuse_reader", fd_reuse_reader},
 						  {"fd_reuse_writer", fd_reuse_writer}, {"slow_reader", slow_reader},
 						  {"busy_reader", busy_reader}, {"coarse_writer", coarse_writer}, {"nonreader", nonreader},

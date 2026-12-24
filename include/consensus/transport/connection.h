@@ -22,7 +22,9 @@
 // One host connection (docs/mechanisms/host-connection.md): OpenSSL driven on the non-blocking
 // socket (readiness through await_asio on async_wait), with SSL_MODE_RELEASE_BUFFERS so an idle
 // end holds no record buffers. Frames are a 4-byte little-endian length and the bytes; a length
-// of 0 is a keepalive. Everything runs on the connection's loop. No write raises SIGPIPE.
+// of 0 is a keepalive. Everything runs on the connection's loop. No write raises SIGPIPE. Each SSL
+// call starts with the loop thread's error queue cleared, as SSL_get_error requires: an error other
+// code left there would read as SSL_ERROR_SSL and end the connection.
 namespace kronuz::consensus::transport {
 namespace connection_detail {
 // The socket's write side for OpenSSL: send() with MSG_NOSIGNAL, so a write to a link the peer
@@ -128,6 +130,7 @@ class Connection {
 													task::cancel_token deadline) {
 		for (;;) {
 			open_or_throw("TLS handshake");
+			ERR_clear_error();
 			const int r = SSL_do_handshake(ssl_.get());
 			if (r == 1)
 				break;
@@ -234,6 +237,7 @@ class Connection {
 			open_or_throw("read");
 			const auto had = in_.size();
 			in_.resize(had + chunk);
+			ERR_clear_error();
 			const int r = SSL_read(ssl_.get(), in_.data() + had, int(chunk));
 			in_.resize(had + std::size_t(std::max(r, 0)));
 			if (r > 0)
@@ -252,6 +256,7 @@ class Connection {
 		while (sent_ != sending_.size()) {
 			open_or_throw("write");
 			const auto rest = std::min<std::size_t>(sending_.size() - sent_, INT_MAX);
+			ERR_clear_error();
 			const int r = SSL_write(ssl_.get(), sending_.data() + sent_, int(rest));
 			if (r > 0) {
 				sent_ += std::size_t(r);
@@ -387,7 +392,7 @@ class Connection {
 				}
 			}
 			if (end_ == ConnectionEnd::open) {
-				for (int r; (r = SSL_shutdown(ssl_.get())) < 0;)
+				for (int r; (ERR_clear_error(), r = SSL_shutdown(ssl_.get())) < 0;)
 					co_await want_written(SSL_get_error(ssl_.get(), r), "close_notify");
 				::shutdown(socket_.native_handle(), SHUT_WR);
 			}

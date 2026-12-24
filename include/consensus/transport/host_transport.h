@@ -369,7 +369,8 @@ struct HostTransportStats {
 	// A level: records this loop's connections hold of what they owe their peers (credit, closed),
 	// repaid ones included until they are freed; and closed answers dropped past `closes`.
 	std::atomic<std::uint64_t> owed{0}, unanswered{0};
-	// Peer nodes reported gone on this loop: one per Control connection that ended.
+	// Peer nodes reported gone on this loop: one per Control connection that failed or died, and
+	// one per graceful close (close_notify) with no Control link up again within dead_after.
 	std::atomic<std::uint64_t> gone{0};
 	// The receive bound: connections ended for data past a group's window, control frames refused.
 	std::atomic<std::uint64_t> overrun{0}, flooded{0};
@@ -409,8 +410,9 @@ class HostTransport {
 	// per incarnation and connection, before that source's first admitted frame on it (Core's
 	// PeerLimits, which caps what the group's leader sends that member).
 	using ReportLimits = std::function<void(GroupId, const kronuz::consensus::PeerLimits &)>;
-	// On each group loop: a peer node whose Control connection ended, so this host no longer hears it.
-	// One detector per node pair, in place of each group's heartbeats (quiescence's LeaderGone).
+	// On each group loop: a peer node whose Control connection failed or died, or closed gracefully
+	// and was not up again within dead_after, so this host no longer hears it. One detector per
+	// node pair, in place of each group's heartbeats (quiescence's LeaderGone).
 	using NodeGone = std::function<void(kronuz::consensus::NodeId)>;
 
 	// A served call: its events, or none to answer unknown_method. The handler acts on the call
@@ -737,6 +739,9 @@ class HostTransport {
 						peer.timer->cancel();
 					fail(peer, rpc::Outcome::not_connected);
 				}
+				for (auto &[key, lane] : loop.lanes)
+					if (lane.confirm)
+						lane.confirm->cancel();
 			});
 	}
 	// On `loop`: its connections and their tasks are gone.
@@ -845,6 +850,9 @@ class HostTransport {
 		const Link *link = nullptr;
 		std::uint64_t generation = 0, dial_after = 0;
 		std::uint64_t lost_since = 0;  // the first of the lost dials in a row, 0 after any other end
+		// Control after a graceful close: the node is gone unless a link is up by this time (0: none).
+		std::uint64_t confirm_until = 0;
+		std::unique_ptr<asio::steady_timer> confirm;  // the redial's tick and its deadline
 		bool dialing = false, lane_turn = false;  // lane_turn: Bulk's next chunk is the RPC lane's (D1)
 		bool grouped = false;  // the connection carried a group's frame either way: no lane_idle (D7)
 	};
@@ -1237,6 +1245,7 @@ class HostTransport {
 		++loops_[k].stats.links;
 		lane.link = &link;
 		lane.lost_since = 0;
+		lane.confirm_until = 0;
 		const auto generation = ++lane.generation;
 		reset(lane, loops_[k].stats);
 		link.connection->on_read = [this, k, &link, generation] { read(k, link, generation); };
@@ -1294,17 +1303,48 @@ class HostTransport {
 			close_rpc(it->second);
 			waiting = !it->second.pending.empty() || it->second.holds;  // calls its calls' done made again, or a hold
 		}
+		if (link.lane == LinkLane::Control && !loops_[k].stopping && end == ConnectionEnd::closed) {
+			// A graceful close (a rotation's) is no node gone: the redial decides (Node gone).
+			lane.confirm_until = loops_[k].at.scheduler.now() + ns(options_.links.connection.dead_after);
+			return confirm(k, link.peer);
+		}
 		if (!lane.active.empty() || waiting)
 			pump(k, link.peer, link.lane);
 		if (link.lane == LinkLane::Control && !loops_[k].stopping)
-			for (std::uint32_t j = 0; j != groups_; ++j)
-				on(j, [this, j, node = link.peer] {
-					auto &there = loops_[j];
-					if (there.stopping || !there.gone)
-						return;
-					++there.stats.gone;
-					there.gone(node);
-				});
+			node_gone(link.peer);
+	}
+	// From any loop: every group loop hears that `node` is gone.
+	void node_gone(kronuz::consensus::NodeId node) {
+		for (std::uint32_t j = 0; j != groups_; ++j)
+			on(j, [this, j, node] {
+				auto &there = loops_[j];
+				if (there.stopping || !there.gone)
+					return;
+				++there.stats.gone;
+				there.gone(node);
+			});
+	}
+	static std::uint64_t ns(std::chrono::nanoseconds d) { return std::uint64_t(std::max<std::int64_t>(0, d.count())); }
+	// Control to `node` after a graceful close, each `redial` until its deadline: dials while no
+	// link is up, and at the deadline, with none up, reports the node gone.
+	void confirm(std::uint32_t k, kronuz::consensus::NodeId node) {
+		auto &here = loops_[k];
+		auto &lane = here.lanes[{node, LinkLane::Control}];
+		if (here.stopping || lane.link || !lane.confirm_until)
+			return;
+		const auto now = here.at.scheduler.now();
+		if (now >= lane.confirm_until) {
+			lane.confirm_until = 0;
+			return node_gone(node);
+		}
+		pump(k, node, LinkLane::Control);
+		if (!lane.confirm)
+			lane.confirm = std::make_unique<asio::steady_timer>(here.at.executor);
+		lane.confirm->expires_after(std::chrono::nanoseconds(std::min(lane.confirm_until - now, ns(options_.redial))));
+		lane.confirm->async_wait([this, k, node](asio::error_code error) {
+			if (!error)
+				confirm(k, node);
+		});
 	}
 	// On the connection's loop, each frame: credit and closed apply here; a message or an open
 	// joins its group loop's batch for this read; a lane frame goes to the call table at once (T5).

@@ -67,7 +67,8 @@ Events (each runs on the loop named; nothing crosses loops but a post):
 | accept of a Control hello | adopt and tie-break here | - |
 | accept of a Bulk hello | - | adopt and tie-break here |
 | dial | Control, when a group frame waits | Bulk, when a call, a hold or a group frame waits |
-| Control link ends (not at `stop()`) | `on_node_gone` on every group loop | - |
+| Control link fails or dies (not at `stop()`) | `on_node_gone` on every group loop | - |
+| Control link closes gracefully (not at `stop()`) | redial each `redial`; `on_node_gone` on every group loop at `dead_after` with no link up | - |
 | Bulk link ends | - | its calls asked again or ended (rpc-lane.md), group frames re-queued |
 | `reload(tls)`, `boot(id, directory)` | posted to every loop | posted to every loop |
 | `drain()`, `stop()` | posted to every loop | posted to every loop |
@@ -248,7 +249,8 @@ nothing measurable in `upload` (a 233 ms gap without it, 195 ms with it).
 
 Queues are bounded: a group queues at most 64 control frames and `data_queue` bytes of data
 frames per connection; more are dropped and counted. A lane with frames and no connection dials,
-at most once per `redial` (200 ms) after a failed dial.
+at most once per `redial` (200 ms) after a failed dial; so does Control after a graceful close,
+frames or not (Node gone).
 
 **What the budgets count.** The window, the data queue, the receive bound, the send bound and
 credit all count a data frame whole, its 25-byte header included, as `put` hands it to the
@@ -264,7 +266,7 @@ Sized in payload, the old 4 MiB and 8 MiB held one and three (two frames passed 
 
 A host's Control connection to a peer node is the pair's failure detector: its keepalive (1 s)
 and `dead_after` (5 s) already bound how long a silent peer stays connected, whatever the group
-count. When the Control link to a node ends, except at `stop()`, every loop hears it through
+count. When the Control link to a node fails or dies, except at `stop()`, every loop hears it through
 `on_node_gone(loop, fn)` with the node id, and counts it in `HostTransportStats::gone`. A host
 running quiescent groups ([quiescence](quiescence.md), Rest) wires it to
 `Driver::leader_gone(node)`, which raises `LeaderGone` at every open group following a leader
@@ -272,8 +274,41 @@ there: groups at rest arm no timer, and this report replaces their heartbeats an
 timeouts. A report for a node that comes back costs a pre-vote round, not a leader: the pre-vote
 wakes the leader at rest, which heartbeats its followers back.
 
-The detector holds while the Control connection stays up; a connection closed for idleness would
-need its end told apart from a lost peer.
+**A graceful close is no node gone.** A Control link that ends `closed` (both close_notify: a
+rotating reload's `rotate`, or the peer's) was closed by a live peer, or by this host. Its lane
+redials at once and every `redial` after a failed dial, frames or not, and the node is reported
+gone only if no Control link to it is up `dead_after` (5 s) after the close. A link that ends
+`failed` or `dead` (a truncated stream, a socket or TLS error, an abort, `stop()` at the peer, a
+crash) is reported at once, as before. One deadline per lane (`Lane::confirm_until`, its tick
+`Lane::confirm`), on the connection's loop:
+
+| State \ event | Control ends `closed` | ends `failed`/`dead` | a link is up (either dial) | tick, before the deadline | tick at the deadline | `stop()` |
+|---|---|---|---|---|---|---|
+| linked | confirming: deadline = now + `dead_after`, dial, tick at `redial` | gone reported; idle | - | - | - | stopped |
+| confirming | - (no link to end) | - | linked; the deadline cleared | dial unless one is in flight or the spacing holds; tick again | gone reported; idle | stopped: the tick cancelled |
+| idle (no link) | - | - | linked | - | - | stopped |
+
+Edges, by the table. A close followed by a partition: the redial hangs (connect, handshake),
+and the tick at the deadline reports the node gone whether or not the dial returned, so a
+partition costs `dead_after` past the close, as a silent link does. A close during an election:
+the candidate's and voters' frames queue on the lane (64 per group) and go on the redialed link;
+Raft resends what was dropped, and no report arrives to restart the election. The race between a
+report, the redial and the deadline: a link up before the deadline clears it, so the tick that
+fires after does nothing; a link up after the report is a node that came back (a pre-vote round,
+above); a new link that closes again starts a new deadline; one that fails reports at once. The
+deadline has no late rule (deadline.h): a loop that did not run past it reports at its next
+turn, as the close itself reported before this rule. A stopping peer aborts its links, so its
+peers report it at once; a peer that closes gracefully and then stops is reported at the
+deadline. `consensus_transport_graceful_test` checks it:
+
+| Case | What it shows | Mutants it kills |
+|---|---|---|
+| `rotate` | one quiescent group of voters {1, 2} led on host 2; host 2's rotating reload: no host reports the other gone, and 3 s later host 1's follower keeps its term and leader | `graceful-gone` |
+| `stopped` | host 2 refuses every hello, closes gracefully, then stops: host 1 reports it gone once, no sooner than `dead_after` (1.5 s here) past the close and within one `redial` and the host's lag after it | `graceful-gone`, `graceful-never-gone` |
+| `back` | host 2 refuses hellos for half of `dead_after` past its close, then takes them: host 1's Control link is up again and neither host reports the other gone | `graceful-gone` |
+
+The detector holds while the Control connection stays up, or is up again within `dead_after` of
+a graceful close.
 
 ## Tables
 

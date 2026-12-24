@@ -156,7 +156,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# A flight's timeout measures lack of progress (docs/mechanisms/snapshot-progress.md), a ctest entry per case.
 	add_executable(consensus_snapshot_progress_test test/snapshot_progress_test.cc)
 	target_link_libraries(consensus_snapshot_progress_test PRIVATE consensus::consensus)
-	foreach(c steady stalled silent)
+	foreach(c steady stalled silent answering)
 		add_test(NAME consensus_snapshot_progress_${c} COMMAND consensus_snapshot_progress_test ${c})
 		set_tests_properties(consensus_snapshot_progress_${c} PROPERTIES TIMEOUT 300)
 	endforeach()
@@ -225,6 +225,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		target_include_directories(consensus_worker_test BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mutant/include")
 	endif()
 	add_test(NAME consensus_worker COMMAND consensus_worker_test)
+	# A source whose verification outlasts snapshot_timeout streams (docs/mechanisms/snapshot-progress.md).
+	add_test(NAME consensus_worker_verify_progress COMMAND consensus_worker_test --verify-progress)
 	# Pipelined proposals (docs/DRIVER.md): the depth bound, white-box on the group's Core.
 	add_executable(consensus_driver_pipeline_test test/driver_pipeline_test.cc)
 	target_link_libraries(consensus_driver_pipeline_test PRIVATE consensus::consensus)

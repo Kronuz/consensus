@@ -12,8 +12,11 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 - `SnapshotProgress{peer, key}`, a Worker-internal `Event`: the Worker reports each chunk of a flight's image it verifies or the peer credits ([docs/mechanisms/snapshot-progress.md](docs/mechanisms/snapshot-progress.md)). A host submitting it gets `std::invalid_argument`, as for `SnapshotSourceReady`.
 
+- `Driver::GroupState::receiving`: the group holds an incoming image. `Worker::snapshot_position`, where an incoming install stands, and `Worker::source_installing`, the peer's report that it moved ([docs/mechanisms/snapshot-progress.md](docs/mechanisms/snapshot-progress.md)).
+
 ### Fixed
 
+- Past the final Credit a snapshot flight ends `TimedOut` `snapshot_timeout` after the receiver's install last moved, not after the final Credit: the receiver repeats Accepted at each step of its install (storage, readback, the application's answers), so an image whose readback, validation and activation together outlast the timeout installs in one flight; `ValidateImage` and `ActivateImage` are each bounded by `snapshot_timeout` of their call (`snapshot_progress_test answering`). A source whose verification outlasts the timeout streams in its first flight (`worker_test --verify-progress`, sync and async storage).
 - A snapshot flight ends `TimedOut` `Timing::snapshot_timeout` after its last progress, not after its start: an image whose transfer takes longer than the timeout at the link's rate (750 MB at 100 Mbit/s under the 60 s default) restarted forever and never installed. A stalled flight is still released within one tick of the timeout (`snapshot_progress_test` `steady`, `stalled`, `silent`). A Core driven without a Worker keeps the flight length it had.
 
 ## 2026-12-22

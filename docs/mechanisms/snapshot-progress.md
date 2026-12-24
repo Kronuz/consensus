@@ -15,11 +15,13 @@ The Core holds one `SnapshotFlight` per peer, stamped `active` when it enters a 
 |---|---|---|
 | a chunk of the published image verified (`SourceVerify`, sync or async) | AwaitSource | `active = now` |
 | a Credit retires a chunk (`Worker::consume_source`) | Sending | `active = now` |
+| past the final Credit, a repeated Accepted (`Worker::source_installing`) | Sending | `active = now` |
 | `SnapshotSourceReady` | AwaitSource to Sending | `active = now` |
 | a Tick with `now - active >= snapshot_timeout` | either | releases `TimedOut`, probes |
 
-`now` is the Core's clock, its last Tick: a Credit taken in a Driver turn stamps that turn's
-Tick. Progress for another key, or on a node that no longer leads, stamps nothing; the Worker
+`now` is the Core's clock, its last Tick. A Driver turn whose Worker did not tick the Core (an
+early return, IO pending with output held) stamps the Tick before it, which shortens that
+window by the gap; a leader ticks at least once per heartbeat, so the gap is under one. Progress for another key, or on a node that no longer leads, stamps nothing; the Worker
 steps the Core only while `snapshot_active(peer, key)`. `Core::next_deadline` arms
 `active + snapshot_timeout`, so a resting Driver group wakes for it.
 
@@ -33,8 +35,17 @@ its reception heard, and the next `run_one` stamps `active`; the reception close
 after the last stamp, before its final Chunk. The Driver wakes a group for that deadline from
 the time its channel last took a frame.
 
-After the final Chunk the leader's flight waits for the Result: validation and activation must
-finish within `snapshot_timeout` of the last Credit, not of the flight's start.
+After the final Chunk the reception never times out on the receiver: its install runs to the
+Result. Its progress reaches the leader as a repeated Accepted: the channel takes `Worker::snapshot_position` when it takes the final
+Chunk, and at each `run_one` sends Accepted when the position changed and its control slot is
+free. The position changes at each step of the install: a storage step (the last chunk's write,
+the seal, the readback open, each 64 KiB read back, the bundle's chunks, its publication), the
+application's validation answer, the cutover, `ActivateImage` and its answer. A full slot
+coalesces steps into the next Accepted. The leader takes an Accepted after its final Credit as
+progress, so its flight ends `snapshot_timeout` after the install last moved; the
+application's `ValidateImage` and `ActivateImage` are each bounded by `snapshot_timeout` of
+their call, not the whole install. A leader without this rule ignores the repeats, and a
+receiver without it sends none: either end keeps the last-Credit bound.
 
 ## Tests
 
@@ -42,4 +53,10 @@ finish within `snapshot_timeout` of the last Credit, not of the flight's start.
 25-chunk image: `steady` moves one chunk per 250 ms, over 3x the timeout, in one flight with
 none `TimedOut`; `stalled` drops node 3's Credits after the fourth, and `silent` the leader's
 Chunks after the fourth: the flight ends `TimedOut` within one tick of `snapshot_timeout` after
-the last Credit, and the second installs.
+the last Credit, and the second installs; `silent` also checks that node 3 drops its reception
+`snapshot_timeout` after its last Chunk, within a tick. `answering` holds node 3's validation and
+activation answers 1.5 s each: the install ends 3 s after the final Credit in one flight.
+
+`test/worker_test.cc --verify-progress`, a Worker with a 500 ms `snapshot_timeout`: verifying a
+64-chunk published source takes over 3x the timeout, a chunk at most 150 ms apart, sync and
+async storage, and streams with no flight `TimedOut`.

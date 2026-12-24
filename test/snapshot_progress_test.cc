@@ -30,8 +30,11 @@
 //   stalled  node 3's Credits stop after the fourth: the leader's flight ends TimedOut within
 //            one tick of snapshot_timeout after the last, and its second flight installs (A2)
 //   silent   the leader's Chunks stop reaching node 3 after the fourth: the flight ends TimedOut
-//            at snapshot_timeout after the last Credit, node 3 drops its reception, and the
-//            second flight installs (A2)
+//            at snapshot_timeout after the last Credit, node 3 drops its reception within a
+//            tick of snapshot_timeout after its last Chunk, and the second flight installs (A2)
+//   answering node 3's application takes 0.75x snapshot_timeout to validate the image and as
+//            long to activate it, past snapshot_timeout after the final Credit: the receiver's
+//            repeated Accepted keeps the one flight, released Installed, none TimedOut
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
@@ -149,6 +152,8 @@ struct Node {
 	std::vector<std::string> validated_image;
 	int validations = 0, activations = 0;
 	std::uint64_t activated = 0;  // the cluster's clock at the first ActivateImage
+	// The application answers ValidateImage and ActivateImage `hold` ms after each is asked.
+	std::uint64_t hold = 0, asked_validation = 0, asked_activation = 0, answered = 0;
 
 	void boot(Cluster& c);
 	void run() {
@@ -183,7 +188,8 @@ struct Cluster {
 	std::uint64_t now = uptime;
 	std::vector<Flight> flights;  // to node 3
 	std::map<TransferKind, int> to_three, from_three;  // transfer frames delivered to and from node 3, by kind
-	std::uint64_t first_chunk = 0, last_credit = 0;  // when node 3 got its first Chunk, and the leader its last Credit
+	std::uint64_t first_chunk = 0, last_chunk = 0, last_credit = 0;  // when node 3 got its first and last Chunk, and the leader its last Credit
+	std::uint64_t received = 0, unreceived = 0;  // when node 3 first held a reception, and first held none after it
 	// The Chunk frames to node 3 wait here and pass one per `period` ms (0: unthrottled).
 	std::uint64_t period = 0, next_chunk = 0;
 	std::deque<Packet> slow;
@@ -216,7 +222,7 @@ struct Cluster {
 		else {
 			auto& frame = std::get<std::string>(p.body);
 			const auto k = kind(frame);
-			if (p.to == 3) { ++to_three[k]; if (k == TransferKind::Chunk && !first_chunk) { first_chunk = now; } }
+			if (p.to == 3) { ++to_three[k]; if (k == TransferKind::Chunk) { last_chunk = now; if (!first_chunk) { first_chunk = now; } } }
 			else if (p.from == 3) { ++from_three[k]; if (k == TransferKind::Credit) { last_credit = now; } }
 			to.driver->transfer(group, p.from, std::move(frame));
 		}
@@ -232,14 +238,18 @@ struct Cluster {
 		}
 		if (!slow.empty() && now >= next_chunk) { auto p = std::move(slow.front()); slow.pop_front(); next_chunk = now + period; deliver(std::move(p)); }
 		for (auto& [id, n] : nodes) { answer(n); }
+		if (auto s = nodes.at(3).state()) {
+			if (s->receiving && !received) { received = now; }
+			else if (!s->receiving && received && !unreceived) { unreceived = now; }
+		}
 	}
 	void answer(Node& n) {
 		if (n.applying) { n.driver->applied(group, Applied{*n.applying}); n.applying.reset(); n.run(); }
-		if (n.validation) {
+		if (n.validation && now >= n.asked_validation + n.hold) {
 			auto [token, bytes] = *std::exchange(n.validation, std::nullopt);
 			n.validated_image = decode_image(bytes); n.driver->validated(group, token); n.run();
 		}
-		if (n.activation) { n.driver->activated(group, *std::exchange(n.activation, std::nullopt)); n.run(); }
+		if (n.activation && now >= n.asked_activation + n.hold) { n.answered = now; n.driver->activated(group, *std::exchange(n.activation, std::nullopt)); n.run(); }
 	}
 	Node* leader() {
 		for (auto& [id, n] : nodes) { auto s = n.state(); if (s && s->role == Role::Leader && !isolated.count(id)) { return &n; } }
@@ -302,9 +312,10 @@ void Sink::operator()(GroupId, Committed c) {
 	for (auto& e : c.entries) { node->applied.push_back(e.payload); cluster->terms[e.index] = e.term; }
 	node->applying = c.entries.back().index;
 }
-void Sink::operator()(GroupId, ValidateImage v) { ++node->validations; node->validation.emplace(v.token, read_all(v.image)); }
+void Sink::operator()(GroupId, ValidateImage v) { ++node->validations; node->asked_validation = cluster->now; node->validation.emplace(v.token, read_all(v.image)); }
 void Sink::operator()(GroupId, ActivateImage a) {
 	if (!node->activations++) { node->activated = cluster->now; }
+	node->asked_activation = cluster->now;
 	auto image = decode_image(read_all(a.image));
 	check(image.size() == a.boundary.index, "the activated image holds the state through its boundary");
 	check(image == node->validated_image, "the activated image is the one validated");
@@ -382,19 +393,47 @@ void stall(const std::string& name, bool credits_stop) {
 	check(credits >= 4 && credits < 25, name + ": the flight stalls mid-transfer: " + std::to_string(credits) + " Credits");
 	if (c.flights.empty()) { return; }
 	const auto& one = c.flights[0];
-	const auto stalled = one.ended - c.last_credit;
-	std::cerr << name << ": " << credits << " Credits, the first flight released " << (one.released ? int(*one.released) : -1) << ", " << stalled << " ms after the last Credit\n";
+	const auto stalled = one.released ? one.ended - c.last_credit : 0;
+	std::cerr << name << ": " << credits << " Credits, the first flight released " << (one.released ? int(*one.released) : -1);
+	if (one.released) { std::cerr << ", " << stalled << " ms after the last Credit"; }
+	std::cerr << "\n";
 	check(one.released == SnapshotReleaseReason::TimedOut, name + ": the first flight ends TimedOut");
 	check(stalled >= flight && stalled <= flight + dt, name + ": snapshot_timeout after its last Credit, within a tick: " + std::to_string(stalled) + " ms");
+	if (!credits_stop) {
+		const auto dropped = c.unreceived ? c.unreceived - c.last_chunk : 0;
+		std::cerr << name << ": node 3 drops its reception " << dropped << " ms after its last Chunk\n";
+		check(c.unreceived && dropped >= flight && dropped <= flight + dt, name + ": node 3 drops its reception snapshot_timeout after its last Chunk, within a tick: " + std::to_string(dropped) + " ms");
+	}
 	check(c.until([&] { return three.activations > 0; }, 4 * flight), name + ": the second flight installs");
 	installed_state(c, boundary, name);
 	check(c.flights.size() == 2 && c.flights[1].released == SnapshotReleaseReason::Installed, name + ": two flights, the second released Installed");
 }
 
+// Node 3's application takes 3/4 of snapshot_timeout to validate and as long to activate: past the
+// final Credit the install outlasts the timeout, each step within it.
+void answering() {
+	Cluster c;
+	const Index boundary = lag(c);
+	auto& three = c.nodes.at(3);
+	three.hold = 3 * flight / 4;
+	c.isolated.clear();
+	const bool answered = c.until([&] { return three.answered > 0; }, 8 * flight);
+	const auto took = answered ? three.answered - c.last_credit : 0;
+	const bool released = c.until([&] { return !c.flights.empty() && c.flights[0].released; }, flight);
+	std::cerr << "answering: " << c.flights.size() << " flight(s), " << c.timed_out() << " timed out, Accepted " << c.from_three[TransferKind::Accepted]
+		<< ", validation and activation answered " << took << " ms after the final Credit\n";
+	check(answered, "answering: node 3's application answers its activation");
+	check(took >= flight, "answering: the install takes at least snapshot_timeout past the final Credit: " + std::to_string(took) + " ms");
+	check(c.timed_out() == 0, "answering: no flight ends TimedOut");
+	check(c.to_three[TransferKind::Begin] == 1, "answering: one Begin");
+	check(released && c.flights.size() == 1 && c.flights[0].released == SnapshotReleaseReason::Installed, "answering: one flight, released Installed");
+	installed_state(c, boundary, "answering");
+}
+
 void stalled() { stall("stalled", true); }
 void silent() { stall("silent", false); }
 
-const std::map<std::string, void (*)()> cases{{"steady", &steady}, {"stalled", &stalled}, {"silent", &silent}};
+const std::map<std::string, void (*)()> cases{{"steady", &steady}, {"stalled", &stalled}, {"silent", &silent}, {"answering", &answering}};
 
 }  // namespace
 

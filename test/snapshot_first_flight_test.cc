@@ -338,7 +338,8 @@ void first() {
 	check(installed, "node 3 installs within half a flight of the heal");
 	installed_state(c, boundary, "first");
 	check(c.flights.size() == 1 && c.flights[0].released == SnapshotReleaseReason::Installed, "one flight, released Installed");
-	check(c.to_three[TransferKind::Begin] == 1 && c.from_three[TransferKind::Accepted] == 1 && c.from_three[TransferKind::Result] == 1, "node 3 answers its one Begin with Accepted and a Result");
+	// Past the final Credit node 3 repeats Accepted as its install moves (snapshot-progress.md).
+	check(c.to_three[TransferKind::Begin] == 1 && c.from_three[TransferKind::Accepted] >= 1 && c.from_three[TransferKind::Result] == 1, "node 3 answers its one Begin with Accepted and a Result: Accepted " + std::to_string(c.from_three[TransferKind::Accepted]) + ", Result " + std::to_string(c.from_three[TransferKind::Result]));
 }
 
 // A first flight that fails: `tamper` acts on its frames to node 3. The flight ends at the flight

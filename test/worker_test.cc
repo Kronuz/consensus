@@ -1834,6 +1834,63 @@ void owned_snapshot_sources() {
 	}
 }
 
+// A source whose verification outlasts snapshot_timeout, each chunk well inside it, streams in its
+// first flight: every verified chunk stamps the flight (docs/mechanisms/snapshot-progress.md).
+void source_verification_progress(bool async) {
+	const std::string name = async ? "async" : "sync";
+	constexpr Timing timing{20, 40, 100, 200, 500};
+	const std::string image(64 * 65536, 'v');
+	SnapshotFixture fixture("verify-progress-" + name, SnapshotLimits{7, image.size()}, {{64u << 20, 4096}, {16 * 1024, 3}, {32u << 20, 4}, 8, 3}, true, async, timing);
+	auto& worker = fixture.worker;
+	auto id = worker.reserve_snapshot(fixture.context(image)); if (!id) { check(false, name + ": the fixture reserves its incoming image"); return; }
+	fixture.send(*id, image); Token eof = 0;
+	for (unsigned turn = 0; turn < 2000 && !eof; ++turn) {
+		fixture.pump(); if (auto view = worker.validation_chunk()) { if (view->verified_eof) { eof = view->chunk; } worker.consume_validation(*id, view->chunk); }
+	}
+	check(eof && worker.validation_succeeded(*id, eof) == ValidationAck::Accepted, name + ": the fixture validates its image"); worker.request_install(*id);
+	for (unsigned turn = 0; turn < 2000 && !worker.snapshot_activation(); ++turn) { fixture.pump(); }
+	auto activation = worker.snapshot_activation(); if (!activation) { check(false, name + ": the fixture publishes its image"); return; }
+	worker.snapshot_activated(*id, activation->token);
+	for (unsigned turn = 0; turn < 100 && worker.busy(); ++turn) { fixture.pump(); } worker.take_snapshot_result();
+	// Node 3 votes and follows; node 2 refuses every append, so it needs the image.
+	std::map<NodeId, Receive> responses; std::uint64_t clock = 100, needed = 0; int timed_out = 0;
+	auto drain = [&] {
+		for (const auto& action : worker.take_actions()) {
+			if (auto committed = std::get_if<Committed>(&action)) { worker.applied({committed->entries.back().index}); }
+			if (auto need = std::get_if<SnapshotNeeded>(&action); need && need->peer == 2 && !needed) { needed = clock; }
+			if (auto released = std::get_if<SnapshotReleased>(&action); released && released->reason == SnapshotReleaseReason::TimedOut) { ++timed_out; }
+			if (auto send = std::get_if<Send>(&action)) {
+				if (auto pre = std::get_if<PreVoteRequest>(&send->message); pre && send->peer == 3) { responses.insert_or_assign(3, Receive{3, PreVoteResponse{pre->term - 1, pre->term, true}}); }
+				if (auto vote = std::get_if<VoteRequest>(&send->message); vote && send->peer == 3) { responses.insert_or_assign(3, Receive{3, VoteResponse{vote->term, true}}); }
+				if (auto append = std::get_if<AppendRequest>(&send->message)) {
+					if (send->peer == 3) { auto matched = append->previous + append->entries.size(); responses.insert_or_assign(3, Receive{3, AppendResponse{append->term, append->rpc, true, matched, matched + 1, append->read_probe}}); }
+					else { responses.insert_or_assign(2, Receive{2, AppendResponse{append->term, append->rpc, false, 0, 1, append->read_probe}}); }
+				}
+			}
+		}
+	};
+	auto pump = [&] {
+		if (!responses.empty()) { auto next = responses.begin(); if (worker.try_submit(next->second) == SubmitResult::Accepted) { responses.erase(next); } }
+		worker.run_one({clock, 100});
+		if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); }
+		drain();
+	};
+	worker.try_submit(Tick{clock, 100}); drain();
+	// 25 ms of clock per turn; the verification reads one chunk in a turn at most.
+	auto reads = fixture.io.payload_reads; std::uint64_t last_read = 0, gap = 0;
+	for (unsigned turn = 0; turn < 20000 && !worker.snapshot_source(); ++turn) {
+		clock += 25; pump();
+		if (needed && fixture.io.payload_reads != reads) { if (last_read) { gap = std::max(gap, clock - last_read); } last_read = clock; }
+		reads = fixture.io.payload_reads;
+	}
+	const auto took = worker.snapshot_source() ? clock - needed : 0;
+	std::cerr << "verify-progress " << name << ": verified in " << took << " ms, chunks at most " << gap << " ms apart, " << timed_out << " timed out\n";
+	check(worker.snapshot_source().has_value(), name + ": the verified source streams");
+	check(took >= 3 * timing.snapshot_timeout, name + ": verifying the source takes at least 3x snapshot_timeout: " + std::to_string(took) + " ms");
+	check(gap && gap < timing.snapshot_timeout, name + ": each verified chunk within snapshot_timeout of the last: " + std::to_string(gap) + " ms");
+	check(timed_out == 0, name + ": no flight ends TimedOut while its source verifies");
+}
+
 // Returns the turns the leader held a snapshot source; window is D18's chunks in flight, and
 // rtt delivers the receiver's frames every rtt turns, modelling a round trip.
 unsigned binary_transfer_integration(std::size_t length, unsigned mode = 0, bool measure = false, bool async = false, std::uint32_t window = 1, std::uint64_t receiver_timeout = 60000, unsigned rtt = 1) {
@@ -3154,6 +3211,7 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--terminal-regressions") { terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); std::cout << checks << " terminal checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); founding_and_join_records(); retained_checkpoint_funding(); snapshot_senders(); worker_rejoin_by_install();
 		if (argc == 2 && std::string_view(argv[1]) == "--retained-admission-benchmark") { admission_benchmark = true; real_worker(); return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--verify-progress") { source_verification_progress(false); source_verification_progress(true); std::cout << checks << " verify-progress checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--source-regressions") { owned_snapshot_sources(); std::cout << checks << " source checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }

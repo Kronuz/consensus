@@ -492,6 +492,14 @@ public:
 		return !fenced() && checkpoint_ && id.owner_ == checkpoint_owner_ && id.token_ == checkpoint_->token &&
 			std::holds_alternative<Incoming>(checkpoint_->mode) && !checkpoint_->cancel_reason && checkpoint_->phase == Phase::Validated;
 	}
+	// Where the incoming install stands: changes with each step it takes, a storage step, a
+	// readback chunk or an application answer (docs/mechanisms/snapshot-progress.md).
+	std::optional<std::uint64_t> snapshot_position(const SnapshotId& id) const noexcept {
+		if (fenced() || !checkpoint_ || id.owner_ != checkpoint_owner_ || id.token_ != checkpoint_->token) { return std::nullopt; }
+		auto incoming = std::get_if<Incoming>(&checkpoint_->mode); if (!incoming) { return std::nullopt; }
+		const std::uint64_t bytes = incoming->verifier ? incoming->verifier->offset() : checkpoint_->offset;
+		return (std::uint64_t(checkpoint_->phase) << 56) | (bytes << 4) | (checkpoint_->chunk ? 8u : 0u) | (incoming->view ? 4u : 0u) | (incoming->activation ? 2u : 0u) | (activation_completion_ ? 1u : 0u);
+	}
 	bool snapshot_canceling(const SnapshotId& id) const noexcept {
 		return checkpoint_ && id.owner_ == checkpoint_owner_ && id.token_ == checkpoint_->token && std::holds_alternative<Incoming>(checkpoint_->mode) && checkpoint_->cancel_reason.has_value();
 	}
@@ -576,6 +584,13 @@ public:
 		auto& oldest = source_->slots[source_->head]; source_->offset += oldest.count; auto final = oldest.final; oldest = {};
 		source_->head = (source_->head + 1) % source_->slots.size(); --source_->ready;
 		if (final) { source_->phase = SourcePhase::AwaitResult; }
+		source_progressed(); return ValidationAck::Accepted;
+	}
+	// The peer reports its install moving after the final Credit: the flight progressed.
+	ValidationAck source_installing(const SourceId& id) {
+		if (fenced()) { return ValidationAck::Fenced; }
+		refresh_source();
+		if (!source_ || id.owner_ != source_owner_ || id.token_ != source_->token || source_->phase != SourcePhase::AwaitResult) { return ValidationAck::Stale; }
 		source_progressed(); return ValidationAck::Accepted;
 	}
 	std::size_t snapshot_buffer_capacity() const noexcept { return (source_ ? source_->buffer.size() : 0) + (checkpoint_ ? 65536 : 0); }
@@ -1182,7 +1197,8 @@ private:
 		for (auto peer : core_->peers()) { if (core_->awaiting_snapshot(peer)) { return true; } }
 		return false;
 	}
-	// A chunk of the source's image verified here or acknowledged by its peer: its flight progressed.
+	// A chunk of the source's image verified here or acknowledged by its peer, or its peer's
+	// install moved: its flight progressed.
 	void source_progressed() {
 		if (core_->snapshot_active(source_->peer, source_->key)) { ingest(core_->step(SnapshotProgress{source_->peer, source_->key})); }
 	}

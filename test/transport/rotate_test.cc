@@ -21,7 +21,7 @@
 //              redial-unbounded, frames-not-waiting)
 //   stream-caller, stream-server, stream-both, stream-paced-caller, stream-paced-server: a 16 MiB
 //              streamed echo started before a rotation at host 1, host 2 or both, its request held
-//              at 2 MiB until the rotation ran, then written at once or at 5 MiB/s, ends ok whole
+//              at 2 MiB until the rotation ran, then written at once or in 28 rounds, ends ok whole
 //              and in order within drain_by; the old link closes gracefully, rotate_aborted 0
 //   applied    C8: `applied` runs once, on loop 0, after every loop ran the reload; a held loop
 //              delays it (control: applied-early)
@@ -357,16 +357,18 @@ void stream(const char *c, int rotating, bool paced = false) {
 		check(c, rotate(one, by), "host 1 rotates");
 	if (rotating & 2)
 		check(c, rotate(two, by), "host 2 rotates");
-	// Paced: the rest written 64 KiB every 12 ms (5 MiB/s, as an HTTP client streams it), or at once.
-	for (std::uint64_t limit = held_at; limit < total;) {
-		limit = paced ? std::min(total, limit + (64 << 10)) : total;
+	// Paced: the rest in 28 rounds of 512 KiB, each written once host 2 read the last, so the call
+	// idles mid-stream between rounds while the lane drains; a round count, not a rate. Or at once.
+	int rounds = 0;
+	for (std::uint64_t limit = held_at; limit < total; ++rounds) {
+		limit = paced ? std::min(total, limit + (512 << 10)) : total;
 		one.at(2, [&] {
 			s->limit = limit;
 			s->pump(*one.transport);
 			return 0;
 		});
-		if (paced)
-			std::this_thread::sleep_for(12ms);
+		if (paced && limit < total && !until([&] { return read_to() == limit; }, by))
+			break;
 	}
 	const bool ended = until([&] { return s->done.load(); }, 20s);
 	const auto took = std::chrono::duration_cast<std::chrono::milliseconds>((ended ? s->finished : steady::now()) - at).count();
@@ -375,6 +377,7 @@ void stream(const char *c, int rotating, bool paced = false) {
 				ended ? int(s->status.outcome) : -1, (long long)took, (unsigned long long)request, (unsigned long long)total,
 				(unsigned long long)s->received.load(), (unsigned long long)mismatched,
 				(unsigned long long)one.total(&HostTransportStats::rotate_aborted), (unsigned long long)two.total(&HostTransportStats::rotate_aborted));
+	check(c, rounds == (paced ? 28 : 1), "the rest of the request is written after the rotation ran, in its rounds");
 	check(c, ended && s->ends == 1 && s->status.outcome == rpc::Outcome::ok && !s->failed, "the call started before the rotation ends ok");
 	check(c, request == total && s->received == total && !mismatched, "its request and its answer arrive whole and in order");
 	check(c, took < std::chrono::duration_cast<std::chrono::milliseconds>(by).count(), "within drain_by");

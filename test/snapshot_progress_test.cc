@@ -39,7 +39,8 @@
 //            the loop's clock: each 64 KiB read back 150 ms (25 of them), or each other storage
 //            step (the seals, the verification's open, the bundle's, the publication) 0.6x
 //            snapshot_timeout. The install outlasts snapshot_timeout, each step within it: one
-//            flight, released Installed, node 3 at the leader's boundary, term and image bytes
+//            flight, released Installed, node 3 at the leader's boundary, term and image bytes,
+//            node 3's Accepted exactly one for the Begin and one per install step
 //   over-validate, over-activate  past the final Credit, node 3's validation (or activation)
 //            answer alone waits 1.5x snapshot_timeout: no step moves the install, so the flight
 //            ends TimedOut snapshot_timeout after node 3's last Accepted, within a tick; node 3
@@ -496,6 +497,12 @@ void step(const std::string& name, bool readback) {
 		<< ", installed " << took << " ms after the final Credit\n";
 	check(answered, name + ": node 3 installs");
 	check(slowed >= (readback ? 25 : 6), name + ": the install's steps of the kind wait: " + std::to_string(slowed));
+	// One Accepted for the Begin, then one per install step past the final Chunk: the last chunk's
+	// write, the application's seal, the verification's open, a read back per 64 KiB, its end; the
+	// cutover, the bundle's encoding, begin, chunk and seal, the publication.
+	const int reads = static_cast<int>((image.size() + 65535) / 65536), steps = 4 + reads + 6;
+	const int accepted = c.from_three[TransferKind::Accepted];
+	check(accepted == 1 + steps, name + ": node 3's Accepted, one for the Begin and one per install step: " + std::to_string(accepted) + " of " + std::to_string(1 + steps));
 	check(took >= flight, name + ": the install takes at least snapshot_timeout past the final Credit: " + std::to_string(took) + " ms");
 	check(c.timed_out() == 0, name + ": no flight ends TimedOut");
 	check(c.to_three[TransferKind::Begin] == 1, name + ": one Begin");

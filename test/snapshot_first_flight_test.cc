@@ -212,7 +212,7 @@ struct Cluster {
 			else {
 				auto& frame = std::get<std::string>(p.body);
 				if (p.to == 3) { ++to_three[kind(frame)]; }
-			else if (p.from == 3) { ++from_three[kind(frame)]; if (kind(frame) == TransferKind::Credit) { accepted_by_last_credit = from_three[TransferKind::Accepted]; } }
+				else if (p.from == 3) { ++from_three[kind(frame)]; if (kind(frame) == TransferKind::Credit) { accepted_by_last_credit = from_three[TransferKind::Accepted]; } }
 				to.driver->transfer(group, p.from, std::move(frame));
 			}
 			to.run();

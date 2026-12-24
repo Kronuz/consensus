@@ -54,7 +54,7 @@ install's last step.
 |---|---|---|---|
 | a step done in place (`prepare_one`, `prepare_step` true): any step on sync storage; the verification's end, the cutover and the bundle's encoding on async | +1 | its own time | `worker_test --install-position` (sync, async: exact count) |
 | an artifact begun: the BeginApplication and BeginBundle completions | +1 | `snapshot_timeout` (one storage step) | `--install-position` (async) |
-| a storage IO completes (`finish_maintenance_io`): each chunk written, each seal, the verification's open, each 64 KiB read back, each bundle chunk, the publication | +1 | `snapshot_timeout` each: a seal syncs the whole image | `snapshot_progress_test step-readback`, `step-storage`; `--install-position` |
+| a storage IO completes (`finish_maintenance_io`): each chunk written, each seal, the verification's open, each 64 KiB read back, the bundle's chunk (the tests drive one), the publication | +1 | `snapshot_timeout` each: a seal syncs the whole image | `snapshot_progress_test step-readback`, `step-storage`; `--install-position` |
 | a step handed to IO (`prepare_step` false) | no: its completion moves it | the IO's | `--install-position` (async: exact count) |
 | a step refused: the cutover not funded (`fund_capture`), no verification open yet | no | a refusal that persists ends the flight `snapshot_timeout` after the last step | `worker_test --retained-regressions` (an incoming cutover refused under quota) |
 | `request_install` refused for its Control permit (`Pressure`) | no: not a step; the channel asks again | as a refusal | by construction: it never reaches `advance_install` |
@@ -87,7 +87,9 @@ activation answers 1.5 s each: the install ends 3 s after the final Credit in on
 clock: each of its 25 reads back by 150 ms, or each of its 6 other storage steps (the seals,
 the verification's open, the bundle's, the publication) by 1.2 s. Either install outlasts the timeout, each
 step within it, in one flight released `Installed`, at the leader's boundary, term and image
-bytes. `over-validate` and `over-activate` hold node 3's validation, or its activation, answer
+bytes, node 3 sending exactly one Accepted for the Begin and one per install step (36 in all;
+the steps: the last chunk's write, the seal, the open, 25 reads back, the verification's end, then the
+cutover, the bundle's encoding, begin, chunk and seal, the publication). `over-validate` and `over-activate` hold node 3's validation, or its activation, answer
 1.5x the timeout past the final Credit: the flight ends `TimedOut` within a tick of
 `snapshot_timeout` after node 3's last Accepted, and node 3 then installs at the leader's
 boundary, term and image bytes. `snapshot_first_flight_test first` checks node 3 sends one Accepted until its final

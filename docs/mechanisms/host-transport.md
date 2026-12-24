@@ -304,9 +304,15 @@ deadline. `consensus_transport_graceful_test` checks it:
 | Case | What it shows | Mutants it kills |
 |---|---|---|
 | `rotate` | one quiescent group of voters {1, 2} led on host 2; host 2's rotating reload: no host reports the other gone, and 3 s later host 1's follower keeps its term and leader (a report the mutant makes keeps them too: the follower's pre-vote reaches its live leader, so the gone count is what kills it) | `graceful-gone` |
-| `stopped` | host 2 refuses every hello, closes gracefully, then stops: host 1 reports it gone once, no sooner than `dead_after` (1.5 s here) past the close and within one `redial` and the host's lag after it | `graceful-gone`, `graceful-never-gone` |
-| `back` | host 2 refuses hellos for half of `dead_after` past its close, then takes them: host 1's Control link is up again and neither host reports the other gone | `graceful-gone` |
+| `stopped` | the hosts refuse every hello, host 2 closes gracefully, then stops: host 1 reports it gone once, no sooner than `dead_after` (1.5 s here) past the close and within one `redial` and the host's lag after it | `graceful-gone`, `graceful-never-gone` |
+| `back` | the hosts refuse hellos for half of `dead_after` past host 2's close, then take them: no Control link while they refuse, host 1's is up again and neither host reports the other gone | `graceful-gone` |
 | `hang` | host 2 closes gracefully and stops, and a listener that never accepts takes its port: host 1's redial hangs in the TLS handshake, and host 1 still reports host 2 gone once, no sooner than `dead_after` past the close and within one `redial` and the lag after it | `graceful-gone`, `graceful-never-gone`, `dialing-stops-confirm` (no tick while a dial is in flight) |
+
+Both hosts refuse, not one: each end checks its peer's hello, and an acceptor starts its link
+before the dialer checks the reply, so a dialer that refuses aborts a link the acceptor already
+holds, a `failed` end the acceptor reports at once. With host 2 alone refusing, host 2's own
+redials became such links at host 1 whenever host 1 had no dial of its own in flight to win the
+tie-break, and host 1 reported host 2 gone at the close (CI, slower hosts).
 
 The detector holds while the Control connection stays up, or is up again within `dead_after` of
 a graceful close.

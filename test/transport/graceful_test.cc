@@ -3,11 +3,11 @@
 //   rotate   A1: one group of voters {1, 2}, quiescent, led on host 2; host 2's rotating reload
 //            closes Control gracefully: neither host reports the other gone, and 3 s later host
 //            1's follower keeps its term and leader (control: graceful-gone)
-//   stopped  A2: host 2 refuses every hello, closes Control gracefully, then stops: host 1 reports
-//            it gone once, at dead_after past the close, within one redial spacing and the lag
-//            (controls: graceful-gone, graceful-never-gone)
-//   back     A2: host 2 refuses every hello for half of dead_after past its graceful close, then
-//            takes them again: no host reports the other gone (control: graceful-gone)
+//   stopped  A2: the hosts refuse every hello, host 2 closes Control gracefully, then stops: host
+//            1 reports it gone once, at dead_after past the close, within one redial spacing and
+//            the lag (controls: graceful-gone, graceful-never-gone)
+//   back     A2: the hosts refuse every hello for half of dead_after past host 2's graceful close,
+//            then take them again: no host reports the other gone (control: graceful-gone)
 //   hang     A2: host 2 closes Control gracefully and stops, and a listener that never accepts takes
 //            its port: host 1's redial hangs in the TLS handshake, and host 1 still reports host 2
 //            gone once, at dead_after past the close (control: dialing-stops-confirm)
@@ -209,6 +209,9 @@ void rotate() {
 }
 
 // Host 1 sends one control frame to host 2, so Control links; on_node_gone counts at both.
+// While `refusing` holds, both hosts refuse every hello: an acceptor starts its link before the
+// dialer checks the reply, so a refusal at one end alone makes its own redials links at the other,
+// each aborted at once, a failed link that end reports gone.
 struct Linked {
 	std::atomic<bool> refusing{false};
 	Host one{1, 1}, two{2, 1};
@@ -217,7 +220,7 @@ struct Linked {
 	GroupId g = groups_on(1, 0, 1)[0];
 	Linked() {
 		const auto peers = addresses({&one, &two});
-		one.open(peers, short_dead_after());
+		one.open(peers, short_dead_after(&refusing));
 		two.open(peers, short_dead_after(&refusing));
 		one.stores({g});
 		two.stores({g});
@@ -232,7 +235,7 @@ struct Linked {
 		one.post(0, [this] { one.transport->send(0, LinkLane::Control, FrameKind::control, {g, 1, 2}, 2, "frame"); });
 	}
 	bool linked() { return one.control(2, [&] { return one.transport->linked(0, 2, LinkLane::Control); }); }
-	// Host 2 refuses every hello, then its rotating reload closes Control gracefully; true once
+	// The hosts refuse every hello, then host 2's rotating reload closes Control gracefully; true once
 	// host 1's end of it is down, `since` (both reports' clock) at the reload.
 	bool close() {
 		refusing = true;
@@ -268,8 +271,9 @@ void back() {
 	check(c, until([&] { return l.delivered.load() == 1 && l.linked(); }, 10s), "Control links");
 	const auto links = l.one.transport->stats(0).links.load();
 	check(c, l.close(), "host 1's Control link closes");
-	std::this_thread::sleep_for(750ms);  // half of dead_after: host 1's redials are refused
+	std::this_thread::sleep_for(750ms);  // half of dead_after: the redials are refused
 	const auto refused = l.one.control(2, [&] { return l.one.transport->link_stats(0).boot_refused; });
+	const auto refused_links = l.one.transport->stats(0).links.load();
 	l.refusing = false;
 	check(c, until([&] { return l.linked(); }, 3s), "host 1's Control link is up again");
 	std::this_thread::sleep_for(2s);  // past the close's dead_after
@@ -277,6 +281,7 @@ void back() {
 				(unsigned long long)refused, (unsigned long long)links, (unsigned long long)l.one.transport->stats(0).links.load(),
 				(unsigned long long)l.gone_one.count.load(), (unsigned long long)l.gone_two.count.load());
 	check(c, refused >= 1, "host 1 redialed while host 2 refused");
+	check(c, refused_links == links, "no Control link while the hosts refuse");
 	check(c, l.gone_one.count.load() == 0 && l.gone_two.count.load() == 0, "A2: back within dead_after, no host reports the other gone");
 	l.one.stop();
 	l.two.stop();

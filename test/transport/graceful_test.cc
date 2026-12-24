@@ -8,13 +8,20 @@
 //            (controls: graceful-gone, graceful-never-gone)
 //   back     A2: host 2 refuses every hello for half of dead_after past its graceful close, then
 //            takes them again: no host reports the other gone (control: graceful-gone)
-//   consensus_transport_graceful_test <fixture dir> rotate|stopped|back
+//   hang     A2: host 2 closes Control gracefully and stops, and a listener that never accepts takes
+//            its port: host 1's redial hangs in the TLS handshake, and host 1 still reports host 2
+//            gone once, at dead_after past the close (control: dialing-stops-confirm)
+//   consensus_transport_graceful_test <fixture dir> rotate|stopped|back|hang
 #include "consensus/driver.h"
 #include "rpc_hosts.h"
+#include <arpa/inet.h>
 #include <completion/posix.h>
 #include <csignal>
 #include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 namespace j = kronuz::journal;
@@ -274,11 +281,56 @@ void back() {
 	l.one.stop();
 	l.two.stop();
 }
+
+// A loopback listener on `port` that never accepts: a dial to it connects and its TLS handshake
+// waits for an answer that never comes. -1 when the port cannot be bound.
+int silent_listener(std::uint16_t port) {
+	const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	const int yes = 1;
+	::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+	sockaddr_in a{};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0 && ::listen(fd, 16) == 0)
+		return fd;
+	::close(fd);
+	return -1;
+}
+
+void hang() {
+	const char *c = "hang";
+	Lag lag;
+	Linked l;
+	check(c, until([&] { return l.delivered.load() == 1 && l.linked(); }, 10s), "Control links");
+	const auto port = l.two.port();
+	check(c, l.close(), "host 1's Control link closes");
+	l.two.stop();
+	int fd = -1;
+	check(c, until([&] { return (fd = silent_listener(port)) >= 0; }, 1s), "a silent listener holds host 2's port");
+	const auto listening_ms = std::int64_t(ms_since(l.gone_one.since));
+	const std::int64_t dead_after = 1500, redial = 200;
+	// Every wait stays under the 5 s handshake deadline, so a dial is still in flight at the deadline.
+	check(c, until([&] { return l.gone_one.count.load() != 0; }, std::chrono::milliseconds(dead_after + 2000)), "A2: host 1 reports host 2 gone");
+	std::this_thread::sleep_for(std::chrono::milliseconds(4000) - (steady::now() - l.gone_one.since));  // no second report
+	const auto worst = std::int64_t(lag.stop());
+	const auto at = l.gone_one.first_ms.load();
+	std::printf("hang: listener up %lld ms after the close; host 1 reported host 2 gone %llu time(s), %lld ms after the close "
+				"(dead_after %lld, redial %lld, lag %lld ms)\n",
+				(long long)listening_ms, (unsigned long long)l.gone_one.count.load(), (long long)at, (long long)dead_after,
+				(long long)redial, (long long)worst);
+	check(c, listening_ms < dead_after - redial, "the listener is up a redial before the deadline");
+	check(c, l.gone_one.count.load() == 1, "A2: one report");
+	check(c, at >= dead_after, "A2: not before dead_after past the close");
+	check(c, at <= dead_after + redial + worst + 500, "A2: within dead_after, a redial spacing and the lag of the close");
+	l.one.stop();
+	::close(fd);
+}
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> rotate|stopped|back\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> rotate|stopped|back|hang\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -293,6 +345,8 @@ int main(int argc, char **argv) {
 		stopped();
 	else if (which == "back")
 		back();
+	else if (which == "hang")
+		hang();
 	else
 		return 2;
 	std::printf("graceful %s: %s\n", which.c_str(), ok ? "passed" : "FAILED");

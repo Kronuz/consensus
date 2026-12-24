@@ -496,6 +496,59 @@ void queued_error() {
 	assert(ends.dialer == ConnectionEnd::closed && ends.acceptor == ConnectionEnd::closed);
 }
 
+// The same stale error queued before a TLS handshake: SSL_do_handshake's first call waits for the
+// peer (WANT_READ), and both ends still authenticate each other. OpenSSL 3 and 4 clear the queue
+// in the handshake itself, so this holds the rule for a library that does not.
+void queued_error_handshake() {
+	Loop loop;
+	auto one = pins_of(1, "one"), two = pins_of(2, "two");
+	Pair p(loop, context("one"), context("two"));
+	ERR_raise(ERR_LIB_X509, X509_R_CERT_ALREADY_IN_HASH_TABLE);  // the next SSL call is a handshake's
+	auto [d, a] = p.handshake(one, 2, two);
+	ERR_clear_error();
+	std::printf("queued_error_handshake: dialer authenticated node %llu%s%s, acceptor node %llu%s%s\n",
+				(unsigned long long)d.node, d.error.empty() ? "" : ", error ", d.error.c_str(), (unsigned long long)a.node,
+				a.error.empty() ? "" : ", error ", a.error.c_str());
+	if (d.node != 2 || a.node != 1 || !d.error.empty() || !a.error.empty()) {
+		std::printf("FAIL: queued_error_handshake: a handshake after a queued error authenticates both ends\n");
+		std::exit(1);
+	}
+}
+
+// The same stale error queued before a write that would block: the dialer's send buffer and the
+// acceptor's receive buffer are small, so one 1 MiB frame fills them before the acceptor reads.
+// The writer waits for room and the frame arrives whole.
+void queued_error_write() {
+	Loop loop;
+	auto one = pins_of(1, "one"), two = pins_of(2, "two");
+	auto sockets = tcp_pair(loop.io);
+	sockets.first.set_option(asio::socket_base::send_buffer_size(16 * 1024));
+	sockets.second.set_option(asio::socket_base::receive_buffer_size(16 * 1024));
+	Pair p(loop, std::move(sockets), context("one"), context("two"), {}, {});
+	p.establish(one, two);
+	Ends ends;
+	run_both(p, ends);
+	loop.until([] { return false; }, 50ms);  // both readers wait for data, both writers idle
+	const std::string frame(1 << 20, 'w');
+	loop.call([&] {
+		ERR_raise(ERR_LIB_X509, X509_R_CERT_ALREADY_IN_HASH_TABLE);  // the next SSL call is the writer's
+		p.dialer->send(frame);
+	});
+	loop.until([&] { return ends.to_acceptor.size() == 1 || ends.dialer || ends.acceptor; });
+	ERR_clear_error();
+	std::printf("queued_error_write: %zu frame(s) of %zu bytes delivered; dialer %s, acceptor %s\n", ends.to_acceptor.size(),
+				ends.to_acceptor.empty() ? std::size_t(0) : ends.to_acceptor[0].size(),
+				ends.dialer ? (ends.dialer == ConnectionEnd::failed ? "failed" : "ended") : "open",
+				ends.acceptor ? (ends.acceptor == ConnectionEnd::failed ? "failed" : "ended") : "open");
+	if (ends.to_acceptor.size() != 1 || ends.to_acceptor[0] != frame || ends.dialer || ends.acceptor) {
+		std::printf("FAIL: queued_error_write: a write that would block after a queued error waits and delivers the frame\n");
+		std::exit(1);
+	}
+	loop.call([&] { p.dialer->close(); });
+	assert(loop.until([&] { return ends.dialer && ends.acceptor; }));
+	assert(ends.dialer == ConnectionEnd::closed && ends.acceptor == ConnectionEnd::closed);
+}
+
 // An abort sends no close_notify: the peer ends failed (a truncated stream), never closed.
 void abort_truncates() {
 	Loop loop;
@@ -1217,7 +1270,8 @@ struct Case {
 constexpr Case cases[] = {{"authenticate", authenticate}, {"wrong_node", wrong_node}, {"unpinned", unpinned},
 						  {"no_certificate", no_certificate}, {"pins", pins},		 {"frames", frames},
 						  {"keepalive", keepalive},	   {"dead_peer", dead_peer}, {"dead_extends", dead_extends}, {"graceful_close", graceful_close},
-						  {"queued_error", queued_error},
+						  {"queued_error", queued_error}, {"queued_error_handshake", queued_error_handshake},
+						  {"queued_error_write", queued_error_write},
 						  {"abort_truncates", abort_truncates}, {"peer_gone", peer_gone}, {"fd_reuse_reader", fd_reuse_reader},
 						  {"fd_reuse_writer", fd_reuse_writer}, {"slow_reader", slow_reader},
 						  {"busy_reader", busy_reader}, {"coarse_writer", coarse_writer}, {"nonreader", nonreader},

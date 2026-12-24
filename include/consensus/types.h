@@ -239,6 +239,9 @@ struct InstallActivated { Token token; };
 struct InstallActivationFailed { Token token; std::string error; };
 struct SnapshotSourceReady { NodeId peer; SnapshotKey key; };
 struct SnapshotTransferFailed { NodeId peer; SnapshotKey key; };
+// The Worker reports a flight's progress: a chunk of its image verified, or acknowledged by the
+// peer. A flight ends TimedOut snapshot_timeout after its last (docs/mechanisms/snapshot-progress.md).
+struct SnapshotProgress { NodeId peer; SnapshotKey key; };
 struct StorageFault { std::string error; };
 enum class FailureSource { Storage, Application };
 struct Failed { FailureSource source; Token token; std::string error; };
@@ -271,7 +274,7 @@ struct LeaderGone { NodeId node; };
 // The host asks a lazy leader for its deferred NoOp (docs/mechanisms/lazy-noop.md): placed like
 // a proposal (ProposalPlaced at its index); Current once the term has its entry.
 struct AppendNoOp { RequestId request; };
-using Event = std::variant<Start, Tick, Receive, Propose, Read, Persisted, Applied, Failed, LocalCheckpoint, StorageFault, InstallPrepared, InstallActivated, InstallActivationFailed, SnapshotSourceReady, SnapshotTransferFailed, Repair, ChangeMembership, TransferLeadership, PeerLimits, Wake, LeaderGone, RequestInstall, AppendNoOp>;
+using Event = std::variant<Start, Tick, Receive, Propose, Read, Persisted, Applied, Failed, LocalCheckpoint, StorageFault, InstallPrepared, InstallActivated, InstallActivationFailed, SnapshotSourceReady, SnapshotTransferFailed, SnapshotProgress, Repair, ChangeMembership, TransferLeadership, PeerLimits, Wake, LeaderGone, RequestInstall, AppendNoOp>;
 
 enum class Role : std::uint8_t { Follower, Candidate, Leader, Fenced };
 // Current: the leader refused an install request: one image per requester per leader base.

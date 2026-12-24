@@ -492,6 +492,12 @@ public:
 		return !fenced() && checkpoint_ && id.owner_ == checkpoint_owner_ && id.token_ == checkpoint_->token &&
 			std::holds_alternative<Incoming>(checkpoint_->mode) && !checkpoint_->cancel_reason && checkpoint_->phase == Phase::Validated;
 	}
+	// Where the incoming install stands: the storage steps it completed, counted by advance_install
+	// (docs/mechanisms/snapshot-progress.md).
+	std::optional<std::uint64_t> snapshot_position(const SnapshotId& id) const noexcept {
+		if (fenced() || !checkpoint_ || id.owner_ != checkpoint_owner_ || id.token_ != checkpoint_->token || !std::holds_alternative<Incoming>(checkpoint_->mode)) { return std::nullopt; }
+		return checkpoint_->moved;
+	}
 	bool snapshot_canceling(const SnapshotId& id) const noexcept {
 		return checkpoint_ && id.owner_ == checkpoint_owner_ && id.token_ == checkpoint_->token && std::holds_alternative<Incoming>(checkpoint_->mode) && checkpoint_->cancel_reason.has_value();
 	}
@@ -576,7 +582,14 @@ public:
 		auto& oldest = source_->slots[source_->head]; source_->offset += oldest.count; auto final = oldest.final; oldest = {};
 		source_->head = (source_->head + 1) % source_->slots.size(); --source_->ready;
 		if (final) { source_->phase = SourcePhase::AwaitResult; }
-		return ValidationAck::Accepted;
+		source_progressed(); return ValidationAck::Accepted;
+	}
+	// The peer reports its install moving after the final Credit: the flight progressed.
+	ValidationAck source_installing(const SourceId& id) {
+		if (fenced()) { return ValidationAck::Fenced; }
+		refresh_source();
+		if (!source_ || id.owner_ != source_owner_ || id.token_ != source_->token || source_->phase != SourcePhase::AwaitResult) { return ValidationAck::Stale; }
+		source_progressed(); return ValidationAck::Accepted;
 	}
 	std::size_t snapshot_buffer_capacity() const noexcept { return (source_ ? source_->buffer.size() : 0) + (checkpoint_ ? 65536 : 0); }
 	ValidationAck source_peer_failed(NodeId peer) {
@@ -1031,6 +1044,7 @@ private:
 		std::size_t offset = 0;
 		bool final_offered = false;
 		std::optional<SnapshotReason> cancel_reason;
+		std::uint64_t moved = 0;  // steps completed: snapshot_position
 	};
 	Checkpoint& checkpoint(const CheckpointId& id) {
 		if (fenced()) { throw std::logic_error("worker fenced"); }
@@ -1120,7 +1134,7 @@ private:
 			if (source_ && source_->token == token && !closing_ && source_->phase != SourcePhase::Failed) {
 				auto& source = *source_;
 				if (kind == MaintenanceKind::SourceOpen) { source.verifier.emplace(std::static_pointer_cast<ArtifactOpen>(job)->take_verifier()); source.phase = SourcePhase::Verifying; }
-				else if (kind == MaintenanceKind::SourceVerify) { source.verifier->finish_read_next(std::static_pointer_cast<ArtifactRead>(job)); }
+				else if (kind == MaintenanceKind::SourceVerify) { source.verifier->finish_read_next(std::static_pointer_cast<ArtifactRead>(job)); source_progressed(); }
 				else {
 					auto bytes = std::static_pointer_cast<ArtifactRead>(job)->result(); auto slot = source.tail(); std::copy(bytes.begin(), bytes.end(), source.chunk(slot).begin());
 					if (next_source_chunk_ == std::numeric_limits<Token>::max()) { throw std::length_error("source chunk identity exhausted"); }
@@ -1151,6 +1165,7 @@ private:
 					completion_ = Persisted{operation.persistence_token}; operation.phase = Phase::Completion; break;
 				default: throw std::logic_error("unknown maintenance continuation");
 				}
+				advance_install();
 			}
 		}
 		foreground_ = 0; timer_blocked_ = maintenance_owed_timer_; timer_due_ = true;
@@ -1182,6 +1197,11 @@ private:
 		for (auto peer : core_->peers()) { if (core_->awaiting_snapshot(peer)) { return true; } }
 		return false;
 	}
+	// A chunk of the source's image verified here or acknowledged by its peer, or its peer's
+	// install moved: its flight progressed.
+	void source_progressed() {
+		if (core_->snapshot_active(source_->peer, source_->key)) { ingest(core_->step(SnapshotProgress{source_->peer, source_->key})); }
+	}
 	void source_one() {
 		refresh_source();
 		if (!source_) {
@@ -1207,7 +1227,7 @@ private:
 			source.verifier = store_.begin_published_verification(source.selection);
 			if (source.verifier) { source.phase = SourcePhase::Verifying; } else { source.phase = SourcePhase::Failed; }
 		} else if (source.phase == SourcePhase::Verifying) {
-			if (source.verifier->offset() < source.descriptor.application_bytes) { if (scheduling_.async_storage) { start_maintenance_io(source.verifier->begin_read_next(65536), MaintenanceKind::SourceVerify); } else { source.verifier->read_next(source.chunk(0)); } }
+			if (source.verifier->offset() < source.descriptor.application_bytes) { if (scheduling_.async_storage) { start_maintenance_io(source.verifier->begin_read_next(65536), MaintenanceKind::SourceVerify); } else { source.verifier->read_next(source.chunk(0)); source_progressed(); } }
 			else { source.reader.emplace(std::move(*source.verifier).finish()); source.verifier.reset(); source.phase = SourcePhase::Ready; }
 		} else if (source.phase == SourcePhase::Ready || source.phase == SourcePhase::Failed) {
 			if (core_->busy() || !output_.empty() || completion_ || persist_ || application_ || cutover_debt_) { return; }
@@ -1232,33 +1252,38 @@ private:
 		operation.bundle_cap = required;
 		return true;
 	}
-	void prepare_one() {
+	// The one writer of the checkpoint's position: each storage step it completes, done here or
+	// at its IO's completion.
+	void advance_install() noexcept { if (checkpoint_) { ++checkpoint_->moved; } }
+	// One step of the checkpoint: done here, it moves the install; handed to IO, its completion does.
+	void prepare_one() { if (prepare_step()) { advance_install(); } }
+	bool prepare_step() {
 		auto& operation = *checkpoint_;
 		using kronuz::journal::ArtifactPart;
 		switch (operation.phase) {
 		case Phase::BeginApplication:
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_artifact_operation(operation.replacement, ArtifactPart::Application), MaintenanceKind::BeginApplication); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_artifact_operation(operation.replacement, ArtifactPart::Application), MaintenanceKind::BeginApplication); return false; }
 			store_.begin_artifact(operation.replacement, ArtifactPart::Application); operation.phase = Phase::Application; break;
 		case Phase::Application: {
 			auto& chunk = *operation.chunk;
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(chunk.bytes.data(), chunk.length)), MaintenanceKind::Application); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(chunk.bytes.data(), chunk.length)), MaintenanceKind::Application); return false; }
 			store_.write_chunk(operation.replacement, std::string_view(chunk.bytes.data(), chunk.length));
 			if (chunk.final) { operation.phase = Phase::SealApplication; }
 			operation.chunk.reset(); break;
 		}
 		case Phase::SealApplication:
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_finish_artifact(operation.replacement), MaintenanceKind::SealApplication); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_finish_artifact(operation.replacement), MaintenanceKind::SealApplication); return false; }
 			application_sealed(store_.finish_artifact(operation.replacement)); break;
 		case Phase::OpenVerification: {
 			auto& incoming = std::get<Incoming>(operation.mode);
-			if (scheduling_.async_storage) { auto job = store_.begin_verification_open(operation.replacement, ArtifactPart::Application); if (job) { start_maintenance_io(*job, MaintenanceKind::OpenVerification); } break; }
+			if (scheduling_.async_storage) { auto job = store_.begin_verification_open(operation.replacement, ArtifactPart::Application); if (job) { start_maintenance_io(*job, MaintenanceKind::OpenVerification); } return false; }
 			incoming.verifier = store_.begin_artifact_verification(operation.replacement, ArtifactPart::Application);
-			if (incoming.verifier) { operation.phase = operation.application_cap ? Phase::Readback : Phase::FinishVerification; }
-			break;
+			if (!incoming.verifier) { return false; }
+			operation.phase = operation.application_cap ? Phase::Readback : Phase::FinishVerification; break;
 		}
 		case Phase::Readback: {
 			auto& incoming = std::get<Incoming>(operation.mode);
-			if (scheduling_.async_storage) { start_maintenance_io(incoming.verifier->begin_read_next(65536), MaintenanceKind::Readback); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(incoming.verifier->begin_read_next(65536), MaintenanceKind::Readback); return false; }
 			operation.chunk.emplace(); auto& chunk = *operation.chunk;
 			chunk.offset = incoming.verifier->offset(); chunk.length = incoming.verifier->read_next(chunk.bytes); chunk.token = validation_token(); incoming.view = true; break;
 		}
@@ -1273,7 +1298,7 @@ private:
 				auto context = incoming->context;
 				InstallPrepared request{context.request, operation.token, context.authenticated_peer, context.leader_term,
 					configuration_.cluster, configuration_.configuration, {context.descriptor.through, context.descriptor.term}, context.descriptor.membership};
-				if (!fund_capture(operation, core_->capture_usage(request))) { break; }
+				if (!fund_capture(operation, core_->capture_usage(request))) { return false; }
 				cutover_debt_ = true;
 				if (!incoming->cutover_permit || pack_count_) { throw std::logic_error("installation cutover lacks dedicated control permit"); }
 				pack_[0] = std::move(incoming->cutover_permit); incoming->cutover_permit.reset(); pack_count_ = 1; pack_next_ = 0;
@@ -1282,7 +1307,7 @@ private:
 			}
 			auto capture = *std::get<Local>(operation.mode).capture;
 			LocalCheckpoint request{capture.request, operation.token, capture.through, capture.term, configuration_.cluster, configuration_.configuration, capture.epoch};
-			if (!fund_capture(operation, core_->capture_usage(request))) { break; }
+			if (!fund_capture(operation, core_->capture_usage(request))) { return false; }
 			cutover_debt_ = true;
 			ingest_capture(core_->step_capture(std::move(request)));
 			if (fenced()) { break; }
@@ -1294,32 +1319,33 @@ private:
 			operation.encoder.emplace(std::move(*operation.frozen), operation.sequence, *operation.application, limits_, std::holds_alternative<Incoming>(operation.mode) ? std::optional<std::uint32_t>{std::get<Incoming>(operation.mode).context.descriptor.application_format} : (snapshot_limits_ ? std::optional<std::uint32_t>{snapshot_limits_->application_format} : std::nullopt), scheduling_.retained);
 			operation.frozen.reset(); operation.phase = Phase::BeginBundle; break;
 		case Phase::BeginBundle:
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_artifact_operation(operation.replacement, ArtifactPart::Bundle), MaintenanceKind::BeginBundle); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_artifact_operation(operation.replacement, ArtifactPart::Bundle), MaintenanceKind::BeginBundle); return false; }
 			store_.begin_artifact(operation.replacement, ArtifactPart::Bundle); operation.phase = Phase::Bundle; break;
 		case Phase::Bundle: {
 			if (from_capture_) {  // encoded whole at the application's seal, within one chunk
 				if (operation.bundle.empty() || operation.bundle.size() > 65536) { throw std::logic_error("founding bundle not one chunk"); }
-				maintenance_bytes_ = operation.bundle.size(); start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(operation.bundle)), MaintenanceKind::Bundle); break;
+				maintenance_bytes_ = operation.bundle.size(); start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(operation.bundle)), MaintenanceKind::Bundle); return false;
 			}
 			if (!operation.encoder || !operation.bundle.empty()) { throw std::logic_error("checkpoint encoding slot occupied"); }
 			std::array<char, 65536> bytes{};
 			auto count = operation.encoder->next(bytes, 256);
 			if (!count) { throw std::logic_error("checkpoint encoder made no progress"); }
 			operation.bundle.assign(bytes.data(), count);
-			if (scheduling_.async_storage) { maintenance_bytes_ = count; start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(operation.bundle)), MaintenanceKind::Bundle); break; }
+			if (scheduling_.async_storage) { maintenance_bytes_ = count; start_maintenance_io(store_.begin_write_chunk(operation.replacement, std::string_view(operation.bundle)), MaintenanceKind::Bundle); return false; }
 			store_.write_chunk(operation.replacement, std::string_view(operation.bundle)); operation.offset += count;
 			operation.bundle.clear(); if (operation.encoder->done()) { operation.phase = Phase::SealBundle; }
 			break;
 		}
 		case Phase::SealBundle:
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_finish_artifact(operation.replacement), MaintenanceKind::SealBundle); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_finish_artifact(operation.replacement), MaintenanceKind::SealBundle); return false; }
 			store_.finish_artifact(operation.replacement); operation.bundle.clear(); operation.encoder.reset(); operation.phase = Phase::Publish; break;
 		case Phase::Publish:
 			if (completion_) { throw std::logic_error("checkpoint completion slot occupied"); }
-			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_publication(operation.replacement, operation.sequence), MaintenanceKind::Publish); break; }
+			if (scheduling_.async_storage) { start_maintenance_io(store_.begin_publication(operation.replacement, operation.sequence), MaintenanceKind::Publish); return false; }
 			store_.publish(operation.replacement, operation.sequence); completion_ = Persisted{operation.persistence_token}; operation.phase = Phase::Completion; break;
 		default: throw std::logic_error("checkpoint preparation phase not runnable");
 		}
+		return true;
 	}
 	static std::size_t checked_add(std::size_t left, std::size_t right) {
 		if (right > std::numeric_limits<std::size_t>::max() - left) { throw std::length_error("worker bound overflow"); }

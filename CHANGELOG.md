@@ -6,6 +6,19 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-23
+
+### Added
+
+- `SnapshotProgress{peer, key}`, a Worker-internal `Event`: the Worker reports each chunk of a flight's image it verifies or the peer credits ([docs/mechanisms/snapshot-progress.md](docs/mechanisms/snapshot-progress.md)). A host submitting it gets `std::invalid_argument`, as for `SnapshotSourceReady`.
+
+- `Driver::GroupState::receiving`: the group holds an incoming image. `Worker::snapshot_position`, the storage steps an incoming install completed, and `Worker::source_installing`, the peer's report that it moved ([docs/mechanisms/snapshot-progress.md](docs/mechanisms/snapshot-progress.md)).
+
+### Fixed
+
+- Past the final Credit a snapshot flight ends `TimedOut` `snapshot_timeout` after the receiver's install last moved, not after the final Credit: the receiver repeats Accepted at each storage step of its install (each chunk written, each 64 KiB read back, each seal, the bundle's chunk, the publication), so an install whose steps together outlast the timeout installs in one flight (`snapshot_progress_test step-readback`, `step-storage`; `worker_test --install-position`, sync and async storage); `ValidateImage` and `ActivateImage` are each answered within `snapshot_timeout` (`answering`), and each storage step and the cutover's durable record finish within it; nothing else moves the install, so a wait or a refused step that outlasts the timeout ends the flight `TimedOut` `snapshot_timeout` after the last step (`over-validate`, `over-activate`; `worker_test --retained-regressions`, a refused cutover). A source whose verification outlasts the timeout streams in its first flight (`worker_test --verify-progress`, sync and async storage).
+- A snapshot flight ends `TimedOut` `Timing::snapshot_timeout` after its last progress, not after its start: an image whose transfer takes longer than the timeout at the link's rate (750 MB at 100 Mbit/s under the 60 s default) restarted forever and never installed. A stalled flight is still released within one tick of the timeout (`snapshot_progress_test` `steady`, `stalled`, `silent`). A Core driven without a Worker keeps the flight length it had.
+
 ## 2026-12-22
 
 ### Added

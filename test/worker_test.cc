@@ -767,12 +767,13 @@ void retained_checkpoint_funding() {
 	auto directory = std::filesystem::current_path() / ".scratch" / ("worker-retained-funding-" + std::to_string(::getpid()));
 	std::filesystem::create_directories(directory); ::chmod(directory.c_str(), 0700);
 	struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
-	for (unsigned mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u}) {
-		bool rejected = mode >= 3 && mode <= 7, pressure = mode == 1 || rejected, growing = mode == 2;
+	for (unsigned mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u}) {
+		// 13: mode 12's incoming install, its cutover's funding refused by the quota (it grows at 24000).
+		bool rejected = mode >= 3 && mode <= 7, pressure = mode == 1 || rejected, growing = mode == 2, historical = mode == 12 || mode == 13;
 		auto path = directory / std::to_string(mode); std::filesystem::create_directories(path); ::chmod(path.c_str(), 0700);
 		FaultIO io(path);
-		auto fixed = configuration(); if (growing || (mode >= 5 && mode <= 7) || mode == 12) { fixed.voters = {1, 2, 3}; }
-		kronuz::journal::AdmissionLimits quota{{512 * 1024, 4096}, {16 * 1024, 3}, {pressure ? 12000u : 128 * 1024u, 4}, 8, 3};
+		auto fixed = configuration(); if (growing || (mode >= 5 && mode <= 7) || historical) { fixed.voters = {1, 2, 3}; }
+		kronuz::journal::AdmissionLimits quota{{512 * 1024, 4096}, {16 * 1024, 3}, {pressure ? 12000u : mode == 13 ? 14000u : 128 * 1024u, 4}, 8, 3};
 		{
 			kronuz::journal::Store store(io, quota, 65536); Identity identity{}; identity[0] = 'F'; store.create(identity);
 			while (!store.inventory_step(1).complete) {}
@@ -783,10 +784,10 @@ void retained_checkpoint_funding() {
 			check(bool(initial), "funding fixture reserves initialization"); if (!initial) { continue; } store.append(*initial, initialization);
 			std::vector<Entry> entries{{1, 1, EntryKind::NoOp, {}}};
 			for (Index index = 2; index <= 9; ++index) { entries.push_back({index, 1, EntryKind::Command, std::string(1024, 'x')}); }
-			auto encoded = encode_storage_batch({HardState{1, {}, mode == 12 ? 0u : 9u}, LogMutation{1, std::move(entries)}});
+			auto encoded = encode_storage_batch({HardState{1, {}, historical ? 0u : 9u}, LogMutation{1, std::move(entries)}});
 			auto append = store.reserve_append(kronuz::journal::AdmissionClass::Control, encoded.size());
 			check(bool(append), "funding fixture reserves historical batch"); if (!append) { continue; } store.append(*append, encoded);
-			if (mode == 12) {
+			if (historical) {
 				std::vector<Entry> extra;
 				for (Index index = 10; index <= 13; ++index) { extra.push_back({index, 1, EntryKind::Command, std::string(1024, 'x')}); }
 				auto tail = encode_storage_batch({std::nullopt, LogMutation{10, std::move(extra)}});
@@ -810,13 +811,13 @@ void retained_checkpoint_funding() {
 		for (unsigned turn = 0; turn < 100 && !worker.ready(); ++turn) { worker.run_one({0, 100}); }
 		check(worker.ready(), "lowered-limit worker replays historical storage batches");
 		worker.try_submit(Start{});
-		auto delivered = mode == 12 ? 0u : 9u;
+		auto delivered = historical ? 0u : 9u;
 		for (unsigned turn = 0; turn < 100 && worker.applied_index() < delivered; ++turn) {
 			worker.run_one({0, 100});
 			for (const auto& action : worker.take_actions()) { if (auto batch = std::get_if<Committed>(&action)) { worker.applied({batch->entries.back().index}); } }
 		}
 		check(worker.applied_index() == delivered, "historical entries reach the application before capture");
-		if ((mode >= 5 && mode <= 7) || mode == 12) {
+		if ((mode >= 5 && mode <= 7) || historical) {
 			SnapshotContext context{2, mode == 7 ? 2u : 1u, 71, 17,
 				{fixed.cluster, fixed.configuration, 7, 1, 1, 5, kronuz::journal::crc32c("image")}};
 			auto incoming = worker.reserve_snapshot(context);
@@ -844,6 +845,22 @@ void retained_checkpoint_funding() {
 			}
 			auto before = worker.storage_frontier();
 			check(worker.request_install(*incoming) == SubmitResult::Accepted, "pressure rejection admits installation");
+			if (mode == 13) {
+				// A refused step moves nothing: the cutover retries under Pressure, its position still.
+				std::optional<std::uint64_t> refused_at; unsigned refusals = 0; bool still = true;
+				for (unsigned turn = 0; turn < 1000 && !worker.fenced(); ++turn) {
+					const auto turned = worker.run_one({0, 100}); worker.take_actions();
+					if (turned == TurnResult::Pressure) { ++refusals; if (!refused_at) { refused_at = worker.snapshot_position(*incoming); } }
+					if (refused_at) { still &= worker.snapshot_position(*incoming) == refused_at; }
+					check(!worker.take_snapshot_result(), "a refused cutover ends nothing");
+				}
+				std::cerr << "refused cutover: " << refusals << " refusals, position " << (refused_at ? std::to_string(*refused_at) : "-") << "\n";
+				check(refusals >= 100 && refused_at && *refused_at && still && !worker.fenced(), "a cutover refused under quota does not move the install's position: " + std::to_string(refusals) + " refusals");
+				worker.close();
+				for (unsigned turn = 0; turn < 1000 && !worker.drained(); ++turn) { worker.run_one({0, 100}); worker.take_actions(); }
+				check(worker.drained(), "a refused incoming cutover drains");
+				continue;
+			}
 			std::optional<SnapshotResult> result;
 			for (unsigned turn = 0; turn < 1000 && !result && !worker.fenced(); ++turn) {
 				worker.run_one({0, 100}); worker.take_actions();
@@ -1832,6 +1849,101 @@ void owned_snapshot_sources() {
 		for (unsigned turn = 0; turn < 30; ++turn) { pump(1500); }
 		check(worker.consume_source(source->source, previous) == ValidationAck::Stale && !worker.fenced(), "released source rejects obsolete callbacks without fencing");
 	}
+}
+
+// A source whose verification outlasts snapshot_timeout, each chunk well inside it, streams in its
+// first flight: every verified chunk stamps the flight (docs/mechanisms/snapshot-progress.md).
+void source_verification_progress(bool async) {
+	const std::string name = async ? "async" : "sync";
+	constexpr Timing timing{20, 40, 100, 200, 500};
+	const std::string image(64 * 65536, 'v');
+	SnapshotFixture fixture("verify-progress-" + name, SnapshotLimits{7, image.size()}, {{64u << 20, 4096}, {16 * 1024, 3}, {32u << 20, 4}, 8, 3}, true, async, timing);
+	auto& worker = fixture.worker;
+	auto id = worker.reserve_snapshot(fixture.context(image)); if (!id) { check(false, name + ": the fixture reserves its incoming image"); return; }
+	fixture.send(*id, image); Token eof = 0;
+	for (unsigned turn = 0; turn < 2000 && !eof; ++turn) {
+		fixture.pump(); if (auto view = worker.validation_chunk()) { if (view->verified_eof) { eof = view->chunk; } worker.consume_validation(*id, view->chunk); }
+	}
+	check(eof && worker.validation_succeeded(*id, eof) == ValidationAck::Accepted, name + ": the fixture validates its image"); worker.request_install(*id);
+	for (unsigned turn = 0; turn < 2000 && !worker.snapshot_activation(); ++turn) { fixture.pump(); }
+	auto activation = worker.snapshot_activation(); if (!activation) { check(false, name + ": the fixture publishes its image"); return; }
+	worker.snapshot_activated(*id, activation->token);
+	for (unsigned turn = 0; turn < 100 && worker.busy(); ++turn) { fixture.pump(); } worker.take_snapshot_result();
+	// Node 3 votes and follows; node 2 refuses every append, so it needs the image.
+	std::map<NodeId, Receive> responses; std::uint64_t clock = 100, needed = 0; int timed_out = 0;
+	auto drain = [&] {
+		for (const auto& action : worker.take_actions()) {
+			if (auto committed = std::get_if<Committed>(&action)) { worker.applied({committed->entries.back().index}); }
+			if (auto need = std::get_if<SnapshotNeeded>(&action); need && need->peer == 2 && !needed) { needed = clock; }
+			if (auto released = std::get_if<SnapshotReleased>(&action); released && released->reason == SnapshotReleaseReason::TimedOut) { ++timed_out; }
+			if (auto send = std::get_if<Send>(&action)) {
+				if (auto pre = std::get_if<PreVoteRequest>(&send->message); pre && send->peer == 3) { responses.insert_or_assign(3, Receive{3, PreVoteResponse{pre->term - 1, pre->term, true}}); }
+				if (auto vote = std::get_if<VoteRequest>(&send->message); vote && send->peer == 3) { responses.insert_or_assign(3, Receive{3, VoteResponse{vote->term, true}}); }
+				if (auto append = std::get_if<AppendRequest>(&send->message)) {
+					if (send->peer == 3) { auto matched = append->previous + append->entries.size(); responses.insert_or_assign(3, Receive{3, AppendResponse{append->term, append->rpc, true, matched, matched + 1, append->read_probe}}); }
+					else { responses.insert_or_assign(2, Receive{2, AppendResponse{append->term, append->rpc, false, 0, 1, append->read_probe}}); }
+				}
+			}
+		}
+	};
+	auto pump = [&] {
+		if (!responses.empty()) { auto next = responses.begin(); if (worker.try_submit(next->second) == SubmitResult::Accepted) { responses.erase(next); } }
+		worker.run_one({clock, 100});
+		if (auto job = worker.take_io_operation()) { kronuz::journal::drive_synchronously(*job); }
+		drain();
+	};
+	worker.try_submit(Tick{clock, 100}); drain();
+	// 25 ms of clock per turn; the verification reads one chunk in a turn at most.
+	auto reads = fixture.io.payload_reads; std::uint64_t last_read = 0, gap = 0;
+	for (unsigned turn = 0; turn < 20000 && !worker.snapshot_source(); ++turn) {
+		clock += 25; pump();
+		if (needed && fixture.io.payload_reads != reads) { if (last_read) { gap = std::max(gap, clock - last_read); } last_read = clock; }
+		reads = fixture.io.payload_reads;
+	}
+	const auto took = worker.snapshot_source() ? clock - needed : 0;
+	std::cerr << "verify-progress " << name << ": verified in " << took << " ms, chunks at most " << gap << " ms apart, " << timed_out << " timed out\n";
+	check(worker.snapshot_source().has_value(), name + ": the verified source streams");
+	check(took >= 3 * timing.snapshot_timeout, name + ": verifying the source takes at least 3x snapshot_timeout: " + std::to_string(took) + " ms");
+	check(gap && gap < timing.snapshot_timeout, name + ": each verified chunk within snapshot_timeout of the last: " + std::to_string(gap) + " ms");
+	check(timed_out == 0, name + ": no flight ends TimedOut while its source verifies");
+}
+
+// Each storage step of an incoming install moves its position (Worker::snapshot_position), on sync
+// and async storage: each 64 KiB read back and each step past validation (docs/mechanisms/snapshot-progress.md).
+void install_position(bool async) {
+	const std::string name = std::string("install-position ") + (async ? "async" : "sync");
+	const std::string image(64 * 65536, 'p');
+	SnapshotFixture fixture(std::string("install-position-") + (async ? "async" : "sync"), SnapshotLimits{7, image.size()}, {{64u << 20, 4096}, {16 * 1024, 3}, {32u << 20, 4}, 8, 3}, true, async);
+	auto& worker = fixture.worker;
+	auto id = worker.reserve_snapshot(fixture.context(image)); if (!id) { check(false, name + ": the fixture reserves its incoming image"); return; }
+	fixture.send(*id, image);
+	auto position = worker.snapshot_position(*id); unsigned moves = 0; Token eof = 0;
+	auto observe = [&] { auto now = worker.snapshot_position(*id); if (now && now != position) { ++moves; } position = now; };
+	auto at = [&] { return worker.snapshot_position(*id).value_or(0); };
+	const auto received = at();
+	const auto reads = fixture.io.payload_reads;
+	for (unsigned turn = 0; turn < 2000 && !eof; ++turn) {
+		fixture.pump(); observe();
+		if (auto view = worker.validation_chunk()) { if (view->verified_eof) { eof = view->chunk; } worker.consume_validation(*id, view->chunk); }
+	}
+	const auto read = fixture.io.payload_reads - reads;
+	const auto verified = at() - received;
+	std::cerr << name << ": " << read << " readback reads, the position moved " << moves << " times, by " << verified << "\n";
+	// One step each: the last chunk's write, the application's seal, the verification's open, each
+	// read back, the verification's end.
+	check(verified == read + 4, name + ": the position counts the verification's steps, none more: " + std::to_string(verified) + " for " + std::to_string(read) + " reads");
+	check(read >= 64 && moves >= read, name + ": the position moves at each 64 KiB read back: " + std::to_string(moves) + " moves, " + std::to_string(read) + " reads");
+	check(eof && worker.validation_succeeded(*id, eof) == ValidationAck::Accepted, name + ": the fixture validates its image"); worker.request_install(*id);
+	moves = 0; const auto validated = at();
+	for (unsigned turn = 0; turn < 2000 && !worker.snapshot_activation(); ++turn) { fixture.pump(); observe(); }
+	std::cerr << name << ": past validation the position moved by " << at() - validated << "\n";
+	check(at() - validated == 6, name + ": the position counts the six steps past validation, none more: " + std::to_string(at() - validated));
+	// Cutover, the bundle's encoding, its begin, chunk and seal, the publication.
+	check(worker.snapshot_activation() && moves >= 6, name + ": the position moves at each step past validation: " + std::to_string(moves));
+	if (auto activation = worker.snapshot_activation()) { worker.snapshot_activated(*id, activation->token); }
+	for (unsigned turn = 0; turn < 100 && worker.busy(); ++turn) { fixture.pump(); }
+	auto result = worker.take_snapshot_result();
+	check(result && result->reason == SnapshotReason::Installed, name + ": the install completes");
 }
 
 // Returns the turns the leader held a snapshot source; window is D18's chunks in flight, and
@@ -3154,6 +3266,8 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--terminal-regressions") { terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); std::cout << checks << " terminal checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		terminal_original_settlement(); terminal_checkpoint_originals(); terminal_output_and_dispatch_failure(); terminal_snapshot_readback(); terminal_published_activation(); terminal_reclamation_original(); founding_and_join_records(); retained_checkpoint_funding(); snapshot_senders(); worker_rejoin_by_install();
 		if (argc == 2 && std::string_view(argv[1]) == "--retained-admission-benchmark") { admission_benchmark = true; real_worker(); return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--install-position") { install_position(false); install_position(true); std::cout << checks << " install-position checks, " << failures << " failures\n"; return failures ? 1 : 0; }
+		if (argc == 2 && std::string_view(argv[1]) == "--verify-progress") { source_verification_progress(false); source_verification_progress(true); std::cout << checks << " verify-progress checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--source-regressions") { owned_snapshot_sources(); std::cout << checks << " source checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--completion-regressions") { completion_appends(); completion_storage(); completion_channel_cancellation(); completion_snapshot_readback(); retired_completion_worker(); for (unsigned mode : {0u, 1u, 3u}) { binary_transfer_integration(65553, mode, false, true); } std::cout << checks << " completion checks, " << failures << " failures\n"; return failures ? 1 : 0; }
 		if (argc == 2 && std::string_view(argv[1]) == "--review-regressions") { channel_dispatch_and_unstarted_result(); binary_transfer_integration(65553); binary_transfer_integration(65553, 5); owned_snapshot_sources(); std::cout << checks << " review checks, " << failures << " failures\n"; return failures ? 1 : 0; }

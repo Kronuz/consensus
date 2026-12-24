@@ -153,6 +153,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_snapshot_first_flight_${c} COMMAND consensus_snapshot_first_flight_test ${c})
 		set_tests_properties(consensus_snapshot_first_flight_${c} PROPERTIES TIMEOUT 300)
 	endforeach()
+	# A flight's timeout measures lack of progress (docs/mechanisms/snapshot-progress.md), a ctest entry per case.
+	add_executable(consensus_snapshot_progress_test test/snapshot_progress_test.cc)
+	target_link_libraries(consensus_snapshot_progress_test PRIVATE consensus::consensus)
+	foreach(c steady stalled silent answering step-readback step-storage over-validate over-activate)
+		add_test(NAME consensus_snapshot_progress_${c} COMMAND consensus_snapshot_progress_test ${c})
+		set_tests_properties(consensus_snapshot_progress_${c} PROPERTIES TIMEOUT 300)
+	endforeach()
 	# Leave and rejoin (docs/DRIVER.md, Leave and rejoin), a ctest entry per case.
 	add_executable(consensus_driver_leave_test test/driver_leave_test.cc)
 	target_link_libraries(consensus_driver_leave_test PRIVATE consensus::consensus)
@@ -218,6 +225,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		target_include_directories(consensus_worker_test BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mutant/include")
 	endif()
 	add_test(NAME consensus_worker COMMAND consensus_worker_test)
+	# A source whose verification outlasts snapshot_timeout streams (docs/mechanisms/snapshot-progress.md).
+	add_test(NAME consensus_worker_verify_progress COMMAND consensus_worker_test --verify-progress)
+	# Each storage step of an incoming install moves its position (docs/mechanisms/snapshot-progress.md).
+	add_test(NAME consensus_worker_install_position COMMAND consensus_worker_test --install-position)
 	# Pipelined proposals (docs/DRIVER.md): the depth bound, white-box on the group's Core.
 	add_executable(consensus_driver_pipeline_test test/driver_pipeline_test.cc)
 	target_link_libraries(consensus_driver_pipeline_test PRIVATE consensus::consensus)
@@ -350,7 +361,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endif()
 
 	# The tests that build a journal run it on faultfs.
-	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight append_overlap)
+	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight snapshot_progress append_overlap)
 		target_link_libraries(consensus_${t}_test PRIVATE faultlab::faultlab)
 	endforeach()
 

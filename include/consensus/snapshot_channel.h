@@ -146,6 +146,12 @@ public:
 					control(*channel, TransferKind::Result, receiving_->key, body); receiving_.reset();
 				}
 			}
+			// After the final Chunk the receiver repeats Accepted each time its install moves: the
+			// leader's flight counts it as progress (docs/mechanisms/snapshot-progress.md).
+			if (receiving_ && receiving_->final && receiving_->connected && !receiving_->canceling) {
+				auto channel = find(receiving_->session.peer); auto position = worker_.snapshot_position(receiving_->id);
+				if (position != receiving_->position && channel->session == receiving_->session && !channel->control) { control(*channel, TransferKind::Accepted, receiving_->key, {}); receiving_->position = position; }
+			}
 		}
 		auto source = worker_.snapshot_source();
 		if (sending_ && (!source || source->source != sending_->info.source)) {
@@ -192,7 +198,7 @@ private:
 	};
 	struct Flight { Token chunk, output; std::uint64_t next; bool final; };
 	struct Sending { explicit Sending(SourceInfo source) : info(std::move(source)) {} SourceInfo info; bool accepted = false, final = false; std::deque<Flight> flights; };
-	struct Receiving { TrustedSession session; SnapshotId id; SnapshotKey key; SnapshotDescriptor descriptor; std::uint64_t offset, active; bool connected = true, final = false, canceling = false, heard = true; };
+	struct Receiving { TrustedSession session; SnapshotId id; SnapshotKey key; SnapshotDescriptor descriptor; std::uint64_t offset, active; bool connected = true, final = false, canceling = false, heard = true; std::optional<std::uint64_t> position{}; };
 	void cancel_receiving() {
 		auto result = worker_.cancel_snapshot(receiving_->id);
 		if (result == CancelResult::Pending || result == CancelResult::Canceled) { receiving_->canceling = true; }
@@ -245,7 +251,11 @@ private:
 			receiving_ = std::make_unique<Receiving>(Receiving{session, *id, key, descriptor, 0, now_}); control(channel, TransferKind::Accepted, key, {}); return true;
 		}
 		case TransferKind::Accepted:
-			if (sending_ && sending_->info.peer == session.peer && sending_->info.key == key) { sending_->accepted = true; } return true;
+			if (sending_ && sending_->info.peer == session.peer && sending_->info.key == key) {
+				// Repeated after the final Credit, it reports the receiver's install moving.
+				if (sending_->accepted && sending_->final && sending_->flights.empty()) { worker_.source_installing(sending_->info.source); }
+				sending_->accepted = true;
+			} return true;
 		case TransferKind::Chunk: {
 			if (!receiving_ || receiving_->session != session || receiving_->key != key || receiving_->final) { throw Corruption("unowned Chunk"); }
 			auto body = frame.body; auto token = get64(body); auto offset = get64(body); auto count = get32(body); auto final = body[0] != 0; body.remove_prefix(4);
@@ -256,7 +266,7 @@ private:
 			if (channel.control && !replaces) { return false; }
 			auto offered = worker_.offer_snapshot_chunk(receiving_->id, offset, body, final); if (offered.result == SubmitResult::Busy) { return false; }
 			if (offered.result != SubmitResult::Accepted) { throw Corruption("receiver cannot accept Chunk"); }
-			receiving_->offset = offered.next_offset; receiving_->final = final; receiving_->heard = true; if (replaces) { channel.control.reset(); } control(channel, TransferKind::Credit, key, transfer_chunk_body(token, offered.next_offset, {}, final, true)); return true;
+			receiving_->offset = offered.next_offset; receiving_->final = final; receiving_->heard = true; if (final) { receiving_->position = worker_.snapshot_position(receiving_->id); } if (replaces) { channel.control.reset(); } control(channel, TransferKind::Credit, key, transfer_chunk_body(token, offered.next_offset, {}, final, true)); return true;
 		}
 		case TransferKind::Credit: {
 			if (!sending_ || sending_->info.peer != session.peer || sending_->info.key != key) { return true; }

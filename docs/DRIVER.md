@@ -153,8 +153,8 @@ public:
 	task::task<void> leave(GroupId);            // close, then delete the group's log, checkpoint and image (Leave and rejoin)
 
 	// On the loop: an open group's role, term, leader, indexes (last: its log end), its latest
-	// membership and its committed one (Membership in GroupState).
-	struct GroupState { Role role; Term term; NodeId leader; Index committed, applied, last; Membership membership, committed_membership; bool resting = false; };
+	// membership and its committed one (Membership in GroupState); receiving: it holds an incoming image.
+	struct GroupState { Role role; Term term; NodeId leader; Index committed, applied, last; Membership membership, committed_membership; bool resting = false, receiving = false; };
 	std::optional<GroupState> state(GroupId) const;
 	// The closed state (RFTCLOS1) when the group can close now: started, no call or frame
 	// waiting, at rest at a checkpoint covering applied; bound to the host table's incarnation.
@@ -473,10 +473,12 @@ per-frame rule admitted the source); a frame that does not decode, or does not f
 transfer's sequence, ends that peer's transfer here. Received frames queue per group
 (`GroupOptions::inbox` of them; more are dropped and counted). Nothing retransmits a frame: a
 transfer that lost one (a refused or dropped frame, a connection that ended) stalls until the
-leader's `Timing::snapshot_timeout`, and the leader then starts it over. The follower ends its
+leader's `Timing::snapshot_timeout` passes without a Credit, and the leader then starts it over
+(docs/mechanisms/snapshot-progress.md). The follower ends its
 side after its own `snapshot_timeout` without a frame, a resting group included (it wakes for
-that deadline). Once the final chunk arrives, the image waits for `validated` or
-`validation_failed` however long it takes. Until the image ends, the follower's `repair`,
+that deadline). Once the final chunk arrives, the follower's side waits for `validated` or
+`validation_failed` however long it takes; the leader's flight ends `snapshot_timeout` after the
+follower's install last moved (below). Until the image ends, the follower's `repair`,
 `reinstall` and `checkpoint` calls wait behind it.
 
 **Validation.** The follower writes the chunks to a replacement artifact, syncs it, and reads it
@@ -492,8 +494,13 @@ its pinned files here), on its own time, then answers on the loop:
 - `validation_failed(group, token)`: the replacement is discarded and the follower keeps its
   state; the leader hears a failed transfer and tries again later.
 
-A transfer must finish, validation included, within the leader's `Timing::snapshot_timeout` of
-its start, or the leader cancels it (its `SnapshotReleased`, reason timed out); an answer for a
+A transfer must keep moving: past the final Credit, the follower repeats Accepted each time its
+install moves (each storage step, each 64 KiB read back), and the leader cancels the
+transfer `Timing::snapshot_timeout` after the last one (its `SnapshotReleased`, reason timed out).
+Each of `ValidateImage` and `ActivateImage` must therefore be answered within `snapshot_timeout`
+of its call, however long the whole install takes, and each storage step (a seal syncs the
+whole image) and the cutover's durable record must finish within it; nothing else moves the
+install, so one that does not ends every flight `TimedOut` at the same step. An answer for a
 transfer that ended, or a token that is not the current one, is dropped and counted. An
 application whose preparation is long keeps what it prepared and resumes it on the next try.
 

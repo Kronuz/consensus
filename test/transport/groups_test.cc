@@ -1626,7 +1626,7 @@ std::uint64_t sum_of(Node &n, std::atomic<std::uint64_t> HostTransportStats::*co
 }
 void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 	snapshots = keep_images = true;
-	snapshot_timeout = 15'000;  // a 64 MiB transfer takes 5 s under sanitizers; a cut-refused one restarts within `started`
+	snapshot_timeout = 3'000;  // counts from the last chunk: a 64 MiB transfer under sanitizers outlasts it and still completes
 	image_filler = std::size_t{64} << 20;
 	image_cap = std::uint64_t{80} << 20;
 	admission.replacement_pool = {std::uint64_t{160} << 20, 4};  // the 64 MiB image's checkpoint

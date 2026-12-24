@@ -448,28 +448,47 @@ void graceful_close() {
 	assert(ends.dialer == ConnectionEnd::closed && ends.acceptor == ConnectionEnd::closed);
 }
 
-// An established idle link whose loop thread holds a stale OpenSSL error (as a failed
-// X509_verify elsewhere on the loop leaves one) delivers the peer's next frame and stays open:
-// every SSL call starts with the queue cleared, so a would-block read is no SSL_ERROR_SSL.
+// A stale OpenSSL error on the loop thread (as a failed X509_verify by other code on the loop
+// leaves one) queued as a frame is handled, so the read after it would block: the link stays open
+// and delivers the peer's next frame. Every SSL call starts with the queue cleared; without that,
+// OpenSSL 3's SSL_get_error reads the queued error as SSL_ERROR_SSL and the link ends failed
+// (4.1 reports the would-block read as WANT_READ either way).
 void queued_error() {
 	Loop loop;
 	auto one = pins_of(1, "one"), two = pins_of(2, "two");
 	Pair p(loop, context("one"), context("two"));
 	p.establish(one, two);
 	Ends ends;
-	run_both(p, ends);
-	loop.until([] { return false; }, 50ms);  // both readers wait, would-block
-	loop.call([&] {
-		ERR_raise(ERR_LIB_X509, X509_R_CERT_ALREADY_IN_HASH_TABLE);
-		p.acceptor->send("after");
-	});
-	const bool delivered = loop.until([&] { return ends.to_dialer.size() == 1 || ends.dialer || ends.acceptor; });
-	loop.until([] { return false; }, 300ms);  // the reads after it would block again
+	task::spawn(loop.ref(), p.dialer->run([&](std::string_view f) {
+		ends.to_dialer.emplace_back(f);
+		if (f == "first")
+			ERR_raise(ERR_LIB_X509, X509_R_CERT_ALREADY_IN_HASH_TABLE);  // the next read finds no data
+	}),
+				[&](std::exception_ptr e, std::optional<ConnectionEnd> v) {
+					assert(!e);
+					ends.dialer = v;
+				});
+	task::spawn(p.loop.ref(), p.acceptor->run([&](std::string_view f) { ends.to_acceptor.emplace_back(f); }),
+				[&](std::exception_ptr e, std::optional<ConnectionEnd> v) {
+					assert(!e);
+					ends.acceptor = v;
+				});
+	loop.call([&] { p.acceptor->send("first"); });
+	loop.until([&] { return ends.to_dialer.size() == 1 || ends.dialer; });
+	loop.until([] { return false; }, 200ms);  // idle: the dialer's reads would block
+	const bool open_idle = !ends.dialer && !ends.acceptor && !p.dialer->draining() && !p.acceptor->draining();
+	if (open_idle) {
+		loop.call([&] { p.acceptor->send("after"); });
+		loop.until([&] { return ends.to_dialer.size() == 2 || ends.dialer || ends.acceptor; });
+	} else {
+		loop.until([&] { return ends.dialer && ends.acceptor; }, 2s);
+	}
 	std::printf("queued_error: %zu frame(s) delivered; dialer %s, acceptor %s\n", ends.to_dialer.size(),
 				ends.dialer ? (ends.dialer == ConnectionEnd::failed ? "failed" : "ended") : "open",
 				ends.acceptor ? (ends.acceptor == ConnectionEnd::failed ? "failed" : "ended") : "open");
-	if (!delivered || ends.to_dialer.size() != 1 || ends.to_dialer[0] != "after" || ends.dialer || ends.acceptor) {
-		std::printf("FAIL: queued_error: the frame arrives and both ends stay open\n");
+	ERR_clear_error();
+	if (!open_idle || ends.to_dialer.size() != 2 || ends.to_dialer[1] != "after" || ends.dialer || ends.acceptor) {
+		std::printf("FAIL: queued_error: the idle link with a queued error stays open and delivers the next frame\n");
 		std::exit(1);
 	}
 	loop.call([&] { p.dialer->close(); });

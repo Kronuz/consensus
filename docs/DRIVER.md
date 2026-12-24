@@ -498,7 +498,9 @@ A transfer must keep moving: past the final Credit, the follower repeats Accepte
 install moves (each storage step, each 64 KiB read back), and the leader cancels the
 transfer `Timing::snapshot_timeout` after the last one (its `SnapshotReleased`, reason timed out).
 Each of `ValidateImage` and `ActivateImage` must therefore be answered within `snapshot_timeout`
-of its call, however long the whole install takes. An answer for a
+of its call, however long the whole install takes, and each storage step (a seal syncs the
+whole image) and the cutover's durable record must finish within it; nothing else moves the
+install, so one that does not ends every flight `TimedOut` at the same step. An answer for a
 transfer that ended, or a token that is not the current one, is dropped and counted. An
 application whose preparation is long keeps what it prepared and resumes it on the next try.
 

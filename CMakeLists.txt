@@ -156,7 +156,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# A flight's timeout measures lack of progress (docs/mechanisms/snapshot-progress.md), a ctest entry per case.
 	add_executable(consensus_snapshot_progress_test test/snapshot_progress_test.cc)
 	target_link_libraries(consensus_snapshot_progress_test PRIVATE consensus::consensus)
-	foreach(c steady stalled silent answering step-readback step-storage)
+	foreach(c steady stalled silent answering step-readback step-storage over-validate over-activate)
 		add_test(NAME consensus_snapshot_progress_${c} COMMAND consensus_snapshot_progress_test ${c})
 		set_tests_properties(consensus_snapshot_progress_${c} PROPERTIES TIMEOUT 300)
 	endforeach()

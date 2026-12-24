@@ -40,6 +40,10 @@
 //            step (the seals, the verification's open, the bundle's, the publication) 0.6x
 //            snapshot_timeout. The install outlasts snapshot_timeout, each step within it: one
 //            flight, released Installed, node 3 at the leader's boundary, term and image bytes
+//   over-validate, over-activate  past the final Credit, node 3's validation (or activation)
+//            answer alone waits 1.5x snapshot_timeout: no step moves the install, so the flight
+//            ends TimedOut snapshot_timeout after node 3's last Accepted, within a tick; node 3
+//            then installs, at the leader's boundary, term and image bytes
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
@@ -174,8 +178,9 @@ struct Node {
 	LogBoundary activated_boundary{};
 	int validations = 0, activations = 0;
 	std::uint64_t activated = 0;  // the cluster's clock at the first ActivateImage
-	// The application answers ValidateImage and ActivateImage `hold` ms after each is asked.
-	std::uint64_t hold = 0, asked_validation = 0, asked_activation = 0, answered = 0;
+	// The application answers ValidateImage `hold` ms after it is asked, ActivateImage `hold` plus
+	// `activation_hold` ms.
+	std::uint64_t hold = 0, activation_hold = 0, asked_validation = 0, asked_activation = 0, answered = 0;
 
 	void boot(Cluster& c);
 	void run() {
@@ -210,7 +215,7 @@ struct Cluster {
 	std::uint64_t now = uptime;
 	std::vector<Flight> flights;  // to node 3
 	std::map<TransferKind, int> to_three, from_three;  // transfer frames delivered to and from node 3, by kind
-	std::uint64_t first_chunk = 0, last_chunk = 0, last_credit = 0;  // when node 3 got its first and last Chunk, and the leader its last Credit
+	std::uint64_t first_chunk = 0, last_chunk = 0, last_credit = 0, last_accepted = 0;  // when node 3 got its first and last Chunk, and the leader its last Credit and Accepted
 	std::uint64_t received = 0, unreceived = 0;  // when node 3 first held a reception, and first held none after it
 	bool final_to_three = false;  // node 3 got its final Chunk
 	// The Chunk frames to node 3 wait here and pass one per `period` ms (0: unthrottled).
@@ -246,7 +251,7 @@ struct Cluster {
 			auto& frame = std::get<std::string>(p.body);
 			const auto k = kind(frame);
 			if (p.to == 3) { ++to_three[k]; if (k == TransferKind::Chunk) { last_chunk = now; if (!first_chunk) { first_chunk = now; } final_to_three |= frame.at(transfer_header_bytes + 20) != 0; } }
-			else if (p.from == 3) { ++from_three[k]; if (k == TransferKind::Credit) { last_credit = now; } }
+			else if (p.from == 3) { ++from_three[k]; if (k == TransferKind::Credit) { last_credit = now; } if (k == TransferKind::Accepted) { last_accepted = now; } }
 			to.driver->transfer(group, p.from, std::move(frame));
 		}
 		to.run();
@@ -272,7 +277,7 @@ struct Cluster {
 			auto [token, bytes] = *std::exchange(n.validation, std::nullopt);
 			n.validated_image = decode_image(bytes); n.driver->validated(group, token); n.run();
 		}
-		if (n.activation && now >= n.asked_activation + n.hold) { n.answered = now; n.driver->activated(group, *std::exchange(n.activation, std::nullopt)); n.run(); }
+		if (n.activation && now >= n.asked_activation + n.hold + n.activation_hold) { n.answered = now; n.driver->activated(group, *std::exchange(n.activation, std::nullopt)); n.run(); }
 	}
 	Node* leader() {
 		for (auto& [id, n] : nodes) { auto s = n.state(); if (s && s->role == Role::Leader && !isolated.count(id)) { return &n; } }
@@ -488,11 +493,61 @@ void step(const std::string& name, bool readback) {
 	installed_state(c, boundary, name);
 }
 
+// Past the final Credit, one wait alone outlasts snapshot_timeout, once: node 3's ValidateImage
+// (before the cutover) or its ActivateImage (after it) answered 1.5x the timeout late. No step
+// moves the install meanwhile, so the flight ends TimedOut snapshot_timeout after node 3's last
+// Accepted; the install then completes, by the next flight or past the cutover by the first.
+void overhold(const std::string& name, bool activation) {
+	Cluster c;
+	const Index boundary = lag(c);
+	auto* l = c.leader();
+	if (!l) { check(false, name + ": a leader"); return; }
+	const auto image = encode_image(std::vector<std::string>(l->applied.begin(), l->applied.begin() + static_cast<std::ptrdiff_t>(boundary)));
+	auto& three = c.nodes.at(3);
+	(activation ? three.activation_hold : three.hold) = 3 * flight / 2;
+	c.isolated.clear();
+	// A step moves the install a few dozen times; Accepted past 500 is a repeat without one.
+	const bool ended = c.until([&] { return (!c.flights.empty() && c.flights[0].released) || c.from_three[TransferKind::Accepted] > 500; }, 12 * flight);
+	three.hold = three.activation_hold = 0;
+	check(ended && c.from_three[TransferKind::Accepted] <= 500, name + ": the first flight ends, node 3 repeating Accepted only on a step: " + std::to_string(c.from_three[TransferKind::Accepted]));
+	if (c.from_three[TransferKind::Accepted] > 500) { return; }
+	if (!ended) { return; }
+	const auto& one = c.flights[0];
+	const auto quiet = one.ended - std::max(c.last_accepted, c.last_credit);
+	const int accepted = c.from_three[TransferKind::Accepted];
+	std::cerr << name << ": the first flight released " << int(*one.released) << ", " << quiet << " ms after node 3's last Accepted or Credit, Accepted " << accepted << "\n";
+	check(c.final_to_three && c.from_three[TransferKind::Credit] >= 25, name + ": the wait falls past the final Credit");
+	check(one.released == SnapshotReleaseReason::TimedOut, name + ": the first flight ends TimedOut");
+	check(quiet >= flight && quiet <= flight + dt, name + ": snapshot_timeout after node 3's last Accepted, within a tick: " + std::to_string(quiet) + " ms");
+	check(three.activations == (activation ? 1 : 0), name + ": the wait is the " + (activation ? "activation's" : "validation's"));
+	const bool done = c.until([&] { return three.answered > 0; }, 8 * flight);
+	c.until([&] { return std::all_of(c.flights.begin(), c.flights.end(), [](const Flight& f) { return f.released.has_value(); }); }, 2 * flight);
+	std::cerr << name << ": " << c.flights.size() << " flight(s), released:";
+	for (auto& f : c.flights) { std::cerr << ' ' << (f.released ? int(*f.released) : -1); }
+	std::cerr << ", validations " << three.validations << ", activations " << three.activations << "\n";
+	check(done, name + ": node 3 installs");
+	check(std::all_of(c.flights.begin(), c.flights.end(), [](const Flight& f) { return f.released.has_value(); }), name + ": every flight is released");
+	check(three.activations == 1, name + ": one activation: " + std::to_string(three.activations));
+	// Before the cutover the leader's Cancel disposes the install and a second flight installs;
+	// past it the Cancel is too late and the first flight's install completes.
+	if (activation) { check(c.flights.size() == 1 && three.validations == 1, name + ": the install past the cutover completes, no second flight"); }
+	else { check(c.flights.size() == 2 && c.flights[1].released == SnapshotReleaseReason::Installed && three.validations == 2, name + ": a second flight, released Installed"); }
+	check(three.activated_boundary.index == boundary && three.activated_boundary.term == c.terms.at(boundary), name + ": node 3 activates the leader's boundary and its term");
+	check(three.validated_bytes == image, name + ": node 3 holds the leader's image, byte for byte");
+	check(three.validated_image.size() == boundary && three.validated_image.back() == "during11", name + ": the installed image holds the checkpoint's entries through during11");
+	const auto placed = c.commit("after");
+	l = c.leader();
+	check(l && three.applied == l->applied, name + ": node 3's state equals the leader's");
+	check(three.applied.size() == placed.index && !three.applied.empty() && three.applied.back() == "after", name + ": node 3 applies past the boundary");
+	check(three.sink.fenced.empty(), name + ": node 3 never fences");
+}
+
 void stalled() { stall("stalled", true); }
 void silent() { stall("silent", false); }
 
 const std::map<std::string, void (*)()> cases{{"steady", &steady}, {"stalled", &stalled}, {"silent", &silent}, {"answering", &answering},
-	{"step-readback", [] { step("step-readback", true); }}, {"step-storage", [] { step("step-storage", false); }}};
+	{"step-readback", [] { step("step-readback", true); }}, {"step-storage", [] { step("step-storage", false); }},
+	{"over-validate", [] { overhold("over-validate", false); }}, {"over-activate", [] { overhold("over-activate", true); }}};
 
 }  // namespace
 

@@ -37,9 +37,10 @@
 //            at the follower (the receiver) mid-transfer: the image activated is byte-equal, every
 //            transfer frame sent is delivered once, refused and malformed 0 at the receiver, no
 //            node's term changes, the held call ok (control: rotate-drained-abort)
-//   rotate-held  N14: rotate-receiver with the old connection's reads held at the receiver from
-//            the rotate until the leader's redial hello is settled: refused 0 (control:
-//            groups-follow-new)
+//   rotate-held  N14: rotate-receiver with node 3's Bulk connections made before the rotate
+//            reading nothing from it until its replacement link is up and 200 ms more, so the
+//            leader's frames in flight on the old link are unread while both links are up:
+//            refused 0, every frame once (control: groups-follow-new)
 // A timing case the host stalled (a 250 ms oversleep) runs again, at most twice. Each step prints
 // as it starts; a case still running after 100 s prints its step, which loops stopped turning
 // and every thread's stack, then exits 3.
@@ -66,6 +67,7 @@
 #include <fstream>
 #include <future>
 #include <mutex>
+#include <set>
 #include <openssl/pem.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1639,9 +1641,18 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 	std::optional<RpcCall> held_call;  // at node 3, read and not answered
 	std::string held_request;
 	std::atomic<Node *> held_node{nullptr};
-	// N14: from the rotate on, node 3's Bulk connection reads nothing more until a hello for its
-	// lane is settled, so the leader's chunks in flight are still unread when it redials.
-	std::atomic<bool> reads_armed{false}, reads_held{false}, hello_settled{false}, hello_refused{false};
+	// N14 (make-before-break): from the rotate on, node 3's Bulk connections made before it read
+	// nothing until its replacement link is established (D4's event) and 200 ms more, at most 2 s
+	// (under snapshot_timeout), so the leader's frames in flight on the old link are still unread
+	// while both links are up. `old` is every connection handshaken before the arming.
+	std::mutex old_mutex;
+	std::set<const Connection *> old;
+	std::atomic<int> hold_loop{-1};
+	std::atomic<std::uint64_t> established_at_arm{0};
+	std::atomic<bool> reads_armed{false}, reads_held{false}, replaced{false};
+	std::atomic<int> held_connections{0};
+	std::atomic<long long> replaced_ms{-1}, released_ms{-1};
+	std::atomic<steady::time_point> armed_at{};
 	Cluster c(name, {g});
 	before_start = [&](Node &n) {
 		if (n.host.node != 3)
@@ -1680,23 +1691,44 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 		HostTransportOptions o;
 		if (!hold_reads || n != 3)
 			return o;
+		o.links.connection.handshaken = [&](const Connection &connection) -> task::task<void> {
+			std::lock_guard hold(old_mutex);
+			if (reads_armed)
+				old.erase(&connection);  // a new connection, maybe at a gone one's address
+			else
+				old.insert(&connection);
+			co_return;
+		};
 		o.links.connection.reading = [&](const Connection &connection) -> task::task<void> {
 			Node *node = held_node.load();
-			if (!node)
+			const int k = hold_loop.load();
+			if (!node || k < 0 || !reads_armed)
 				co_return;
 			auto &three = *node;
-			const auto k = three.host.transport->bulk_loops() ? three.host.loops.size() - 1 : 0;
-			if (std::this_thread::get_id() != three.host.loops[k]->thread.get_id() || !reads_armed.exchange(false))
+			if (std::this_thread::get_id() != three.host.loops[k]->thread.get_id())
 				co_return;
+			{
+				std::lock_guard hold(old_mutex);
+				if (!old.count(&connection))
+					co_return;
+			}
 			reads_held = true;
+			++held_connections;
 			const auto &links = three.host.transport->link_stats(std::uint32_t(k));
-			const auto before = links.established + links.refused, refused_before = links.refused;
-			for (const auto start = steady::now(); links.established + links.refused == before && ms_since(start) < 5000;) {
+			while (reads_armed) {
+				const auto now = (long long)ms_since(armed_at.load());
+				if (!replaced && links.established > established_at_arm) {
+					replaced_ms = now;
+					replaced = true;
+				}
+				if ((replaced && now >= replaced_ms + 200) || now >= 2000) {
+					released_ms = now;
+					reads_armed = false;
+					break;
+				}
 				late_deadline wait(task::scheduler_ref::of(three.host.loops[k]->scheduler), 5ms);
 				co_await wait.wait();
 			}
-			hello_settled = links.established + links.refused != before;
-			hello_refused = links.refused != refused_before;
 		};
 		return o;
 	};
@@ -1751,7 +1783,12 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 		terms[n] = c.nodes[n]->state(g)->term;
 	auto &rotating = at_receiver ? three : leader;
 	const auto frames_at_rotate = three.transfers_in.load();
-	reads_armed = hold_reads;
+	if (hold_reads) {
+		hold_loop = int(k3);
+		established_at_arm = three.host.loops[k3]->at([&] { return three.host.transport->link_stats(k3).established; });
+		armed_at = steady::now();
+		reads_armed = true;
+	}
 	auto applied = std::make_shared<std::atomic<int>>(0);
 	rotating.host.transport->reload(context(names[rotating.host.node]), {.rotate = true, .drain_by = 30s, .applied = [applied] { ++*applied; }});
 	const bool rotated = until([&] { return applied->load() == 1; }, 5000);
@@ -1764,8 +1801,7 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 	});
 	const bool answered = answer.wait_for(30s) == std::future_status::ready;
 	const auto status = answered ? answer.get() : rpc::Status{rpc::Outcome::timed_out};
-	// The leader's redial: with node 3's reads held, the transfer's next frames wait on node 3's
-	// progress, so a call placed now is what waits for it, and its hello meets the old link unread.
+	// A call placed while node 3's old reads are held goes on the replacement.
 	rpc::Status echoed{rpc::Outcome::ok};
 	if (hold_reads && until([&] { return reads_held.load(); }, 5000)) {
 		auto echo = std::make_shared<std::promise<rpc::Status>>();
@@ -1802,7 +1838,10 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 				three.activations.load(), activated.size(), int(activated == image), (unsigned long long)terms[1], (unsigned long long)terms[2],
 				(unsigned long long)terms[3], (unsigned long long)after[1], (unsigned long long)after[2], (unsigned long long)after[3],
 				leader.transfers_timed_out.load(), int(status.outcome), body->size(), int(echoed.outcome),
-				hold_reads ? (std::string("; reads held ") + (reads_held ? "yes" : "no") + ", hello settled " + (hello_settled ? "yes" : "no") + (hello_refused ? " (refused)" : "")).c_str() : "");
+				hold_reads ? (std::string("; reads held on ") + std::to_string(held_connections.load()) + " old connection(s), the replacement up at " +
+							  std::to_string(replaced_ms.load()) + " ms, released at " + std::to_string(released_ms.load()) + " ms")
+								 .c_str()
+						   : "");
 	assert(ok && "the transfer started, the call held, the rotate applied and the install completed");
 	assert(activated == image && three.activations == 1 && "the image activated is the leader's, byte for byte");
 	assert(leader.transfer_frames == three.transfers_in && "every transfer frame sent is delivered once");
@@ -1812,7 +1851,7 @@ void rotate_install(const char *name, bool at_receiver, bool hold_reads) {
 	assert(status.outcome == rpc::Outcome::ok && *body == std::string(4096, 'h') && "the held call is answered ok");
 	assert(echoed.outcome == rpc::Outcome::ok && "the call placed during the held reads is answered ok");
 	assert(sum_of(rotating, &HostTransportStats::rotated) >= 2 && "its Bulk and Control links moved");
-	assert((!hold_reads || (reads_held && hello_settled)) && "node 3's reads were held until the redial's hello settled");
+	assert((!hold_reads || (reads_held && replaced)) && "node 3's old reads were held until its replacement link was up");
 	before_start = {};
 	keep_images = false;
 	snapshot_timeout = 3000;

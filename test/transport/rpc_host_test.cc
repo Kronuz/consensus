@@ -1199,12 +1199,12 @@ std::shared_ptr<Fetched> fetch_of(Host &one, const char *name) {
 	return f;
 }
 
-// A fetch waiting for `calling` credit when its connection ends is asked again too: host 1's
-// 1 MiB calling pool goes to a first fetch, whose read holds host 2's bulk loop 1.5 s past host
-// 1's 1 s dead_after, so the second's Call never left when the link ends dead (groups_test
-// fetch-alongside's shape on CI run 48049955908). Both are asked again and arrive exact, the
-// second read once (control: fetch-waiting-not-asked-again, which ends it not_processed:
-// resource_unavailable_try_again).
+// A fetch waiting for `calling` credit when its connection ends is placed again: host 1's 1 MiB
+// calling pool goes to a first fetch, whose read holds host 2's bulk loop 1.5 s past host 1's
+// 1 s dead_after, so the second's Call never left when the link ends dead (groups_test
+// fetch-alongside's shape on CI run 48049955908). The first is asked again, the second handed
+// back and placed again (rpc-lane.md, D7); both arrive exact, the second read once (control:
+// closed-requeued, which ends it not_processed: resource_unavailable_try_again).
 bool fetch_waiting() {
 	const std::string expected = bytes_at(0, 4 << 20);
 	Host one(1, 2), two(2, 2);
@@ -1229,11 +1229,12 @@ bool fetch_waiting() {
 	const bool ended = until([&] { return first->done && second->done; }, 30s);
 	const auto exact = [&](const Fetched &f) { return !f.error && f.bytes && *f.bytes == expected; };
 	const auto dead = one.total(&HostTransportStats::dead);
-	const auto again = one.lane(&LaneStats::fetches_asked_again);
-	const bool ok = ended && dead >= 1 && again == 2 && held == 2 && waiting == 1 && exact(*first) && exact(*second);
-	std::printf("fetch-waiting: the link ended dead %llu times with the second fetch waiting for calling credit; asked again %llu (want 2), "
-				"read %d and %d times (want 2 and 1); the first %s (%s), the second %s (%s) %s\n",
-				(unsigned long long)dead, (unsigned long long)again, held.load(), waiting.load(), exact(*first) ? "exact" : "NOT EXACT",
+	const auto again = one.lane(&LaneStats::fetches_asked_again), requeued = one.lane(&LaneStats::requeued);
+	const bool ok = ended && dead >= 1 && again == 1 && requeued == 1 && held == 2 && waiting == 1 && exact(*first) && exact(*second);
+	std::printf("fetch-waiting: the link ended dead %llu times with the second fetch waiting for calling credit; asked again %llu (want 1), "
+				"placed again %llu (want 1), read %d and %d times (want 2 and 1); the first %s (%s), the second %s (%s) %s\n",
+				(unsigned long long)dead, (unsigned long long)again, (unsigned long long)requeued, held.load(), waiting.load(),
+				exact(*first) ? "exact" : "NOT EXACT",
 				first->said().c_str(), exact(*second) ? "exact" : "NOT EXACT", second->said().c_str(), ok ? "ok" : "FAILED");
 	one.stop();
 	two.stop();

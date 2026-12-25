@@ -371,7 +371,10 @@ class Lane {
 		: own_(dialer ? 1 : 2), next_id_(own_), pools_(pools), options_(options), accept_(std::move(accept)),
 		  post_(std::move(post)), ready_(std::move(ready)), now_(std::move(now)) {}
 	Lane(const Lane &) = delete;
-	~Lane() { close(); }
+	~Lane() {
+		requeue_ = nullptr;  // a table destroyed hands nothing back
+		close();
+	}
 
 	// Starts a call: it waits for `calling` credit and `outgoing` bytes, then queues its Call.
 	// On a closed or draining lane `done` runs at once, within call().
@@ -483,10 +486,12 @@ class Lane {
 	bool draining() const noexcept { return drain_sent_ || peer_drained_; }
 	bool drain_sent() const noexcept { return drain_sent_; }
 	bool peer_drained() const noexcept { return peer_drained_; }
-	// With a requeue, a drain at either end hands back this end's calls the peer never processed
-	// instead of ending them not_processed (Requeued); none: they end not_processed.
+	// With a requeue, a drain at either end, or the connection's end, hands back this end's calls
+	// the peer never processed instead of ending them not_processed (Requeued); none: they end
+	// not_processed.
 	void on_requeue(std::function<void(Requeued)> requeue) { requeue_ = std::move(requeue); }
-	// The connection failed: every call ends, every byte returns.
+	// The connection failed: every call ends, every byte returns; one whose Call never queued is
+	// handed back, as at a drain.
 	void close() {
 		if (depth_) {
 			close_wanted_ = true;
@@ -505,8 +510,12 @@ class Lane {
 		for (auto &[h, c] : calls_)
 			live.push_back(h);
 		for (auto h : live)
-			if (calls_.count(h))
-				finish(h, {calls_[h].called ? Outcome::connection_aborted : Outcome::not_processed});
+			if (auto it = calls_.find(h); it != calls_.end()) {
+				if (it->second.called)
+					finish(h, {Outcome::connection_aborted});
+				else
+					unprocessed(h);
+			}
 	}
 	// Ends the calls whose deadline has passed, each first given the late rule's time once;
 	// next_deadline() says when to call it again.
@@ -889,13 +898,17 @@ class Lane {
 			if (!c.serving && (!c.called || c.id > above))
 				stopped.push_back(h);
 		for (auto h : stopped)
-			if (auto it = calls_.find(h); it != calls_.end()) {
-				auto &c = it->second;
-				if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))
-					hand_back(h);
-				else
-					finish(h, {Outcome::not_processed});
-			}
+			if (calls_.count(h))
+				unprocessed(h);
+	}
+	// A call the peer never processed: handed back when the table can (requeue, the request
+	// whole), else ended not_processed.
+	void unprocessed(Handle h) {
+		auto &c = calls_.at(h);
+		if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))
+			hand_back(h);
+		else
+			finish(h, {Outcome::not_processed});
 	}
 	// The call leaves the table unended, its request and events handed to requeue.
 	void hand_back(Handle h) {

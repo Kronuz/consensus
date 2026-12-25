@@ -502,6 +502,36 @@ void uncalled_requeued() {
 			CHECK(p->ok());
 	}
 }
+// Mutant `closed-requeued` (rpc-lane.md, D7): with a requeue, a connection's end hands back this
+// end's calls whose Call is not yet queued, waiting for `calling` credit or for room, request
+// byte-equal and done not run; calls already queued end connection_aborted.
+void closed_requeued() {
+	const auto closed = [](Net &net, std::vector<Peer *> queued, Peer &waiting, const std::string &request) {
+		std::vector<Requeued> back;
+		net.a->lane.on_requeue([&](Requeued r) { back.push_back(std::move(r)); });
+		net.a->lane.close();
+		CHECK(back.size() == 1 && back[0].request == request && back[0].method == 7 && back[0].handle == waiting.h);
+		CHECK(!waiting.completions && !net.a->lane.live());
+		for (auto *p : queued)
+			CHECK(p->ended_with(Outcome::connection_aborted, Code{}));
+	};
+	{ // `calling`: the first call's window holds the whole pool
+		Net net(1 << 20);
+		auto &first = net.call("ping", 4, 1 << 20);
+		auto &waiting = net.call("wait", 4, 64 << 10);
+		CHECK(net.a->calling.used() == 1 << 20);
+		closed(net, {&first}, waiting, "wait");
+	}
+	{ // room: four full Calls fill queue_bytes
+		Net net(64 << 20, {.window = 128 << 10, .queue_bytes = 4 * frame_bytes});
+		std::vector<Peer *> full;
+		for (char c : {'w', 'x', 'y', 'z'})
+			full.push_back(&net.call(pattern(chunk_bytes, c), chunk_bytes));
+		auto &waiting = net.call(pattern(1000, 'v'), 1000);
+		CHECK(net.a->lane.queued() == 4 * frame_bytes);
+		closed(net, full, waiting, pattern(1000, 'v'));
+	}
+}
 // Mutants `raced-requeued`, `raced-streamed-requeued` (rpc-lane.md, D7): a Call that crossed the
 // peer's Drain, inline or a stream's, is handed back once the Drain proves it unprocessed, with
 // its Call's chunk byte-equal and its total; a call the Drain covers goes on.
@@ -1020,6 +1050,7 @@ int main(int argc, char **argv) {
 		{"queue-cap", queue_cap},
 		{"uncalled-requeued", uncalled_requeued},
 		{"raced-requeued", raced_requeued},
+		{"closed-requeued", closed_requeued},
 	};
 	int ran = 0;
 	for (auto &[name, run] : cases)

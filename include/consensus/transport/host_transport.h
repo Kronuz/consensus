@@ -663,8 +663,9 @@ class HostTransport {
 	// this host's; timed_out; resource_unavailable_try_again: `fetches` already await the node, a
 	// drain refused it, or the reply did not fit the node's serving pool; connection_aborted: its
 	// connection ended and no next one took it; not_connected). A fetch is a read: when its
-	// connection ends under it, its Call sent or still waiting there for `calling` credit, it asks
-	// once more, within the same fetch_deadline, on a connection that is up or comes up. It ends
+	// connection ends under it, its Call sent, it asks once more, within the same fetch_deadline, on
+	// a connection that is up or comes up; one whose Call never left is placed again, not asked
+	// again (rpc-lane.md, D7). It ends
 	// connection_aborted when the redial makes no connection, and, never asked again, when this
 	// host drains, stops or removes the node (docs/mechanisms/rpc-lane.md, A fetch whose
 	// connection ends).
@@ -900,6 +901,7 @@ class HostTransport {
 	struct Placed {
 		rpc::Lane *on = nullptr;
 		rpc::Handle handle = 0;
+		bool again = false;  // a fetch's second ask, kept when a table hands it back
 	};
 	// The lane to one peer node, on the loop of its connections: the counting Bulk link's call
 	// table, the tables an end drained whose calls go on (rpc-lane.md, D2), the calls waiting for
@@ -914,7 +916,6 @@ class HostTransport {
 		std::size_t holds = 0;     // hold(node) without its release (T3)
 		std::size_t fetching = 0;  // this host's fetches awaiting the peer (D8)
 		bool feeding = false;
-		bool closing = false;  // a table's close is ending its calls (ended_under)
 		Table *table_of(const Link &link) {
 			if (current.link == &link)
 				return &current;
@@ -1745,7 +1746,7 @@ class HostTransport {
 		auto &peer = here.rpc[node];
 		peer.calls[c.id] = {};
 		if (peer.current.lane && !peer.current.lane->draining())
-			begin(peer, c.id, {method, std::move(options), std::move(request), std::move(events)});
+			begin(peer, c.id, {method, std::move(options), std::move(request), std::move(events)}, again);
 		else
 			peer.pending.push_back({c.id, {method, options, std::move(request), std::move(events)},
 									options.deadline - rpc::Clock::now(), false, again});
@@ -1754,11 +1755,11 @@ class HostTransport {
 		return c;
 	}
 	// Hands a call to the peer's current table; its done may run within, and leaves no handle behind.
-	static void begin(RpcPeer &peer, std::uint64_t id, Made made) {
+	static void begin(RpcPeer &peer, std::uint64_t id, Made made, bool again) {
 		auto *on = peer.current.lane.get();
 		const auto h = on->call(made.method, std::move(made.options), std::move(made.request), std::move(made.events));
 		if (auto it = peer.calls.find(id); it != peer.calls.end())
-			it->second = {on, h};
+			it->second = {on, h, again};
 	}
 	// Ends every call still waiting for a connection; a fetch's second ask connection_aborted.
 	static void fail(RpcPeer &peer, rpc::Outcome outcome) {
@@ -1805,14 +1806,16 @@ class HostTransport {
 			peer.pending.clear();
 			for (auto &p : pending)
 				if (peer.current.lane)
-					begin(peer, p.id, std::move(p.call));
+					begin(peer, p.id, std::move(p.call), p.again);
 		}
 		if (loops_[k].draining)
 			start_drain(k, node, link, options_.rpc.drain_deadline);
 		arm(k, node);
 	}
-	// D7: a call `lane` handed back, never processed by the peer, goes to the current table, or
-	// waits for one; when this host drains it ends not_processed, and not_connected once it stops.
+	// D7: a call `lane` handed back, never processed by the peer (a drain at either end, or its
+	// connection's end before its Call queued), goes to the current table, or waits for one, a
+	// fetch's second ask still one; when this host drains it ends not_processed, and not_connected
+	// once it stops or the node is removed.
 	void requeued(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Lane &lane, rpc::Requeued r) {
 		auto &here = loops_[k];
 		auto &peer = here.rpc[node];
@@ -1824,11 +1827,13 @@ class HostTransport {
 		if (here.stopping || !here.links->routed(node) || here.draining)
 			return r.events.done({here.draining && !here.stopping ? rpc::Outcome::not_processed : rpc::Outcome::not_connected});
 		++here.lane_stats.requeued;
-		it->second = {};
+		const bool again = it->second.again;
+		it->second = {.again = again};
 		Made made{r.method, r.options, std::move(r.request), std::move(r.events)};
 		if (peer.current.lane && !peer.current.lane->draining())
-			return begin(peer, id, std::move(made));
-		peer.pending.push_back({id, std::move(made), r.options.deadline - rpc::Clock::now(), false, false});
+			return begin(peer, id, std::move(made), again);
+		peer.pending.push_back({id, std::move(made), r.options.deadline - rpc::Clock::now(), false, again});
+		arm(k, node);  // its deadline, and the redial
 	}
 	// Sends `link`'s Drain (D4) and retires its table (rpc-lane.md, D2): feed closes the connection
 	// once it is drained, and it aborts `by` later if it is not (`rotating`: a rotation's, counted).
@@ -1893,7 +1898,7 @@ class HostTransport {
 			consume(state->call, bytes.size());
 		};
 		events.done = [this, k, state](const rpc::Status &status) {
-			if (!ended_under(k, state->node, status))
+			if (!ended_under(status))
 				return end(k, *state, status);
 			if (state->asked_again || rpc::Clock::now() >= state->deadline)
 				return end(k, *state, {rpc::Outcome::connection_aborted});
@@ -1911,16 +1916,9 @@ class HostTransport {
 		state->call = place(state->node, fetch_method, {.deadline = state->deadline, .total = size}, state->name,
 							std::move(events), state->asked_again);
 	}
-	// A fetch's call ended with its connection: its Call left (connection_aborted), or it waited on
-	// the lane for `calling` credit when the connection closed (not_processed with the lane gone);
-	// a drain's refusal keeps the lane.
-	bool ended_under(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Status &status) const {
-		if (status.outcome == rpc::Outcome::connection_aborted)
-			return true;
-		const auto &here = loops_[k];
-		const auto it = here.rpc.find(node);
-		return status.outcome == rpc::Outcome::not_processed && !here.draining && it != here.rpc.end() && it->second.closing;
-	}
+	// A fetch's call ended with its connection, its Call gone out (connection_aborted). One still
+	// waiting on the lane when the connection ends is handed back and placed again (requeued).
+	static bool ended_under(const rpc::Status &status) { return status.outcome == rpc::Outcome::connection_aborted; }
 	// A fetch's last call ended: it frees its `fetches` slot, and `done` gets the outcome.
 	void end(std::uint32_t k, Fetch &state, const rpc::Status &status) {
 		using std::errc;
@@ -1954,8 +1952,8 @@ class HostTransport {
 	void fetched(std::uint32_t k, Fetch &state, std::error_code e, std::optional<std::string> bytes) {
 		on(k, [done = std::move(state.done), e, bytes = std::move(bytes)]() mutable { done(e, std::move(bytes)); });
 	}
-	// `link` ended, or its node was removed: its table's calls end connection_aborted, or
-	// not_processed when never sent.
+	// `link` ended, or its node was removed: its table's calls end connection_aborted, and those
+	// whose Call never queued are handed back (requeued).
 	static void close_table(RpcPeer &peer, const Link &link) {
 		Table t;
 		if (peer.current.link == &link) {
@@ -1967,11 +1965,8 @@ class HostTransport {
 			t = std::move(*it);
 			peer.retired.erase(it);
 		}
-		if (t.lane) {
-			const bool closing = std::exchange(peer.closing, true);
+		if (t.lane)
 			t.lane->close();
-			peer.closing = closing;
-		}
 	}
 	static void close_tables(RpcPeer &peer) {
 		if (peer.current.link)

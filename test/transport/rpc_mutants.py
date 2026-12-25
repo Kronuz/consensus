@@ -108,8 +108,10 @@ MUTANTS = {
     # rotate_test groups-sender, groups-receiver (A3): a group's frames move to the newest link at its hellos
     "groups-follow-new": [(HOST, "\t\tif (lane.link) {\n\t\t\tlane.later.push_back({&link});", "\t\tif (false) {\n\t\t\tlane.later.push_back({&link});")],
     # rpc uncalled-requeued (F1): a drain ends this end's unqueued calls not_processed
-    "uncalled-requeued": [("if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))",
-                           "if (requeue_ && c.called && c.retained.has_value())")],
+    "uncalled-requeued": [("\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tunprocessed(h);",
+                           "\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tcalls_.at(h).called ? unprocessed(h) : finish(h, {Outcome::not_processed});")],
+    # rpc closed-requeued, rpc_host_test fetch-waiting: a connection's end ends this end's unqueued calls not_processed
+    "closed-requeued": [("\t\t\t\telse\n\t\t\t\t\tunprocessed(h);", "\t\t\t\telse\n\t\t\t\t\tfinish(h, {Outcome::not_processed});")],
     # rpc raced-requeued, rotate_test peer-calls (F2): a Call that crossed the peer's Drain ends not_processed
     "raced-requeued": [("if (requeue_ && !c.serving && c.out.queued == p.bytes.size())", "if (false)")],
     # rpc raced-requeued, rotate_test peer-calls (F7): a streamed Call that crossed the peer's Drain ends not_processed

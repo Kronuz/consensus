@@ -902,6 +902,7 @@ class HostTransport {
 		rpc::Lane *on = nullptr;
 		rpc::Handle handle = 0;
 		bool again = false;  // a fetch's second ask, kept when a table hands it back
+		bool unread = false;  // a peer's Drain that read none of this end's Calls handed it back once (D8)
 	};
 	// The lane to one peer node, on the loop of its connections: the counting Bulk link's call
 	// table, the tables an end drained whose calls go on (rpc-lane.md, D2), the calls waiting for
@@ -1759,7 +1760,7 @@ class HostTransport {
 		auto *on = peer.current.lane.get();
 		const auto h = on->call(made.method, std::move(made.options), std::move(made.request), std::move(made.events));
 		if (auto it = peer.calls.find(id); it != peer.calls.end())
-			it->second = {on, h, again};
+			it->second = {on, h, again, it->second.unread};
 	}
 	// Ends every call still waiting for a connection; a fetch's second ask connection_aborted.
 	static void fail(RpcPeer &peer, rpc::Outcome outcome) {
@@ -1815,24 +1816,27 @@ class HostTransport {
 	// D7: a call `lane` handed back, never processed by the peer (a drain at either end, or its
 	// connection's end before its Call queued), goes to the current table, or waits for one, a
 	// fetch's second ask still one; when this host drains it ends not_processed, and not_connected
-	// once it stops or the node is removed.
+	// once it stops or the node is removed. D8: the second hand-back by a peer's Drain that read
+	// none of this end's Calls ends it not_processed: that peer takes no call (its drain()).
 	void requeued(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Lane &lane, rpc::Requeued r) {
 		auto &here = loops_[k];
 		auto &peer = here.rpc[node];
 		const auto it = std::find_if(peer.calls.begin(), peer.calls.end(),
 									 [&](const auto &c) { return c.second.on == &lane && c.second.handle == r.handle; });
 		if (it == peer.calls.end())
-			return;
+			return r.events.done({rpc::Outcome::not_processed});  // no place of its own: never dropped
 		const auto id = it->first;
 		if (here.stopping || !here.links->routed(node) || here.draining)
 			return r.events.done({here.draining && !here.stopping ? rpc::Outcome::not_processed : rpc::Outcome::not_connected});
+		if (r.unread && std::exchange(it->second.unread, true))
+			return r.events.done({rpc::Outcome::not_processed});
 		++here.lane_stats.requeued;
-		const bool again = it->second.again;
-		it->second = {.again = again};
+		it->second.on = nullptr;
+		it->second.handle = 0;
 		Made made{r.method, r.options, std::move(r.request), std::move(r.events)};
 		if (peer.current.lane && !peer.current.lane->draining())
-			return begin(peer, id, std::move(made), again);
-		peer.pending.push_back({id, std::move(made), r.options.deadline - rpc::Clock::now(), false, again});
+			return begin(peer, id, std::move(made), it->second.again);
+		peer.pending.push_back({id, std::move(made), r.options.deadline - rpc::Clock::now(), false, it->second.again});
 		arm(k, node);  // its deadline, and the redial
 	}
 	// Sends `link`'s Drain (D4) and retires its table (rpc-lane.md, D2): feed closes the connection

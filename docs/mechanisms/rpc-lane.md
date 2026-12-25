@@ -294,6 +294,20 @@ keepalive does not: one `not_processed` clears the leader, membership_node.cc), 
 change on the wire (the owner's). The same hand-back serves a call whose connection ends before
 its Call queued ([A call at each event](#a-call-at-each-event)).
 
+**D8. A peer's empty Drain hands a call back once.** A host that runs `drain()` drains every link
+it accepts at once, so its `Drain` there names no Call (id 0), and a call it handed back would go
+on the next link and be handed back again, as fast as links are made, to its deadline. So the
+second hand-back of a call by a peer's `Drain` that read none of this end's Calls ends it
+`not_processed` (rpc.h:889, 922; host_transport.h:1831): two links at most, a round trip or two
+(`rpc_host_test peer-shutdown`). A rotation's own `Drain` on an old link names the Calls the peer
+read there; an empty one comes from a replacement the acceptor moves at once (`stream-both`), a
+replacement a second rotation drains before reading a Call (D6), or an old link that carried
+none. A call meeting two of those in one life ends `not_processed`, its answer before D7.
+Hand-backs by this end's drain or a link's end do not count: neither repeats on each link the
+peer accepts. Lost: a limit on every peer hand-back (`stream-both`'s crossed old link, then its
+moved replacement, would end the call), spacing the re-placements (the call still ends
+`timed_out`), and a hello or frame saying the peer shuts down (a wire change, the owner's).
+
 ### Lifecycle
 
 One Bulk link with the lane, at one end. "Counts": `Links::find` returns it and new calls may go
@@ -301,7 +315,7 @@ on it. Its table is the peer's `current` while it counts and one of its `retired
 
 | State \ event | this end drains (rotate, lane_idle, `drain()`) | the peer's Drain read | its table drained (no live call here) | the lane's group link ends | the link ends (both close_notify) | `drain_by` passes | it fails or dies |
 |---|---|---|---|---|---|---|---|
-| up (counts) | `Drain` sent; `drains`, `rotated` (a rotation); supersede; table retired; its unqueued calls handed back to `current` or `pending` (D7); a rotation dials at once, any other drain if anything waits | its calls the Drain does not cover handed back (D7); supersede; table retired; dial if anything waits | - | it becomes the group link if it is the next (D4) | - | - | its calls end `connection_aborted`; `pending` redials |
+| up (counts) | `Drain` sent; `drains`, `rotated` (a rotation); supersede; table retired; its unqueued calls handed back to `current` or `pending` (D7); a rotation dials at once, any other drain if anything waits | its calls the Drain does not cover handed back (D7), a call's second by a Drain naming no Call ended `not_processed` (D8); supersede; table retired; dial if anything waits | - | it becomes the group link if it is the next (D4) | - | - | its calls end `connection_aborted`; `pending` redials |
 | drained (retired, not counting) | (already) | (already) | close gracefully (feed, as today); `retired` | it becomes the group link if next | its table closes (it holds no call); the next link becomes the group link if it was | abort; its live calls `connection_aborted`, `rotate_aborted` (a rotation's) | as up; the next link becomes the group link if it was |
 | closing (close_notify sent) | - | - | - | - | as above | as above | as above |
 
@@ -327,8 +341,8 @@ found two cells that ended such a call `not_processed` (marked "was NP"), both n
 | Call \ event | this end's Drain (rotate, lane_idle) | the peer's Drain | its link ends (failure, dead, abort) | `drain_by` passes | its deadline |
 |---|---|---|---|---|---|
 | queued: in `pending`, no table counts | stays; goes on the replacement at its hellos (host_transport.h:1804-1810) | stays (2091-2096) | stays; `ended` redials while it waits (1386-1392, 1407) | (no table) | `timed_out`, after the late rule (2145-2157) |
-| unsent: on a table, its Call waits for `calling` credit, `outgoing` bytes or room | handed back, placed on `current` or in `pending` (rpc.h:482, 906-914; host_transport.h:1819-1836) | handed back (rpc.h:892, 906-914) | handed back the same way (rpc.h:517; host_transport.h:1969), a fetch's second ask still one (`Placed::again`). Was NP: `not_processed`, re-asked by a fetch alone | none left: the drain handed them back | `timed_out` (rpc.h:470-472, 787) |
-| unary sent: an inline Call queued or on the wire, no peer frame yet | stays: its Call is ahead of the `Drain` in the small frames (rpc.h:481, 792), so the peer serves it on the old link | covered: ends on the old link (rpc.h:888-890); above the id: handed back from `retained` (803, 909) | `connection_aborted` (rpc.h:515): it may have run; a fetch asks again (host_transport.h:1921) | `connection_aborted` by the abort, `rotate_aborted` (2163-2174) | `cancel` `deadline_exceeded` (rpc.h:463-472) |
+| unsent: on a table, its Call waits for `calling` credit, `outgoing` bytes or room | handed back, placed on `current` or in `pending` (rpc.h:482, 906-914; host_transport.h:1819-1836) | handed back (rpc.h:892, 906-914); its second by a Drain naming no Call `not_processed` (D8, host_transport.h:1831) | handed back the same way (rpc.h:517; host_transport.h:1969), a fetch's second ask still one (`Placed::again`). Was NP: `not_processed`, re-asked by a fetch alone | none left: the drain handed them back | `timed_out` (rpc.h:470-472, 787) |
+| unary sent: an inline Call queued or on the wire, no peer frame yet | stays: its Call is ahead of the `Drain` in the small frames (rpc.h:481, 792), so the peer serves it on the old link | covered: ends on the old link (rpc.h:888-890); above the id: handed back from `retained` (803, 909), its second by a Drain naming no Call `not_processed` (D8) | `connection_aborted` (rpc.h:515): it may have run; a fetch asks again (host_transport.h:1921) | `connection_aborted` by the abort, `rotate_aborted` (2163-2174) | `cancel` `deadline_exceeded` (rpc.h:463-472) |
 | streamed sent: a streamed Call queued or on the wire, no `Credit` yet, so only its Call's chunk left | as unary sent | covered: as unary sent; above the id: handed back with its chunk and `total` (rpc.h:802-803, 909). Was NP (F7): `retained` kept only an inline request | as unary sent | as unary sent | as unary sent |
 | partly sent: streamed, a `Credit` came, `Body` frames sent | stays on the old link | always covered: the peer granted it before its `Drain` | as unary sent | as unary sent | as unary sent |
 | answered: a `Body` or `Error` of the response read | stays on the old link | always covered | as unary sent | as unary sent | as unary sent |
@@ -339,6 +353,8 @@ What else ends a call `not_processed`, none of them a call another link could ta
   handed-back ones (1828). A draining host takes no new link (`open_rpc` drains a new table at
   once, 1812), so nothing could carry them; `rpc_host_test drain-mid-send` shows a call after
   `drain()` ending `not_processed`.
+- A call's second hand-back by a peer's `Drain` naming no Call (D8, host_transport.h:1831): that
+  peer drains each link it accepts, so no link takes it; `rpc_host_test peer-shutdown`.
 - `Lane::call` on a draining table (rpc.h:398): unreachable from the transport, which places a
   call only on a `current` table that is not draining (host_transport.h:1748, 1833); `rpc_test
   drain` shows the table's own answer.
@@ -361,6 +377,7 @@ does; the table does not tell them apart.
 | The old link fails during the switch | as any failed link: its calls end `connection_aborted`, a fetch is asked again; the replacement becomes the group link |
 | The replacement ends before the old link | its calls end as any link's; the group frames that waited on it are lost with it (Raft resends, as for any ended link); the lane dials again if anything waits |
 | The peer runs a build without this rule | it refuses the replacement while it holds the old link undrained at its end, so the dialer's lost dial redials every `redial` while calls wait, and the replacement comes up once the old link ends: break-before-make, as before |
+| The peer runs `drain()` (its shutdown) | it drains each link it accepts at once; a call handed back by two of those `Drain`s, each naming no Call, ends `not_processed` (D8): two links at most, not a dial per round trip to the call's deadline |
 | `remove_node` or `stop()` during the switch | every link of the node aborts, current and retired; their calls end as today |
 
 What a dial that made no link redials for (`waiting`), unchanged:
@@ -388,6 +405,7 @@ on the head (`rpc_mutants.py`), whose plain case must print a FAILED line (`rpc_
 | D7 (F1) | `rpc_test uncalled-requeued` | a drain hands back a call waiting for `calling` credit, for `outgoing` bytes, and for room behind four full `Call`s, each request byte-equal, its `done` not run; the queued calls end `ok` | `uncalled-requeued` (they end `not_processed`) |
 | D7 (F2, F7) | `rpc_test raced-requeued`, `peer-calls` | an inline `Call` and a streamed one that crossed the peer's `Drain` are handed back, each with its Call's chunk byte-equal and its `total`; the covered call ends `ok`; over hosts, 16 calls and four 1 MiB streamed echoes racing host 1's `Drain` all end `ok`, the echoes byte-equal, served once each, `requeued` above 0 | `raced-requeued` (the crossing Call ends `not_processed`), `raced-streamed-requeued` (a streamed one does) |
 | D7 (link loss) | `rpc_test closed-requeued`, `rpc_host_test fetch-waiting` | a connection's end hands back a call waiting for `calling` credit and one waiting for room, request byte-equal, `done` not run, while queued Calls end `connection_aborted`; over hosts, a fetch waiting for credit when its link ends dead is placed again (`requeued` 1), not asked again, and arrives exact | `closed-requeued` (they end `not_processed`) |
+| D8 (C1) | `rpc_host_test peer-shutdown` | host 2's call 300 ms after host 1's `drain()` ends `not_processed` within 1 s (8-9 ms) with at most two links made, `requeued` at most 1, none `timed_out` | `peer-drain-unbounded` (every hand-back placed again: the call ends `timed_out` at its 3 s deadline after about 950 links) |
 | A3 (F3) | `groups-window` | one group's full 4 MiB data window waits at host 2's held group loop from the old link while host 1 rotates and sends a second full window on the replacement: 512 frames read, `overrun` 0, then all 521 once and in order | `arriving-kept` (the old link's receive bound carries over) |
 | A3 (F8) | `groups_test rotate-held` | node 3's Bulk connections made before its rotate read nothing until its replacement is up and 200 ms more (5-16 ms and 205-223 ms in 10 runs): refused 0, every transfer frame once, no term change | `groups-follow-new` (refused 2-3, a frame lost) |
 

@@ -852,6 +852,37 @@ bool idle_race() {
 	return ok;
 }
 
+// D8 (review C1): a call to a peer after its drain() ends not_processed within a round trip or
+// two: the peer drains each link it accepts at once, and its second empty Drain ends the call.
+bool peer_shutdown() {
+	Host one(1, 2), two(2, 2);
+	Server s1, s2;
+	one.open(addresses({&two}));
+	two.open(addresses({&one}));
+	s1.install(*one.transport);
+	s2.install(*two.transport);
+	one.start();
+	two.start();
+	auto warm = start_call(two, 1, echo, 64, 10s);
+	const bool warmed = until([&] { return warm->done.load(); }, 10s) && warm->status.outcome == rpc::Outcome::ok;
+	one.transport->drain();
+	std::this_thread::sleep_for(300ms);
+	const auto links0 = two.total(&HostTransportStats::links);
+	auto late = start_call(two, 1, echo, 64, 3s);
+	const bool ended = until([&] { return late->done.load(); }, 5s);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(late->finished - late->started).count();
+	const auto links = two.total(&HostTransportStats::links) - links0;
+	const bool ok = warmed && ended && late->status.outcome == rpc::Outcome::not_processed && ms < 1000 && links <= 2 &&
+					two.lane(&LaneStats::requeued) <= 1 && !two.ended(rpc::Outcome::timed_out);
+	std::printf("peer-shutdown: a call after host 1's drain() ended %s outcome %d after %lld ms; host 2 made %llu links, requeued %llu; "
+				"host 1 drains %llu %s\n",
+				ended ? "with" : "NEVER", int(late->status.outcome), (long long)ms, (unsigned long long)links,
+				(unsigned long long)two.lane(&LaneStats::requeued), (unsigned long long)one.lane(&LaneStats::drains), ok ? "ok" : "FAILED");
+	one.stop();
+	two.stop();
+	return ok;
+}
+
 // T8: a graceful shutdown drains the lane; the call in flight completes.
 bool shutdown() {
 	Host one(1, 2), two(2, 2);
@@ -2043,7 +2074,7 @@ bool reader() {
 
 int main(int argc, char **argv) {
 	if (argc != 3 && argc != 4) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|fetch|fetch-stall|bulk-loops|boot-replaced|reader|stop-drain|fetch-budget\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|group-full|call-full|lane-only|stream|local-throw|stalled-peer|hold|idle-race|shutdown|peer-shutdown|fetch|fetch-stall|bulk-loops|boot-replaced|reader|stop-drain|fetch-budget\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -2078,6 +2109,8 @@ int main(int argc, char **argv) {
 		ok = reader();
 	else if (which == "shutdown")
 		ok = shutdown();
+	else if (which == "peer-shutdown")
+		ok = peer_shutdown();
 	else if (which == "fetch")
 		ok = fetch() & fetch_dead() & fetch_ends();
 	else if (which == "bulk-loops")

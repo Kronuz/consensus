@@ -119,6 +119,8 @@ MUTANTS = {
     # rpc raced-requeued, rotate_test peer-calls (F7): a streamed Call that crossed the peer's Drain ends not_processed
     "raced-streamed-requeued": [("if (requeue_ && !c.serving && c.out.queued == p.bytes.size())",
                                  "if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())")],
+    # rpc_host_test peer-shutdown (D8, review C1): every hand-back by a peer's Drain is placed again
+    "peer-drain-unbounded": [(HOST, "\t\tif (r.unread && std::exchange(it->second.unread, true))\n", "\t\tif (false)\n")],
     # rotate_test redial (R4's bound): a failed dial re-arms the redial for queued frames
     "redial-after-failed": [(HOST, "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
     # rotate_test redial: lost dials re-arm for queued frames with no end

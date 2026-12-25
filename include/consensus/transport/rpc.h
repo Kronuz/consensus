@@ -349,6 +349,7 @@ struct Requeued {
 	CallOptions options;
 	std::string request;
 	Events events;
+	bool unread = false;  // handed back by a peer's Drain that read none of this end's Calls (D8)
 };
 // A frame ready for the socket; its charge returns when the write completes.
 struct Outgoing {
@@ -885,6 +886,7 @@ class Lane {
 		if (id > last_id_ || (id && (id & 1) != (own_ & 1)))
 			throw ProtocolError("rpc: rule 10: Drain id");
 		peer_drained_ = true;
+		peer_read_none_ = !id;
 		for (auto &[h, c] : calls_)
 			if (!c.serving && c.called && c.id <= id)
 				c.retained.reset();  // started at the peer: it ends on this lane
@@ -916,7 +918,8 @@ class Lane {
 		auto &c = it->second;
 		// No callback of the call has run (no peer frame for it), so its events move out whole.
 		Requeued r{h, c.method, {.deadline = c.deadline, .window = c.in.window, .total = c.out.total},
-				   c.called ? std::move(*c.retained) : std::move(c.out.pending.front().bytes), std::move(*c.events)};
+				   c.called ? std::move(*c.retained) : std::move(c.out.pending.front().bytes), std::move(*c.events),
+				   peer_read_none_};
 		c.events = std::make_shared<Events>();  // finish runs no done
 		finish(h, {Outcome::not_processed});
 		requeue_(std::move(r));
@@ -990,6 +993,7 @@ class Lane {
 	std::size_t serving_ = 0, slots_ = 0; // served calls live or ending; ended ones whose last small frame is unsent
 	std::uint64_t small_queued_ = 0, small_taken_ = 0; // small frames queued and taken, ever
 	bool closed_ = false, drain_sent_ = false, peer_drained_ = false;
+	bool peer_read_none_ = false;  // the peer's Drain named no Call of this end's
 	std::map<Handle, Call> calls_;
 	std::unordered_map<std::uint64_t, Handle> index_;
 	std::deque<Queued> small_;

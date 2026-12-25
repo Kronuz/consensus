@@ -315,6 +315,32 @@ A lookup: `call` takes the `current` table, or `pending` with none; `sendable`, 
 `consume`, `total` and `stop` act on the table the call is on, current or retired; `linked` and
 `wire` answer for the group link.
 
+### A call at each event
+
+One call of this end's, by how far it got, against each event that can end it (lines at
+consensus:3ed15e4, the sweep's base). A call can be placed again exactly when no byte of it
+reached the peer's handler: its Call never queued, or the peer's `Drain` names an id below it.
+**NP** marks a cell that ends `not_processed` for such a call, and its fate.
+
+| Call \ event | this end's Drain (rotate, lane_idle) | the peer's Drain | its link ends (failure, dead, abort) | `drain_by` passes | its deadline |
+|---|---|---|---|---|---|
+| queued: in `pending`, no table counts | stays; goes on the replacement at its hellos (host_transport.h:1803-1808) | stays (2096-2101) | stays; `ended` redials while it waits (1386, 1419) | (no table) | `timed_out`, after the late rule (2149-2162) |
+| unsent: on a table, its Call waits for `calling` credit, `outgoing` bytes or room | handed back, placed on `current` or in `pending` (rpc.h:478, 887-894; host_transport.h:1816-1831) | handed back (rpc.h:881, 887-894) | **NP** `not_processed` (rpc.h:508); a fetch's `ended_under` asks again (host_transport.h:1922). Fix: handed back like a drain's, keeping a fetch's `again` | none left: the drain handed them back | `timed_out` (rpc.h:468, 777) |
+| unary sent: an inline Call queued or on the wire, no peer frame yet | stays: its Call is ahead of the `Drain` in the small frames (rpc.h:474-477, 785), so the peer serves it on the old link | covered: ends on the old link (rpc.h:878-880); above the id: handed back from `retained` (793, 894) | `connection_aborted` (rpc.h:508): it may have run; a fetch asks again (host_transport.h:1918) | `connection_aborted` by the abort, `rotate_aborted` (2166-2179) | `cancel` `deadline_exceeded` (rpc.h:463-468) |
+| streamed sent: a streamed Call queued or on the wire, no `Credit` yet, so only its Call's chunk left | as unary sent | covered: as unary sent; above the id: **NP** `not_processed` (rpc.h:896), since `retained` keeps only an inline request (792). Fix (F7): keep the Call's chunk, streamed or not, and hand it back with its `total` | as unary sent | as unary sent | as unary sent |
+| partly sent: streamed, a `Credit` came, `Body` frames sent | stays on the old link | always covered: the peer granted it before its `Drain` | as unary sent | as unary sent | as unary sent |
+| answered: a `Body` or `Error` of the response read | stays on the old link | always covered | as unary sent | as unary sent | as unary sent |
+
+What else ends a call `not_processed`, none of them a call another link could take:
+
+- This host's own `drain()`: calls in `pending` (host_transport.h:721), new calls (1742) and
+  handed-back ones (1825). A draining host takes no new link (`open_rpc` drains a new table at
+  once, 1810-1811), so nothing could carry them; `rpc_host_test drain-mid-send` shows a call after
+  `drain()` ending `not_processed`.
+- `Lane::call` on a draining table (rpc.h:394): unreachable from the transport, which places a
+  call only on a `current` table that is not draining (host_transport.h:1747, 1829); `rpc_test
+  drain` shows the table's own answer.
+
 ### Failure rows
 
 | Case | What happens |

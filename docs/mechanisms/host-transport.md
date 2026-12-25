@@ -289,9 +289,9 @@ link that ends first takes its waiting frames with it, as any ended link's frame
 
 A Control link that closes gracefully with a later link up is no node gone: a link is up, so no
 `confirm` deadline starts. `consensus_transport_rotate_test groups-sender` and `groups-receiver`
-check the order across a rotation at either end, and `groups_test rotate-held` with the
-receiver's reads of the old link held so the frames on the replacement arrive first (control:
-`groups-follow-new`).
+check the order across a rotation at either end, `groups-window` the receive bound with a full
+window waiting on each link (control: `arriving-kept`), and `groups_test rotate-held` with the
+receiver's reads of the old link held until its replacement is up (control: `groups-follow-new`).
 
 ## Node gone: one detector per node pair
 

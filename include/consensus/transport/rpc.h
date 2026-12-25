@@ -340,8 +340,9 @@ struct CallOptions {
 	std::optional<std::uint64_t> total; // the request's length (unknown_total when unknown); none: inline only
 };
 // This end's call handed back whole, never processed by the peer, for the transport to place
-// again (rpc-lane.md, D7): its Call unqueued when a drain started, or a Call the peer's Drain did
-// not cover, whose inline request the table kept. Its `done` has not run.
+// again (rpc-lane.md, D7): its Call unqueued at a drain or its connection's end, or a Call the
+// peer's Drain did not cover, whose chunk the table kept. `request` is the Call's chunk; a stream's
+// later chunks go through send() on the new table. Its `done` has not run.
 struct Requeued {
 	Handle handle;
 	MethodId method;
@@ -664,8 +665,8 @@ class Lane {
 		std::size_t reserved = 0; // the connection's room its outgoing wait holds
 		bool roomless = false;    // waits for room on the connection
 		std::uint64_t small = 0;  // its last small frame's sequence number (unsent while > small_taken_)
-		// A caller's inline request, kept from its Call until the peer's first frame for it, or a
-		// Drain that covers it: a Drain that does not hands the call back (Requeued).
+		// A caller's Call chunk, inline or a stream's first, kept from its Call until the peer's
+		// first frame for it, or a Drain that covers it: a Drain that does not hands the call back.
 		std::optional<std::string> retained;
 	};
 	// A queued frame; a refusal answers a Call the table never took; `slot`: an ended served
@@ -789,8 +790,8 @@ class Lane {
 		}
 		c.out.end = p.end;
 		c.out.queued += p.bytes.size();
-		if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())
-			c.retained = std::move(p.bytes);  // inline: what a Drain that does not cover it hands back
+		if (requeue_ && !c.serving && c.out.queued == p.bytes.size())
+			c.retained = std::move(p.bytes);  // the Call's chunk: no Body leaves before the peer's Credit
 		ready_();
 		if (c.serving && p.end)
 			finish(h, {Outcome::ok}); // the response is queued; an unread request is discarded

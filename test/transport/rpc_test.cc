@@ -502,9 +502,9 @@ void uncalled_requeued() {
 			CHECK(p->ok());
 	}
 }
-// Mutant `raced-requeued` (rpc-lane.md, D7): a Call that crossed the peer's Drain, inline, is
-// handed back whole once the Drain proves it unprocessed; a streamed one ends not_processed, and a
-// call the Drain covers goes on.
+// Mutants `raced-requeued`, `raced-streamed-requeued` (rpc-lane.md, D7): a Call that crossed the
+// peer's Drain, inline or a stream's, is handed back once the Drain proves it unprocessed, with
+// its Call's chunk byte-equal and its total; a call the Drain covers goes on.
 void raced_requeued() {
 	Net net;
 	std::vector<Requeued> back;
@@ -517,15 +517,16 @@ void raced_requeued() {
 	CHECK(queued(net.a->lane, crossing).size() == 2);  // both Calls on the wire, unread
 	net.b->lane.drain();
 	net.ba();
-	CHECK(back.size() == 1 && back[0].request == "race" && back[0].handle == raced.h && !raced.completions);
+	CHECK(back.size() == 2 && back[0].request == "race" && back[0].handle == raced.h && !raced.completions);
 	CHECK(back[0].options.total == 4u);
-	CHECK(streamed.status.outcome == Outcome::not_processed && streamed.completions == 1);
+	CHECK(back[1].request == pattern(1000, 's').substr(0, 4) && back[1].handle == streamed.h && back[1].options.total == 1000u);
+	CHECK(!streamed.completions && !net.a->lane.sendable(streamed.h));
 	for (auto &bytes : crossing)
 		net.b->lane.receive(bytes);  // discarded unanswered: the Drain told the peer
 	CHECK(net.b->lane.live() == 1 && !covered.completions);
 	net.a->lane.send(covered.h, "", true);
 	net.flow();
-	CHECK(covered.ok() && !raced.completions && net.b->lane.drained() && !net.a->lane.live() && net.zero());
+	CHECK(covered.ok() && !raced.completions && !streamed.completions && net.b->lane.drained() && !net.a->lane.live() && net.zero());
 }
 
 // Mutant `no-release-on-close`: a failed connection ends every call and returns every byte.

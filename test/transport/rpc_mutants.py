@@ -111,7 +111,10 @@ MUTANTS = {
     "uncalled-requeued": [("if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))",
                            "if (requeue_ && c.called && c.retained.has_value())")],
     # rpc raced-requeued, rotate_test peer-calls (F2): a Call that crossed the peer's Drain ends not_processed
-    "raced-requeued": [("if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())", "if (false)")],
+    "raced-requeued": [("if (requeue_ && !c.serving && c.out.queued == p.bytes.size())", "if (false)")],
+    # rpc raced-requeued, rotate_test peer-calls (F7): a streamed Call that crossed the peer's Drain ends not_processed
+    "raced-streamed-requeued": [("if (requeue_ && !c.serving && c.out.queued == p.bytes.size())",
+                                 "if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())")],
     # rotate_test redial (R4's bound): a failed dial re-arms the redial for queued frames
     "redial-after-failed": [(HOST, "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
     # rotate_test redial: lost dials re-arm for queued frames with no end

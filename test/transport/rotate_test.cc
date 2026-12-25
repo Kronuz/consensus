@@ -5,9 +5,10 @@
 //              link while the held call still holds the old one; one placed after also ok; no call
 //              ends connection_aborted, rotate_aborted 0, Links unverified 0, and each end
 //              established Bulk twice (controls: queue-behind-drain, close-old-at-new)
-//   peer-calls C3 (F2): host 2's calls that crossed host 1's Drain are placed again on the next
-//              link: all 16 ok, served once each, none not_processed, and host 2 requeued some
-//              (control: raced-requeued)
+//   peer-calls C3 (F2, F7): host 2's calls that crossed host 1's Drain are placed again on the
+//              next link: all 16 ok, served once each, and four 1 MiB streamed echoes ok and
+//              byte-equal, none not_processed, host 2 requeued some (controls: raced-requeued,
+//              raced-streamed-requeued)
 //   held-caller, held-server  A1, A2: a 64 MiB streamed echo held open across a rotation at its
 //              caller or its server; 1 KiB echoes every 5 ms from each host to the other: every one
 //              ok, none not_processed or timed_out at either host, the p99 of those placed from
@@ -218,45 +219,6 @@ void calls() {
 	two.stop();
 }
 
-void peer_calls() {
-	const char *c = "peer-calls";
-	Pair p;
-	p.start();
-	auto &one = p.one, &two = p.two;
-	auto h = start_call(one, 2, held, 1024);
-	check(c, until([&] { return p.at_two.held_count() == 1; }, 5s), "a call holds the link");
-	constexpr int K = 16;
-	// Host 1's bulk loop held while host 2's calls go out and the rotate is posted behind them.
-	std::promise<void> go;
-	auto gate = go.get_future().share();
-	const auto k1 = one.transport->bulk_loop_of_node(2);
-	one.post(k1, [gate] { gate.wait(); });
-	std::vector<std::shared_ptr<Seen>> calls;
-	for (int i = 0; i != K; ++i)
-		calls.push_back(start_call(two, 1, echo, 512));
-	std::this_thread::sleep_for(100ms);
-	auto applied = std::make_shared<std::atomic<int>>(0);
-	one.transport->reload(context("one"), {.rotate = true, .applied = [applied] { ++*applied; }});
-	go.set_value();
-	check(c, until([&] { return applied->load() == 1; }, 5s), "the rotate runs");
-	check(c, until([&] { return std::all_of(calls.begin(), calls.end(), [](auto &s) { return s->done.load(); }); }, 10s), "host 2's calls end");
-	p.at_two.release(two, 1);
-	check(c, until([&] { return h->done.load(); }, 10s) && answered(*h, 1024), "the held call is answered ok");
-	std::uint64_t answered_ok = 0, refused = 0, other = 0;
-	for (auto &s : calls)
-		(s->status.outcome == rpc::Outcome::ok ? answered_ok : s->status.outcome == rpc::Outcome::not_processed ? refused : other) += 1;
-	const auto served = p.at_one.served.load();
-	std::printf("peer-calls: of %d calls, %llu ok (host 1 served %llu), %llu not_processed, %llu other\n", K, (unsigned long long)answered_ok,
-				(unsigned long long)served, (unsigned long long)refused, (unsigned long long)other);
-	const auto requeued = two.lane(&LaneStats::requeued);
-	std::printf("peer-calls: host 2 requeued %llu\n", (unsigned long long)requeued);
-	check(c, answered_ok == K && served == K && refused == 0 && other == 0, "C3: every call ends ok, served once, none not_processed");
-	check(c, requeued > 0, "C3: some call crossed the Drain and was placed again");
-	check(c, two.ended(rpc::Outcome::connection_aborted) == 0 && one.ended(rpc::Outcome::connection_aborted) == 0, "no call ends connection_aborted");
-	one.stop();
-	two.stop();
-}
-
 // One end's stream of a call, written within the peer's credit each time credit arrives, up to
 // `limit`; on the call's loop.
 struct Stream {
@@ -319,6 +281,72 @@ void install_stream(HostTransport &t, std::shared_ptr<Stream> &served) {
 		});
 	});
 }
+void peer_calls() {
+	const char *c = "peer-calls";
+	Pair p;
+	std::shared_ptr<Stream> last_streamed;
+	install_stream(*p.one.transport, last_streamed);
+	p.start();
+	auto &one = p.one, &two = p.two;
+	auto h = start_call(one, 2, held, 1024);
+	check(c, until([&] { return p.at_two.held_count() == 1; }, 5s), "a call holds the link");
+	constexpr int K = 16;
+	// Host 1's bulk loop held while host 2's calls go out and the rotate is posted behind them.
+	std::promise<void> go;
+	auto gate = go.get_future().share();
+	const auto k1 = one.transport->bulk_loop_of_node(2);
+	one.post(k1, [gate] { gate.wait(); });
+	std::vector<std::shared_ptr<Seen>> calls;
+	for (int i = 0; i != K; ++i)
+		calls.push_back(start_call(two, 1, echo, 512));
+	// F7: 1 MiB streamed echoes, their Calls carrying the first 64 KiB, racing the Drain too.
+	constexpr int S = 4;
+	constexpr std::uint64_t total = 1 << 20;
+	std::vector<std::shared_ptr<Stream>> streams;
+	for (int i = 0; i != S; ++i) {
+		auto s = std::make_shared<Stream>();
+		two.at(1, [&] {
+			auto &t = *two.transport;
+			s->total = total;
+			s->sent = rpc::chunk_bytes;
+			*s->call = t.call(1, streamed, {.deadline = rpc::Clock::now() + 20s, .total = total}, bytes_at(0, rpc::chunk_bytes),
+							  Stream::events(t, s));
+			return 0;
+		});
+		streams.push_back(s);
+	}
+	std::this_thread::sleep_for(100ms);
+	auto applied = std::make_shared<std::atomic<int>>(0);
+	one.transport->reload(context("one"), {.rotate = true, .applied = [applied] { ++*applied; }});
+	go.set_value();
+	check(c, until([&] { return applied->load() == 1; }, 5s), "the rotate runs");
+	check(c, until([&] { return std::all_of(calls.begin(), calls.end(), [](auto &s) { return s->done.load(); }); }, 10s), "host 2's calls end");
+	check(c, until([&] { return std::all_of(streams.begin(), streams.end(), [](auto &s) { return s->done.load(); }); }, 10s),
+		  "host 2's streamed calls end");
+	p.at_two.release(two, 1);
+	check(c, until([&] { return h->done.load(); }, 10s) && answered(*h, 1024), "the held call is answered ok");
+	std::uint64_t answered_ok = 0, refused = 0, other = 0;
+	for (auto &s : calls)
+		(s->status.outcome == rpc::Outcome::ok ? answered_ok : s->status.outcome == rpc::Outcome::not_processed ? refused : other) += 1;
+	const auto served = p.at_one.served.load();
+	std::printf("peer-calls: of %d calls, %llu ok (host 1 served %llu), %llu not_processed, %llu other\n", K, (unsigned long long)answered_ok,
+				(unsigned long long)served, (unsigned long long)refused, (unsigned long long)other);
+	const auto requeued = two.lane(&LaneStats::requeued);
+	std::printf("peer-calls: host 2 requeued %llu of %d calls\n", (unsigned long long)requeued, K + S);
+	check(c, answered_ok == K && served == K && refused == 0 && other == 0, "C3: every call ends ok, served once, none not_processed");
+	std::uint64_t streamed_ok = 0;
+	for (auto &s : streams) {
+		std::printf("peer-calls: a streamed call ended %d, %llu of %llu bytes back, %llu mismatched\n", int(s->status.outcome),
+					(unsigned long long)s->received.load(), (unsigned long long)total, (unsigned long long)s->mismatched.load());
+		streamed_ok += s->ends == 1 && s->status.outcome == rpc::Outcome::ok && s->received == total && !s->mismatched;
+	}
+	check(c, streamed_ok == S, "F7: every 1 MiB streamed call ends ok, its echo byte-equal, none not_processed");
+	check(c, requeued > 0, "C3: some call crossed the Drain and was placed again");
+	check(c, two.ended(rpc::Outcome::connection_aborted) == 0 && one.ended(rpc::Outcome::connection_aborted) == 0, "no call ends connection_aborted");
+	one.stop();
+	two.stop();
+}
+
 // A call started before a rotation at `rotating` (1, 2, or 3 for both), its request and its answer
 // each larger than a feed round and the connection's queue, its request held at 2 MiB until the
 // rotation ran: it completes whole and in order within drain_by, and the old link closes

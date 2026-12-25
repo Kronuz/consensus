@@ -99,8 +99,9 @@ ends the connection. DTHL0001 is `Peers`' hello and is not read here.
 
 ## Dial, accept and the tie-break
 
-`Links` keeps a host's connections on one loop: at most one undrained link per peer node and
-lane. A dial resolves the peer (a literal at once; a cached name at once while a lookup
+`Links` keeps a host's connections on one loop: at most one link that counts per peer node and
+lane. A link stops counting when it closes, or when either end drains its RPC lane
+(`supersede`); it runs until it ends (rpc-lane.md, Rotation: make-before-break). A dial resolves the peer (a literal at once; a cached name at once while a lookup
 refreshes it; an uncached name after its lookup's answer, or its deadline), races the addresses
 (RFC 8305: the next a `stagger` after the one before, or as soon as every started one failed),
 and handshakes against the dialed node's pin. An accept handshakes against every pin; when another loop's `Links` owns the peer (`owner`), the
@@ -110,8 +111,11 @@ Two nodes may dial each other at once. The hellos settle it before any frame:
 
 1. A dial's hello counts from the moment it is sent. Before that, a dial that finds a link
    already established gives up quietly: its connection is aborted and released.
-2. An acceptor refuses a hello for a lane it holds undrained, unless the held link is of
-   another boot that the boot check refuses now (below).
+2. An acceptor refuses a hello for a lane whose link counts, unless the held link is of another
+   boot that the boot check refuses now (below). A held Bulk link with the RPC lane is waited
+   for first, within the hello's deadline: a rotating peer's Drain may still be on its way on it
+   (rpc-lane.md, D3). A link that no longer counts never refuses: the frames its replacement
+   reads wait for its end (host-transport.md, A lane's links).
 3. When its own dial's hello is out, the dial of the lower node wins: the higher node accepts
    the lower one's dial, and the lower node refuses the higher one's. Both ends reach the same
    answer from the same two facts.

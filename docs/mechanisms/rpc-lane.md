@@ -190,45 +190,171 @@ within `fetch_deadline`.
 | `remove_node`, `drain()` or `stop()` while it waits | `connection_aborted` at once |
 | `fetch_deadline` passes while it waits | `timed_out` |
 
-## Rotation
+## Rotation: make-before-break
 
 `HostTransport::reload(tls, Reload{.rotate = true, .drain_by, .applied})` moves every link made
-under an older context to the new one, break-before-make, with no call aborted inside
-`drain_by` (5 s by default; Xapiand passes 30 s). On each loop, after `Links::reload` (which
-still aborts the links whose peer no longer verifies) and a rise of `Links::rotation()`:
+under an older context to the new one with no call aborted inside `drain_by` (5 s by default;
+Xapiand passes 30 s), and no call placed during the rotation waits on the old link. For each peer
+the rotating host drains the old Bulk link's call table and dials its replacement at once; calls
+placed from then on go to the replacement once its hellos complete, and the old link keeps the
+calls it started until they end or `drain_by`. Groups' frames stay on the old link until it ends,
+then move. Nothing on the wire changes: no hello field, no frame, no rule. The peer learns that a
+link is being replaced from the `Drain` it already receives. On each loop, after `Links::reload`
+(which still aborts the links whose peer no longer verifies) and a rise of `Links::rotation()`,
+`rotate` moves each link whose `Link::rotation` is below the loop's:
 
-| Link | What moves it | What waits meanwhile |
+| Link | What moves it | New calls meanwhile |
 |---|---|---|
-| Bulk, its lane up | `start_drain` with the rotation's `drain_by`; feed closes the connection gracefully once the lane is drained, and the peer answers close_notify once its queue is out | calls placed at either end go to `pending` (the lane is `draining()`); the old link keeps its slot, so no redial starts; groups' frames that feed had not put stay in the lane's `active` |
-| Control, or Bulk without the lane | a graceful close: its queued frames, then close_notify | frames sent while it closes stay queued |
-| A link whose handshake began before the rotation (`Link::rotation` below the loop's) | the same, once it is established; a moved Bulk link hands no pending call to its lane | as above |
-| A Bulk lane already draining (lane_idle) | its own drain and deadline | |
+| Bulk, its lane up | `start_drain` with the rotation's `drain_by` (`rotating`); the table stops counting at once, and the lane dials its replacement | wait in `pending` for the replacement's hellos, then go on it; the old link's started calls go on |
+| Bulk, its lane already drained (lane_idle, or the peer's Drain) | its own drain and deadline | as above |
+| Control, or Bulk without the lane | a graceful close: its queued frames, then close_notify; the redial at its end (D5) | (no calls) frames queue |
+| A link whose handshake began before the rotation | the same, once it is established; a moved Bulk link hands no pending call to its table | as above |
 
-When the old link ends, `ended` closes its lane, which holds no call, and pumps a redial for
-what waits; the new link's `open_rpc` hands it the pending calls, and the lane's rings are rebuilt
-with the credit reset. What feed put on the old connection arrives whole and in order before
-close_notify. At `drain_by` the connection aborts: the calls still on it end
-`connection_aborted`, counted `rotate_aborted`. `rotated` counts the links moved. Drain itself
-ends this end's unsent calls and the peer's calls above the Drain's id `not_processed`, safe to
-retry (D4). `applied` runs on loop 0 after the last loop ran the reload. A reload without
-`rotate` moves nothing.
+### Decisions
 
-Two rules keep break-before-make. The end that closed first may still be reading the peer's
-frames when the peer, done, redials: `Links::wins` refuses a hello while the slot's draining
-link has not read its peer's stream to close_notify (`Connection::read_out`), so no frame sent on
-the old link arrives after its replacement and is refused as stale. The refused dialer redials
-after `redial`, so a transfer never waits for its own timeout. What a Bulk dial that made no link
-redials for (`waiting`):
+**D1. The peer learns from the Drain; the wire stays.** The rotating end cannot switch alone: the
+peer's tie-break keeps a held, undrained link of the lane (host-connection.md, rule 2), so it
+refuses a second Bulk connection from the same node. The rotation already sends the old table's
+`Drain`, which tells the peer that this link takes no new call either way. That is the signal.
+Lost: a hello flag "replaces a link" (a hello change, the owner's), any second hello taking the
+slot (wrong for two crossed dials, where the held link is the peer's current one too), and "the
+peer's certificate changed" (a rotation whose leaf stays, a trust-only bundle change, sends none).
+
+**D2. A drained link stops counting at both ends.** A Bulk link stops counting at an end once
+either end drained its call table: when this end sends `Drain` (`start_drain`: a rotation,
+lane_idle or `drain()`), or when it reads the peer's. `Links::supersede` moves it out of the
+lane's slot: `find` no longer returns it, the tie-break ignores it, and its connection runs until
+it ends. The table moves from the peer's current one to its retired ones, where its started calls
+go on. New calls go to the lane's current table, the newest link's that counts; with none, they
+wait in `pending`, and the lane dials while calls, a hold or groups' frames wait (the dial rules
+below). A closing link (Control, or Bulk without the lane) stops counting at its close, as
+before.
+
+**D3. The acceptor waits for the Drain.** The replacement's hello travels a new connection and
+can overtake the `Drain`, which waits behind what the old connection has queued: up to its queue
+(4 frames) plus the kernel's socket buffers of a stream. So an acceptor holding a counting Bulk
+link with the lane (`Link::rpc` nonzero), not lapsed, does not refuse a hello for that lane at
+once: it waits, within the hello's deadline (`handshake`, 5 s), until that link stops counting or
+ends, and then runs the tie-break. Lost: refusing at once (the dialer's next try is `redial`,
+200 ms, later, added to every call placed in the window: A1 fails), and the peer answering the
+Drain with its own (its `Drain` names the highest Call it read, and the rotating end's Calls
+queued before the Drain may still be behind it, since `next()` sends small frames first: they
+would end `not_processed`). Two crossed dials, the only other hello that meets such a held link,
+keep the same answer, refused, later: the lost connection lingers up to 5 s and carries nothing.
+
+**D4. Groups' frames switch links at the old link's end, at each end.** A lane's group link is its
+oldest live link: every group's frames go on it and are read from it, as today. A link
+established while the group link lives (a replacement) carries calls only; a group's frame read
+on it waits, under the receive bound (host-transport.md), and is delivered once every older link
+of the lane has ended, after all of their frames. When the group link ends, the next link becomes
+it: a new generation, the rings rebuilt, credit reset, groups opened again (as a new connection
+does today), and the frames that waited are delivered in order. Why it holds: a sender moves its
+groups only when its old link ended, after the peer's close_notify, so every frame it sent on the
+old link precedes, on that link, what the receiver reads before the old link ends there. This
+one rule replaces `Links::wins`' read-out refusal (a hello refused until the draining link read
+the peer's close_notify), for both lanes. Lost: moving groups to the replacement at its hellos
+(their frames in flight on the old link would be refused as stale, and credit, opens and the
+stale-batch rule are per connection: A3's mutant), and new groups on the replacement (both ends
+must agree which link a group's frames ride, and nothing on the wire says when a group started).
+
+**D5. Control stays close-then-redial.** Control carries no call, so its close takes one queue-out
+and one round trip, bounded by the groups' queues; the redial follows its end, and the peer's
+dial is no longer refused while the closer reads out (D4). A make-before-break Control link would
+need the peer to learn of the replacement, and Control has no `Drain`: that would be a wire change
+(Q2).
+
+**D6. A rotation during a replacement retires the replacement too.** A lane holds one retired link
+per rotation still inside its `drain_by`, plus the current one; the group link passes through them
+oldest first (D4). Lost: serializing the second rotation behind the first's old link (the link it
+moves would take new calls under the older context past the first's `drain_by`, beyond the
+stale-link bound cert-ca-replace waits for).
+
+**D7. A call racing the Drain still ends `not_processed`.** A call the peer had queued on the old
+link before it read the `Drain`, and that arrives after it, is discarded unanswered and ends
+`not_processed` there, safe to retry (lane D4, unchanged; `peer-calls`). Xapiand resends such a
+call (`never_ran`, cluster/write_route.cc:192-198). Q1 asks whether the transport should re-place
+it on the replacement itself.
+
+### Lifecycle
+
+One Bulk link with the lane, at one end. "Counts": `Links::find` returns it and new calls may go
+on it. Its table is the peer's `current` while it counts and one of its `retired` after.
+
+| State \ event | this end drains (rotate, lane_idle, `drain()`) | the peer's Drain read | its table drained (no live call here) | the lane's group link ends | the link ends (both close_notify) | `drain_by` passes | it fails or dies |
+|---|---|---|---|---|---|---|---|
+| up (counts) | `Drain` sent; `drains`, `rotated` (a rotation); supersede; table retired; dial if anything waits | supersede; table retired; dial if anything waits | - | it becomes the group link if it is the next (D4) | - | - | its calls end `connection_aborted`; `pending` redials |
+| drained (retired, not counting) | (already) | (already) | close gracefully (feed, as today); `retired` | it becomes the group link if next | its table closes (it holds no call); the next link becomes the group link if it was | abort; its live calls `connection_aborted`, `rotate_aborted` (a rotation's) | as up; the next link becomes the group link if it was |
+| closing (close_notify sent) | - | - | - | - | as above | as above | as above |
+
+And the lane's links, at one end:
+
+| Lane \ event | rotate | a replacement's hellos complete | the group link ends | a newer link's group frame read |
+|---|---|---|---|---|
+| one link, up | drain it; dial | (refused, or waits for D3) | no link: today's redial rules | - |
+| group link drained, no replacement | (its own deadline) | the replacement is `current`: `pending` goes on it; its group frames wait | no link: redial if anything waits | - |
+| group link drained, replacement current | drain the replacement too (D6); dial | a third link is `current` | the replacement becomes the group link: new generation, rings rebuilt, its waiting frames delivered, `feed` | waits for every older link's end |
+
+A lookup: `call` takes the `current` table, or `pending` with none; `sendable`, `write`,
+`consume`, `total` and `stop` act on the table the call is on, current or retired; `linked` and
+`wire` answer for the group link.
+
+### Failure rows
+
+| Case | What happens |
+|---|---|
+| The replacement's dial fails (refused, unreachable, the peer does not verify the new chain) | as a failed Bulk dial today: calls wait in `pending` and redial every `redial` to their deadlines; the old link's started calls are untouched. A drained table cannot take calls again (lane rule 10), so there is no fallback to the old link |
+| The replacement's hello reaches the peer before the `Drain` | the peer's acceptor waits for the Drain (D3), then takes it; past 5 s it refuses and the dialer redials |
+| The peer rotates at the same moment | both drain the old link; each supersedes it, so each acceptor ignores it, and the crossed dials settle by the tie-break (rule 3): one replacement. A replacement whose accept began before the acceptor's own rotation moves at once and is replaced again |
+| `drain_by` passes | the old link aborts: its started calls end `connection_aborted`, counted `rotate_aborted`; the next link becomes the group link and its waiting frames are delivered; the peer sees the link fail |
+| A group's first frame lands during the switch | it goes on the group link, the old one, while that lives; once the old link closes it waits in the lane's queue and goes on the next. No group's frames are ever on two links at once |
+| The old link fails during the switch | as any failed link: its calls end `connection_aborted`, a fetch is asked again; the replacement becomes the group link |
+| The replacement ends before the old link | its calls end as any link's; the group frames that waited on it are lost with it (Raft resends, as for any ended link); the lane dials again if anything waits |
+| The peer runs a build without this rule | it refuses the replacement while it holds the old link undrained at its end, so the dialer's lost dial redials every `redial` while calls wait, and the replacement comes up once the old link ends: break-before-make, as before |
+| `remove_node` or `stop()` during the switch | every link of the node aborts, current and retired; their calls end as today |
+
+What a dial that made no link redials for (`waiting`), unchanged:
 
 | Dial ended | Calls or a hold wait | Only groups' frames wait |
 |---|---|---|
 | `failed` (no connection: refused, unreachable, handshake failed) | redial after `redial`, to the calls' deadlines | no redial; the next send or link end dials |
-| `lost` (the hellos made no link: the peer refused, or its dial won) | redial after `redial` | redial after `redial` while within `dead_after` plus `redial` of the first lost dial in a row, the longest a peer's old link takes to read out or die |
+| `lost` (the hellos made no link: the peer refused, or its dial won) | redial after `redial` | redial after `redial` while within `dead_after` plus `redial` of the first lost dial in a row |
 | `up`, or the lane takes a link | | the lost run ends |
 
-`remove_node` drops the node's queued Bulk frames, each counted `dropped`. Control carries Raft messages, which
-Raft resends; its end reports the node gone on each group loop, and the group's heartbeats over
-the redial keep its leader, so no term changes.
+`remove_node` drops the node's queued Bulk frames, each counted `dropped`. Control carries Raft
+messages, which Raft resends; its end reports the node gone on each group loop, and the group's
+heartbeats over the redial keep its leader, so no term changes.
+
+### Checks
+
+Each in `rotate_test`, one ctest entry per case; each mutant a commit on the head
+(`rpc_mutants.py`), whose plain case must print a FAILED line:
+
+| Criterion | Case | What it shows | Mutant |
+|---|---|---|---|
+| A1 | `held-caller`, `held-server` | a 64 MiB stream, written in rounds, held across a rotation at host 1 (its caller) or host 2 (its server); short echoes from both hosts every 5 ms before and through the drain: the in-drain p99 within twice the p99 before plus the host's lag, every one `ok` (a `not_processed` race of D7 is asked once more and counted) | `queue-behind-drain` (new calls wait for the old link's end) |
+| A2 | `held-caller`, `held-server`, `drain-by` | the stream lands byte-equal, `rotate_aborted` 0, the old link closes gracefully; one call held past a 300 ms `drain_by` ends `connection_aborted`, `rotate_aborted` 1 | `close-old-at-new` (the old link closes once the replacement is up) |
+| A3 | `groups` | numbered frames of four groups, control and data, on Bulk and Control, both ways, through a rotation at either end with a call holding the old link, and with the closer's reads of the old link held so the peer's frames on the replacement arrive first: each arrives once, in order per group, lane and kind; `refused` and `overrun` 0. `groups_test rotate-sender` and `rotate-receiver` keep every term | `groups-follow-new` (groups move at the replacement's hellos) |
+
+### Open questions
+
+- **Q1. Re-place a Drain-raced call?** The transport could keep each inline request until its call
+  is accepted and place it again on the replacement, so D7's race ends `ok`. Options: (a) leave it
+  `not_processed`, the caller's retry; (b) re-place inline calls (a copy of each request up to
+  64 KiB while it is in flight). Recommendation: (a): the window is one trip of the old link,
+  Xapiand already resends, and (b) costs a copy per call for a rare race.
+- **Q2. Control make-before-break?** It needs a peer signal Control lacks (D5). Options: (a) keep
+  close-then-redial; (b) a wire signal (the owner's). Recommendation: (a): the measured stall
+  (cert-ca-replace D14) is Bulk's; Control's switch costs a round trip and a handshake.
+
+### First steps
+
+1. `Links`: `supersede`, the retired links per slot (aborted by `remove`, checked by `reload`),
+   D3's wait in `adopt`, and `wins` without the read-out rule; `links_test` cases for each.
+2. `HostTransport`: tables per link (`current` and `retired`, each call naming its table), the
+   group link and its later links with the frames that wait (D4), feed per link, `drain_by` per
+   table; the existing rotate, rpc_host, groups and graceful cases pass.
+3. `rotate_test` A1-A3 cases and their mutants; `calls`' C2 inverts (the calls placed during the
+   drain end before the held call).
 
 ## Evidence
 

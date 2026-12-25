@@ -169,8 +169,9 @@ loop keeps, per connection (node and lane), the generation it last saw and the g
 it; a batch of a newer generation empties that set, and a batch of an older generation is
 stale: its frames are refused and its opens change nothing. Every connection of a node and lane
 lives on one loop, which posts its batches in order, and a host's connection drains only at the
-peer's `close_notify`, after which it reads nothing; so a stale batch would take a lane that
-drains while its replacement reads, which the transport never starts. Each direction opens on its own. A sender opens the group again
+peer's `close_notify`, after which it reads nothing; a replacement reads while the old link
+still runs, but its groups' frames wait until the old link ends (A lane's links, below), so no
+stale batch reaches a group loop. Each direction opens on its own. A sender opens the group again
 after a `closed`, on a new connection, and after the host stores it again (a new epoch, say),
 so a group stored late, or stored again on both ends, opens at the next frame.
 
@@ -261,6 +262,33 @@ a node of default limits sends, is the header and an append of `rpc_bytes` with 
 and `data_queue` four (8,421,908 B), so a group keeps two full appends in flight and four queued.
 Sized in payload, the old 4 MiB and 8 MiB held one and three (two frames passed the window by
 50 B). `groups_test budgets` checks it as values.
+
+## A lane's links: the group link and its replacements
+
+A lane (a peer node and Control or Bulk) has one link that counts at a time, but during a
+rotation more than one runs (rpc-lane.md, Rotation: make-before-break). On the connection's loop
+the lane keeps its **group link**, the oldest live link, and its **later links**, oldest first:
+
+- Groups' frames go on the group link and are read from it, as with one link: the rings, credit,
+  opens, what the lane owes and the receive bound are the group link's.
+- A later link carries the RPC lane's frames only, fed on its own. A group's frame (message, open,
+  credit or closed) read on it waits there in order, counted against the receive bound as if it
+  had arrived (`window` of data and `arriving` control frames per group, the same refusals past
+  them), and is not posted.
+- When the group link ends, the oldest later link becomes the group link: a new generation, the
+  rings rebuilt from what is queued, credit and opens reset, as a new connection does; then the
+  frames that waited on it go through the receive path in order, and `feed` runs.
+
+Why it is ordered: a sender moves its groups to the next link only when its old link ended, after
+both close_notify, and a receiver posts what the next link read only after its old link ended
+there, after reading every frame the sender put on it. So a group's frames reach its loop in the
+order they were sent, across the switch, and its batches never interleave two connections. A later
+link that ends first takes its waiting frames with it, as any ended link's frames go; Raft resends.
+
+A Control link that closes gracefully with a later link up is no node gone: a link is up, so no
+`confirm` deadline starts. `consensus_transport_rotate_test groups` checks the order across a
+rotation at either end, with the closer's reads of the old link held so the peer's frames on the
+replacement arrive first (control: `groups-follow-new`).
 
 ## Node gone: one detector per node pair
 

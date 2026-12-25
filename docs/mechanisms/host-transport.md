@@ -272,12 +272,14 @@ the lane keeps its **group link**, the oldest live link, and its **later links**
 - Groups' frames go on the group link and are read from it, as with one link: the rings, credit,
   opens, what the lane owes and the receive bound are the group link's.
 - A later link carries the RPC lane's frames only, fed on its own. A group's frame (message, open,
-  credit or closed) read on it waits there in order, counted against the receive bound as if it
-  had arrived (`window` of data and `arriving` control frames per group, the same refusals past
-  them), and is not posted.
+  credit or closed) read on it waits there in order, under that link's own receive bound (`window`
+  of data and `arriving` control frames per group, the same refusals past them), and is not
+  posted. Each link's bound is its own, since the peer's credit for it is per connection: a group
+  may have a full window arriving on each.
 - When the group link ends, the oldest later link becomes the group link: a new generation, the
   rings rebuilt from what is queued, credit and opens reset, as a new connection does; then the
-  frames that waited on it go through the receive path in order, and `feed` runs.
+  frames that waited on it go through the receive path in order, counted once there against the
+  reset bound, and `feed` runs.
 
 Why it is ordered: a sender moves its groups to the next link only when its old link ended, after
 both close_notify, and a receiver posts what the next link read only after its old link ended
@@ -286,9 +288,10 @@ order they were sent, across the switch, and its batches never interleave two co
 link that ends first takes its waiting frames with it, as any ended link's frames go; Raft resends.
 
 A Control link that closes gracefully with a later link up is no node gone: a link is up, so no
-`confirm` deadline starts. `consensus_transport_rotate_test groups` checks the order across a
-rotation at either end, with the closer's reads of the old link held so the peer's frames on the
-replacement arrive first (control: `groups-follow-new`).
+`confirm` deadline starts. `consensus_transport_rotate_test groups-sender` and `groups-receiver`
+check the order across a rotation at either end, and `groups_test rotate-held` with the
+receiver's reads of the old link held so the frames on the replacement arrive first (control:
+`groups-follow-new`).
 
 ## Node gone: one detector per node pair
 

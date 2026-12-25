@@ -62,6 +62,7 @@ struct Link {
 	std::uint32_t rpc = 0;   // the RPC lane's negotiated version, 0 when off (T1)
 	std::uint32_t wire = 0;  // the host transport's negotiated version (hello.md, "Versions")
 	std::uint64_t rotation = 0;  // the rotating reloads its Links had run when its handshake began
+	std::uint64_t established = 0;  // when it was made, in Links::order()
 };
 
 class Links {
@@ -71,6 +72,7 @@ class Links {
 	// Where a connection began authenticating: the pins epoch and the rotation.
 	struct Since {
 		std::uint64_t epoch = 0, rotation = 0;
+		std::uint64_t began = 0;  // when its connection began, in order()
 	};
 
 	Links(asio::any_io_executor executor, task::scheduler_ref loop, std::shared_ptr<asio::ssl::context> tls,
@@ -145,9 +147,8 @@ class Links {
 		}
 		for (auto lane : {LinkLane::Control, LinkLane::Bulk})
 			if (const auto it = slots_.find({peer, lane}); it != slots_.end())
-				for (const auto *link : {it->second.link.get(), it->second.offered.get()})
-					if (link)
-						link->connection->abort();
+				for (const auto *link : links_of(it->second))
+					link->connection->abort();
 	}
 	// Takes `tls` for new connections (HostTransport::reload, after NodePins::reload) and aborts
 	// every link, established or offered, whose peer's chain no longer verifies. A rotating reload
@@ -156,8 +157,8 @@ class Links {
 		tls_ = std::move(tls);
 		rotations_ += rotate;
 		for (auto &[key, slot] : slots_)
-			for (const auto *link : {slot.link.get(), slot.offered.get()})
-				if (link && !pins_.verifies(link->connection->native_handle())) {
+			for (const auto *link : links_of(slot))
+				if (!pins_.verifies(link->connection->native_handle())) {
 					++stats_.unverified;
 					link->connection->abort();
 				}
@@ -294,7 +295,7 @@ class Links {
 			}
 		}
 		auto connection = std::make_shared<Connection>(loop_, std::move(socket), tls_, false, options_.connection);
-		const Since since{pins_.epoch(), rotations_};
+		const Since since{pins_.epoch(), rotations_, order()};
 		live(connection, since);
 		admit(source, connection.get(), [connection] { connection->abort(); });
 		kronuz::consensus::NodeId peer = 0;
@@ -374,6 +375,10 @@ class Links {
 			std::shared_ptr<Link> lapsed;
 			if (!reason && (lapsed = co_await lapsed_boot(peer, remote)))
 				reason = co_await options_.check_boot(remote, loop_);  // again: the last call names the boot that links
+			if (!reason)
+				co_await await_superseded(peer, remote.lane, lapsed.get(), *connection);
+			if (stopping_)
+				throw std::runtime_error("links: stopping");
 			if (!current(*link))
 				throw std::runtime_error("links: the peer was removed");
 			link->local.reason = reason;
@@ -428,6 +433,15 @@ class Links {
 		if (auto *link = find(peer, lane))
 			link->connection->close();
 	}
+	// The lane's link stops counting while it runs on (an end drained its RPC lane): find() skips
+	// it, the tie-break ignores it, and a hello waiting on it goes on (rpc-lane.md, D2 and D3).
+	void supersede(const Link &link) {
+		const auto it = slots_.find({link.peer, link.lane});
+		if (it == slots_.end() || it->second.link.get() != &link)
+			return;
+		it->second.superseded.push_back(std::move(it->second.link));
+		it->second.changed.wake_all();
+	}
 	// Stops accepting and dialing, abandons lookups, and aborts every connection; the loop
 	// then runs until drained().
 	void stop() noexcept {
@@ -448,6 +462,8 @@ class Links {
 		}
 		for (auto &race : races_)
 			race->stop();
+		for (auto &[key, slot] : slots_)
+			slot.changed.wake_all();
 		for (auto &connection : live_)
 			connection->abort();
 	}
@@ -470,7 +486,19 @@ class Links {
 		bool dialing = false;
 		std::shared_ptr<Link> offered;  // this host's dial whose hello is out: it counts in the tie-break
 		std::shared_ptr<Link> link;
+		std::vector<std::shared_ptr<Link>> superseded;  // links that no longer count, running until they end
+		wait_list changed;  // a hello waiting for `link` to stop counting (D3)
 	};
+	// Every link the slot holds, established, superseded or offered.
+	static std::vector<const Link *> links_of(const Slot &slot) {
+		std::vector<const Link *> all;
+		for (const auto *link : {slot.link.get(), slot.offered.get()})
+			if (link)
+				all.push_back(link);
+		for (const auto &link : slot.superseded)
+			all.push_back(link.get());
+		return all;
+	}
 	// One TCP connect race (RFC 8305): each attempt's completion wakes the loop's wait.
 	struct Race {
 		std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets;
@@ -501,17 +529,15 @@ class Links {
 		return {pins_.local(), lane, false, cluster_, fresh_connection_identity(), options_.rpc_min, options_.rpc_max,
 				options_.wire_min, options_.wire_max, options_.limits, options_.boot, options_.directory, 0};
 	}
-	// The tie-break (T6) for an incoming hello from `peer`: an undrained link of the lane wins, and
-	// so does a draining one until the peer's stream on it is read out, so no frame the peer sent
-	// there arrives after its replacement (rpc-lane.md, Rotation); else, when this host's own dial
-	// already offered its hello, the dial of the lower node wins. `lapsed`, a held or offered link
-	// whose boot check refuses now, never wins.
+	// The tie-break (T6) for an incoming hello from `peer`: a link of the lane that counts wins;
+	// one that closes or was superseded never does, and what its replacement reads waits for its
+	// end (host-transport.md, A lane's links); else, when this host's own dial already offered its
+	// hello, the dial of the lower node wins. `lapsed`, a held or offered link whose boot check
+	// refuses now, never wins.
 	bool wins(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed) const {
 		if (const auto *held = find(peer, lane))
 			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
-		if (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())
-			return false;
 		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
 		return !offered || offered == lapsed || peer < pins_.local();
 	}
@@ -542,13 +568,38 @@ class Links {
 		link->rpc = negotiate_rpc(link->local, link->remote);
 		link->wire = negotiate_wire(link->local, link->remote);
 		link->rotation = since_.at(link->connection.get()).rotation;
-		slots_[{link->peer, link->lane}].link = link;
+		auto &slot = slots_[{link->peer, link->lane}];
+		if (slot.link)  // a closing link runs on until it ends, as a superseded one
+			slot.superseded.push_back(std::move(slot.link));
+		link->established = order();
+		slot.link = link;
 		return true;
 	}
 	void release(const Link &link) {
 		auto &slot = slots_[{link.peer, link.lane}];
 		if (slot.link && slot.link.get() == &link)
 			slot.link = nullptr;
+		std::erase_if(slot.superseded, [&](const auto &l) { return l.get() == &link; });
+		slot.changed.wake_all();
+	}
+	// D3: a held Bulk link with the RPC lane, made before `incoming` began, that would refuse
+	// `peer`'s hello is waited for, within the hello's deadline, until it stops counting or ends: a
+	// rotating peer's Drain may still be on its way on it, behind what that connection queued. A
+	// crossed dial began before the link it meets was made, and is refused at once.
+	task::task<void> await_superseded(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed, const Connection &incoming) {
+		const auto until = loop_.now() + std::uint64_t(std::chrono::nanoseconds(options_.connection.handshake).count());
+		const auto began = since_.at(&incoming).began;
+		for (;;) {
+			const auto *held = find(peer, lane);
+			const auto now = loop_.now();
+			if (stopping_ || !held || held == lapsed || held->lane != LinkLane::Bulk || !held->rpc || held->established > began ||
+				now >= until)
+				co_return;
+			late_deadline wait(loop_, std::chrono::nanoseconds(until - now));
+			wait.join(slots_[{peer, lane}].changed);
+			if (co_await wait.wait() == late_deadline::outcome::expired)
+				co_return;
+		}
 	}
 	// Runs a reserved link once both hellos are through: frames may flow from here.
 	void start(std::shared_ptr<Link> link) {
@@ -570,6 +621,8 @@ class Links {
 	}
 	void live(const std::shared_ptr<Connection> &connection, Since since) {
 		live_.push_back(connection);
+		if (!since.began)  // a moved connection keeps its accept's
+			since.began = order();
 		since_[connection.get()] = since;
 	}
 	void forget(const std::shared_ptr<Connection> &connection) {
@@ -744,6 +797,8 @@ class Links {
 	LinkStats stats_;
 	std::size_t tasks_ = 0;
 	std::uint64_t rotations_ = 0;
+	// Connection starts and links made, in order across loops (Since::began, Link::established).
+	static std::uint64_t order() noexcept { return std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()); }
 	std::atomic<std::size_t> incoming_{0};  // accepts moving here from another loop's Links
 	bool stopping_ = false;
 };

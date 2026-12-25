@@ -339,6 +339,16 @@ struct CallOptions {
 	std::size_t window = 4 << 20;
 	std::optional<std::uint64_t> total; // the request's length (unknown_total when unknown); none: inline only
 };
+// This end's call handed back whole, never processed by the peer, for the transport to place
+// again (rpc-lane.md, D7): its Call unqueued when a drain started, or a Call the peer's Drain did
+// not cover, whose inline request the table kept. Its `done` has not run.
+struct Requeued {
+	Handle handle;
+	MethodId method;
+	CallOptions options;
+	std::string request;
+	Events events;
+};
 // A frame ready for the socket; its charge returns when the write completes.
 struct Outgoing {
 	std::string bytes;
@@ -470,6 +480,11 @@ class Lane {
 	bool drained() const noexcept { return drain_sent_ && calls_.empty(); }
 	// Either end sent Drain: the lane starts no more calls.
 	bool draining() const noexcept { return drain_sent_ || peer_drained_; }
+	bool drain_sent() const noexcept { return drain_sent_; }
+	bool peer_drained() const noexcept { return peer_drained_; }
+	// With a requeue, a drain at either end hands back this end's calls the peer never processed
+	// instead of ending them not_processed (Requeued); none: they end not_processed.
+	void on_requeue(std::function<void(Requeued)> requeue) { requeue_ = std::move(requeue); }
 	// The connection failed: every call ends, every byte returns.
 	void close() {
 		if (depth_) {
@@ -574,6 +589,7 @@ class Lane {
 		}
 		const Handle h = at->second;
 		auto &c = calls_.at(h);
+		c.retained.reset();  // the peer took the call: it is never handed back
 		switch (f.kind) {
 		case Kind::body: {
 			auto &in = c.in;
@@ -648,6 +664,9 @@ class Lane {
 		std::size_t reserved = 0; // the connection's room its outgoing wait holds
 		bool roomless = false;    // waits for room on the connection
 		std::uint64_t small = 0;  // its last small frame's sequence number (unsent while > small_taken_)
+		// A caller's inline request, kept from its Call until the peer's first frame for it, or a
+		// Drain that covers it: a Drain that does not hands the call back (Requeued).
+		std::optional<std::string> retained;
 	};
 	// A queued frame; a refusal answers a Call the table never took; `slot`: an ended served
 	// call's serving slot, which returns when next() takes it.
@@ -770,6 +789,8 @@ class Lane {
 		}
 		c.out.end = p.end;
 		c.out.queued += p.bytes.size();
+		if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())
+			c.retained = std::move(p.bytes);  // inline: what a Drain that does not cover it hands back
 		ready_();
 		if (c.serving && p.end)
 			finish(h, {Outcome::ok}); // the response is queued; an unread request is discarded
@@ -854,17 +875,37 @@ class Lane {
 		if (id > last_id_ || (id && (id & 1) != (own_ & 1)))
 			throw ProtocolError("rpc: rule 10: Drain id");
 		peer_drained_ = true;
+		for (auto &[h, c] : calls_)
+			if (!c.serving && c.called && c.id <= id)
+				c.retained.reset();  // started at the peer: it ends on this lane
 		not_processed(id);
 	}
-	// Own calls above `above`, and those not yet queued, never started at the peer.
+	// Own calls above `above`, and those not yet queued, never started at the peer: handed back
+	// when the table can (requeue, the request whole), else ended not_processed.
 	void not_processed(std::uint64_t above) {
 		std::vector<Handle> stopped;
 		for (auto &[h, c] : calls_)
 			if (!c.serving && (!c.called || c.id > above))
 				stopped.push_back(h);
 		for (auto h : stopped)
-			if (calls_.count(h))
-				finish(h, {Outcome::not_processed});
+			if (auto it = calls_.find(h); it != calls_.end()) {
+				auto &c = it->second;
+				if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))
+					hand_back(h);
+				else
+					finish(h, {Outcome::not_processed});
+			}
+	}
+	// The call leaves the table unended, its request and events handed to requeue.
+	void hand_back(Handle h) {
+		auto it = calls_.find(h);
+		auto &c = it->second;
+		// No callback of the call has run (no peer frame for it), so its events move out whole.
+		Requeued r{h, c.method, {.deadline = c.deadline, .window = c.in.window, .total = c.out.total},
+				   c.called ? std::move(*c.retained) : std::move(c.out.pending.front().bytes), std::move(*c.events)};
+		c.events = std::make_shared<Events>();  // finish runs no done
+		finish(h, {Outcome::not_processed});
+		requeue_(std::move(r));
 	}
 	// A small frame answers or tells the peer, so it never waits: it takes rpc_outgoing_bytes at
 	// once. Each is bounded (N1, F1): a served call that ends keeps its slot until its last small
@@ -913,7 +954,7 @@ class Lane {
 		} else if (c.serving) {
 			--serving_;
 		}
-		if (c.events->done) {
+		if (c.events && c.events->done) {
 			try {
 				c.events->done(status);
 			} catch (...) {
@@ -929,6 +970,7 @@ class Lane {
 	Accept accept_;
 	Post post_;
 	std::function<void()> ready_;
+	std::function<void(Requeued)> requeue_;
 	std::function<Clock::time_point()> now_;
 	Handle handles_ = 0;
 	std::size_t serving_ = 0, slots_ = 0; // served calls live or ending; ended ones whose last small frame is unsent

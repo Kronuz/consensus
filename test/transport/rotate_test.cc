@@ -1,14 +1,25 @@
 // A rotating reload (HostTransport::reload with Reload::rotate; docs/mechanisms/rpc-lane.md,
 // Rotation) over loopback with the TLS fixture, every loop on its own thread:
-//   calls      C1, C2, C6: a call held across a rotate at host 1 is answered ok, byte-equal; a call
-//              placed during the drain at each end waits and is answered ok on the next link, after
-//              the held call; one placed after the drain also ok; no call ends connection_aborted,
-//              rotate_aborted 0, Links unverified 0, and each end established Bulk twice (controls:
-//              rotate-early-redial, rotate-by-retire)
-//   peer-calls C3: host 2's calls that host 1 had not started when it sent Drain end not_processed
-//              at host 2, by count: host 2's ok equal host 1's served, ok + not_processed all of them
-//   drain-by   C7: a call outliving the rotation's drain_by ends connection_aborted with
-//              rotate_aborted 1, at drain_by (control: rotate-drain-by-ignored)
+//   calls      C1, C2, C6: a call held across a rotate at host 1 is answered ok on the old link,
+//              byte-equal; a call placed during the drain at each end is answered ok on the next
+//              link while the held call still holds the old one; one placed after also ok; no call
+//              ends connection_aborted, rotate_aborted 0, Links unverified 0, and each end
+//              established Bulk twice (controls: queue-behind-drain, close-old-at-new)
+//   peer-calls C3 (F2): host 2's calls that crossed host 1's Drain are placed again on the next
+//              link: all 16 ok, served once each, none not_processed, and host 2 requeued some
+//              (control: raced-requeued)
+//   held-caller, held-server  A1, A2: a 64 MiB streamed echo held open across a rotation at its
+//              caller or its server; 1 KiB echoes every 5 ms from each host to the other: every one
+//              ok, none not_processed or timed_out at either host, the p99 of those placed from
+//              the rotation to the stream's end within twice the p99 before it; the stream ends ok
+//              on the old link, byte-equal, rotate_aborted 0 (controls: queue-behind-drain,
+//              close-old-at-new)
+//   groups-sender, groups-receiver  A3: one group's numbered Bulk data frames from host 1 to
+//              host 2, sent across a rotation at the sender or the receiver while a held call
+//              keeps the old link up, arrive each once and in order, none dropped or refused
+//              (control: groups-follow-new)
+//   drain-by   C7, A2: a call and a stream outliving the rotation's drain_by end
+//              connection_aborted with rotate_aborted 2, at drain_by (control: rotate-drain-by-ignored)
 //   handshake  C4: a Bulk dial held after its TLS handshake across a rotate becomes a link that
 //              moves at once: the call waiting for it is answered ok on the next link, 0 aborts
 //              (control: rotate-stale-kept)
@@ -27,6 +38,7 @@
 //              delays it (control: applied-early)
 //   consensus_transport_rotate_test <fixture dir> case
 #include "rpc_hosts.h"
+#include <algorithm>
 #include <csignal>
 #include <cstring>
 #include <set>
@@ -142,6 +154,7 @@ std::uint64_t links_unverified(Host &h) {
 		sum += h.loops[k]->at([&] { return h.transport->link_stats(k).unverified; });
 	return sum;
 }
+std::uint64_t links_total(const Host &h, std::uint64_t LinkStats::*counter);
 // A rotating reload of `h` with its own certificate; waits for `applied`.
 bool rotate(Host &h, std::chrono::milliseconds by = 10s) {
 	auto applied = std::make_shared<std::atomic<int>>(0);
@@ -184,13 +197,12 @@ void calls() {
 	auto during_one = start_call(one, 2, echo, 4096);
 	check(c, until([&] { return two.lane(&LaneStats::frames_in) > frames_in; }, 5s), "host 1's Drain reaches host 2");
 	auto during_two = start_call(two, 1, echo, 4096);
-	std::this_thread::sleep_for(200ms);
-	check(c, !during_one->done && !during_two->done && !h->done, "the calls placed during the drain wait behind the held call");
+	check(c, until([&] { return during_one->done && during_two->done; }, 5s) && !h->done,
+		  "C2: the calls placed during the drain, at each end, end while the held call still holds the old link");
+	check(c, answered(*during_one, 4096) && answered(*during_two, 4096), "C2: they are answered ok, on the next link");
 	p.at_two.release(two, 1);
-	check(c, until([&] { return h->done && during_one->done && during_two->done; }, 10s), "every call ends");
-	check(c, answered(*h, 64 << 10), "C1: the held call is answered ok, its body byte-equal");
-	check(c, answered(*during_one, 4096) && answered(*during_two, 4096), "C2: the calls placed during the drain, at each end, are answered ok");
-	check(c, h->finished <= during_one->finished && h->finished <= during_two->finished, "C2: only after the held call's answer");
+	check(c, until([&] { return h->done.load(); }, 10s), "the held call ends");
+	check(c, answered(*h, 64 << 10), "C1: the held call is answered ok on the old link, its body byte-equal");
 	auto after = start_call(one, 2, echo, 4096);
 	check(c, until([&] { return after->done.load(); }, 10s) && answered(*after, 4096), "C2: a call placed after the drain is answered ok");
 	const auto k1 = one.transport->bulk_loop_of_node(2), k2 = two.transport->bulk_loop_of_node(1);
@@ -236,30 +248,11 @@ void peer_calls() {
 	const auto served = p.at_one.served.load();
 	std::printf("peer-calls: of %d calls, %llu ok (host 1 served %llu), %llu not_processed, %llu other\n", K, (unsigned long long)answered_ok,
 				(unsigned long long)served, (unsigned long long)refused, (unsigned long long)other);
-	check(c, other == 0 && answered_ok == served && answered_ok + refused == K, "C3: host 1's unstarted calls end not_processed at host 2, by count");
-	check(c, refused > 0, "C3: some call was unstarted at the Drain");
+	const auto requeued = two.lane(&LaneStats::requeued);
+	std::printf("peer-calls: host 2 requeued %llu\n", (unsigned long long)requeued);
+	check(c, answered_ok == K && served == K && refused == 0 && other == 0, "C3: every call ends ok, served once, none not_processed");
+	check(c, requeued > 0, "C3: some call crossed the Drain and was placed again");
 	check(c, two.ended(rpc::Outcome::connection_aborted) == 0 && one.ended(rpc::Outcome::connection_aborted) == 0, "no call ends connection_aborted");
-	one.stop();
-	two.stop();
-}
-
-void drain_by() {
-	const char *c = "drain-by";
-	Pair p;
-	p.start();
-	auto &one = p.one, &two = p.two;
-	auto h = start_call(one, 2, held, 1024, 20s);
-	check(c, until([&] { return p.at_two.held_count() == 1; }, 5s), "a call is held");
-	const auto at = steady::now();
-	check(c, rotate(one, 300ms), "host 1 rotates with drain_by 300 ms");
-	check(c, until([&] { return h->done.load(); }, 10s), "the held call ends");
-	const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(h->finished - at).count();
-	std::printf("drain-by: the held call ended %lld ms after the rotate with outcome %d; rotate_aborted %llu\n", (long long)took,
-				int(h->status.outcome), (unsigned long long)one.total(&HostTransportStats::rotate_aborted));
-	check(c, h->status.outcome == rpc::Outcome::connection_aborted && took >= 250 && took < 2000, "C7: it ends connection_aborted at drain_by");
-	check(c, one.total(&HostTransportStats::rotate_aborted) == 1, "C7: rotate_aborted 1");
-	auto after = start_call(one, 2, echo, 1024);
-	check(c, until([&] { return after->done.load(); }, 10s) && answered(*after, 1024), "the next call is answered ok on a new link");
 	one.stop();
 	two.stop();
 }
@@ -389,7 +382,248 @@ void stream(const char *c, int rotating, bool paced = false) {
 		  "the old link closed gracefully: no link failed or dead");
 	auto after = start_call(one, 2, echo, 4096);
 	check(c, until([&] { return after->done.load(); }, 10s) && answered(*after, 4096), "a call after it is answered ok on the next link");
-	check(c, p.bulk_links(one, 2) == 2 && p.bulk_links(two, 1) == 2, "the old link closed and each end established the next");
+	const auto l1 = p.bulk_links(one, 2), l2 = p.bulk_links(two, 1);
+	std::printf("%s: Bulk links host 1 %llu, host 2 %llu\n", c, (unsigned long long)l1, (unsigned long long)l2);
+	// Both rotating: a replacement made before the later end's rotation moves too, once.
+	const std::uint64_t most = rotating == 3 ? 3 : 2;
+	check(c, l1 == l2 && l1 >= 2 && l1 <= most, "the old link closed and each end established the next");
+	one.stop();
+	two.stop();
+}
+
+void drain_by() {
+	const char *c = "drain-by";
+	Pair p;
+	std::shared_ptr<Stream> served;
+	install_stream(*p.two.transport, served);
+	p.start();
+	auto &one = p.one, &two = p.two;
+	auto h = start_call(one, 2, held, 1024, 20s);
+	check(c, until([&] { return p.at_two.held_count() == 1; }, 5s), "a call is held");
+	auto s = std::make_shared<Stream>();  // a streamed request held at 1 MiB, never written further
+	one.at(2, [&] {
+		auto &t = *one.transport;
+		s->total = 64 << 20;
+		s->limit = 1 << 20;
+		s->sent = 1024;
+		*s->call = t.call(2, streamed, {.deadline = rpc::Clock::now() + 20s, .total = s->total}, bytes_at(0, 1024), Stream::events(t, s));
+		s->pump(t);
+		return 0;
+	});
+	check(c, until([&] { return two.at(1, [&] { return served ? served->received.load() : 0; }) == 1 << 20; }, 10s), "a stream is held");
+	const auto at = steady::now();
+	check(c, rotate(one, 300ms), "host 1 rotates with drain_by 300 ms");
+	check(c, until([&] { return h->done && s->done; }, 10s), "the held call and the stream end");
+	const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(h->finished - at).count();
+	const auto took_stream = std::chrono::duration_cast<std::chrono::milliseconds>(s->finished - at).count();
+	std::printf("drain-by: the held call ended %lld ms after the rotate with outcome %d, the stream %lld ms with %d; rotate_aborted %llu\n",
+				(long long)took, int(h->status.outcome), (long long)took_stream, int(s->status.outcome),
+				(unsigned long long)one.total(&HostTransportStats::rotate_aborted));
+	check(c, h->status.outcome == rpc::Outcome::connection_aborted && took >= 250 && took < 2000, "C7: the call ends connection_aborted at drain_by");
+	check(c, s->status.outcome == rpc::Outcome::connection_aborted && took_stream >= 250 && took_stream < 2000,
+		  "A2: the stream ends connection_aborted at drain_by");
+	check(c, one.total(&HostTransportStats::rotate_aborted) == 2, "C7: rotate_aborted 2");
+	auto after = start_call(one, 2, echo, 1024);
+	check(c, until([&] { return after->done.load(); }, 10s) && answered(*after, 1024), "the next call is answered ok on a new link");
+	one.stop();
+	two.stop();
+}
+
+// Echoes of 1 KiB every 5 ms from `from` to `to` until stopped, each with its placing time.
+struct Probes {
+	struct Probe {
+		steady::time_point placed;
+		std::shared_ptr<Seen> seen;
+	};
+	std::vector<Probe> probes;
+	std::atomic<bool> stop{false};
+	std::thread thread;
+	void start(Host &from, NodeId to) {
+		thread = std::thread([this, &from, to] {
+			while (!stop) {
+				const auto placed = steady::now();
+				probes.push_back({placed, start_call(from, to, echo, 1024, 5s)});
+				std::this_thread::sleep_until(placed + 5ms);
+			}
+		});
+	}
+	void join() {
+		stop = true;
+		if (thread.joinable())
+			thread.join();
+	}
+};
+// The p99 in microseconds of the probes placed in [from, to).
+double p99_us(const std::vector<const Probes *> &all, steady::time_point from, steady::time_point to, std::size_t &n) {
+	std::vector<double> us;
+	for (auto *p : all)
+		for (auto &probe : p->probes)
+			if (probe.placed >= from && probe.placed < to)
+				us.push_back(std::chrono::duration<double, std::micro>(probe.seen->finished - probe.placed).count());
+	n = us.size();
+	if (us.empty())
+		return 0;
+	std::sort(us.begin(), us.end());
+	return us[std::min(us.size() - 1, std::size_t(double(us.size()) * 0.99))];
+}
+// A1, A2: a 64 MiB streamed echo from host 1 held open across a rotation at `rotating` (1: its
+// caller, 2: its server), with echoes from each host to the other every 5 ms throughout.
+void held_stream(const char *c, NodeId rotating) {
+	constexpr std::uint64_t total = 64 << 20, held_at = 2 << 20;
+	constexpr auto by = 30s;
+	Pair p;
+	std::shared_ptr<Stream> served;
+	install_stream(*p.two.transport, served);
+	p.start();
+	auto &one = p.one, &two = p.two;
+	auto first = start_call(one, 2, echo, 1000);
+	auto back = start_call(two, 1, echo, 1000);
+	check(c, until([&] { return first->done && back->done; }, 10s) && answered(*first, 1000) && answered(*back, 1000), "first echoes link Bulk");
+	const auto streaming = [&](std::uint64_t limit) {
+		auto s = std::make_shared<Stream>();
+		one.at(2, [&] {
+			auto &t = *one.transport;
+			s->total = total;
+			s->limit = limit;
+			s->sent = 1024;
+			*s->call = t.call(2, streamed, {.deadline = rpc::Clock::now() + 60s, .total = total}, bytes_at(0, 1024), Stream::events(t, s));
+			s->pump(t);
+			return 0;
+		});
+		return s;
+	};
+	const auto read_to = [&] { return two.at(1, [&] { return served ? served->received.load() : 0; }); };
+	// Outside the rotation: a second idle, then a 64 MiB streamed echo at full speed.
+	Probes from_one, from_two;
+	from_one.start(one, 2);
+	from_two.start(two, 1);
+	std::this_thread::sleep_for(1s);
+	auto outside = streaming(total);
+	check(c, until([&] { return outside->done.load(); }, by) && outside->status.outcome == rpc::Outcome::ok, "a 64 MiB stream outside the rotation ends ok");
+	const auto outside_at = steady::now();
+	// Across it: one held at 2 MiB, the rotation, a second idle, then the rest at full speed.
+	auto s = streaming(held_at);
+	check(c, until([&] { return read_to() == held_at; }, 10s), "host 2 reads the next stream's first 2 MiB; it is held there");
+	const auto rotated_at = steady::now();
+	check(c, rotate(rotating == 1 ? one : two, by), rotating == 1 ? "host 1, the stream's caller, rotates" : "host 2, the stream's server, rotates");
+	std::this_thread::sleep_for(1s);
+	one.at(2, [&] {
+		s->limit = total;
+		s->pump(*one.transport);
+		return 0;
+	});
+	const bool ended = until([&] { return s->done.load(); }, by);
+	const auto ended_at = steady::now();
+	std::this_thread::sleep_for(200ms);
+	from_one.join();
+	from_two.join();
+	const std::vector<const Probes *> all{&from_one, &from_two};
+	const bool probes_done = until([&] {
+		for (auto *p : all)
+			for (auto &probe : p->probes)
+				if (!probe.seen->done)
+					return false;
+		return true;
+	}, 10s);
+	std::size_t failed = 0, placed = 0;
+	for (auto *p : all)
+		for (auto &probe : p->probes)
+			failed += !answered(*probe.seen, 1024), ++placed;
+	std::size_t n_before = 0, n_during = 0;
+	const auto before = p99_us(all, steady::time_point{}, outside_at, n_before), during = p99_us(all, rotated_at, ended_at, n_during);
+	const auto mismatched = s->mismatched + two.at(1, [&] { return served->mismatched.load(); });
+	std::printf("%s: %zu echoes, %zu not ok; p99 %.0f us outside the rotation (%zu), %.0f us from it to the stream's end (%zu); "
+				"not_processed %llu %llu, timed_out %llu %llu, requeued %llu %llu\n",
+				c, placed, failed, before, n_before, during, n_during, (unsigned long long)one.ended(rpc::Outcome::not_processed),
+				(unsigned long long)two.ended(rpc::Outcome::not_processed), (unsigned long long)one.ended(rpc::Outcome::timed_out),
+				(unsigned long long)two.ended(rpc::Outcome::timed_out), (unsigned long long)one.lane(&LaneStats::requeued),
+				(unsigned long long)two.lane(&LaneStats::requeued));
+	std::printf("%s: the stream ended %d: request %llu, answer %llu of %llu, mismatched %llu; rotate_aborted %llu %llu\n", c,
+				ended ? int(s->status.outcome) : -1, (unsigned long long)read_to(), (unsigned long long)s->received.load(),
+				(unsigned long long)total, (unsigned long long)mismatched, (unsigned long long)one.total(&HostTransportStats::rotate_aborted),
+				(unsigned long long)two.total(&HostTransportStats::rotate_aborted));
+	check(c, probes_done && failed == 0 && n_during > 100, "A1: every echo, before and during the drain, at each end, is answered ok");
+	check(c, one.ended(rpc::Outcome::not_processed) == 0 && two.ended(rpc::Outcome::not_processed) == 0 &&
+				 one.ended(rpc::Outcome::timed_out) == 0 && two.ended(rpc::Outcome::timed_out) == 0,
+		  "A1: none ends not_processed or timed_out, at either host");
+	check(c, during <= 2 * before, "A1: the p99 during the drain is within twice the p99 outside it");
+	check(c, ended && s->ends == 1 && s->status.outcome == rpc::Outcome::ok && !s->failed && read_to() == total && s->received == total && !mismatched,
+		  "A2: the held stream ends ok on the old link, byte-equal both ways");
+	check(c, one.total(&HostTransportStats::rotate_aborted) == 0 && two.total(&HostTransportStats::rotate_aborted) == 0 &&
+				 one.ended(rpc::Outcome::connection_aborted) == 0 && two.ended(rpc::Outcome::connection_aborted) == 0,
+		  "A2: rotate_aborted 0, connection_aborted 0");
+	check(c, until([&] { return p.bulk_links(one, 2) == 2 && p.bulk_links(two, 1) == 2; }, 5s), "each end established Bulk twice");
+	one.stop();
+	two.stop();
+}
+
+// A3: one group's Bulk data frames from host 1 to host 2, numbered, at most two in flight, across a
+// rotation at `rotating` while a held call keeps the old link up, then after its release.
+void groups(const char *c, NodeId rotating) {
+	constexpr std::uint32_t frames = 600;
+	Pair p;
+	auto &one = p.one, &two = p.two;
+	const GroupId g = groups_on(one.groups, 0, 1)[0];
+	one.stores({g});
+	two.stores({g});
+	std::mutex mutex;
+	std::vector<std::uint32_t> seen;
+	std::atomic<std::uint32_t> delivered{0};
+	for (std::uint32_t k = 0; k != two.groups; ++k)
+		two.transport->on_deliver(k, [&](const Received &r) {
+			if (r.route.group == g && is_transfer(r) && r.payload.size() >= 12) {
+				std::uint32_t n;
+				std::memcpy(&n, r.payload.data() + 8, 4);
+				std::lock_guard lock(mutex);
+				seen.push_back(n);
+				++delivered;
+			}
+			return true;
+		});
+	p.start();
+	auto first = start_call(one, 2, echo, 1000);
+	check(c, until([&] { return first->done.load(); }, 10s) && answered(*first, 1000), "a first echo links Bulk");
+	const auto at = one.transport->loop_of_group(g);
+	const auto send = [&](std::uint32_t n) {
+		std::string frame = "RFTXFR01" + std::string(4, '\0') + std::string(16 << 10, char(n));
+		std::memcpy(frame.data() + 8, &n, 4);
+		one.loops[at]->at([&] {
+			send_transfer(*one.transport, at, g, 1, 2, 2, frame);
+			return 0;
+		});
+	};
+	std::shared_ptr<Seen> h;
+	bool paced = true;
+	for (std::uint32_t n = 0; n != frames && paced; ++n) {
+		paced = until([&] { return delivered + 2 > n; }, 10s);
+		send(n);
+		if (n == frames / 3) {
+			h = start_call(one, 2, held, 1024);
+			check(c, until([&] { return p.at_two.held_count() == 1; }, 5s), "a call holds the old link");
+			check(c, rotate(rotating == 1 ? one : two), rotating == 1 ? "host 1, the sender, rotates" : "host 2, the receiver, rotates");
+			auto during = start_call(one, 2, echo, 1000);
+			check(c, until([&] { return during->done.load(); }, 5s) && answered(*during, 1000) && !h->done, "a call goes on the next link meanwhile");
+		}
+		if (n == 2 * frames / 3)
+			p.at_two.release(two, 1);
+	}
+	check(c, paced && until([&] { return delivered == frames; }, 10s), "every frame arrives");
+	check(c, h && until([&] { return h->done.load(); }, 5s) && answered(*h, 1024), "the held call ends ok on the old link");
+	bool ordered = true;
+	{
+		std::lock_guard lock(mutex);
+		for (std::uint32_t i = 0; i != seen.size(); ++i)
+			ordered &= seen[i] == i;
+		ordered &= seen.size() == frames;
+	}
+	const auto dropped = one.total(&HostTransportStats::dropped), refused = two.total(&HostTransportStats::refused),
+			   malformed = two.total(&HostTransportStats::malformed);
+	std::printf("%s: %u of %u frames delivered; dropped %llu at host 1, refused %llu malformed %llu at host 2; Bulk links %llu %llu\n", c,
+				delivered.load(), frames, (unsigned long long)dropped, (unsigned long long)refused, (unsigned long long)malformed,
+				(unsigned long long)p.bulk_links(one, 2), (unsigned long long)p.bulk_links(two, 1));
+	check(c, ordered, "A3: each frame arrives once, in order");
+	check(c, dropped == 0 && refused == 0 && malformed == 0, "A3: none dropped or refused");
+	check(c, p.bulk_links(one, 2) == 2 && p.bulk_links(two, 1) == 2, "both links were up at once, then the next carried the group");
 	one.stop();
 	two.stop();
 }
@@ -591,7 +825,7 @@ void applied() {
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|peer-calls|drain-by|handshake|control|applied|redial|stream-caller|stream-server|stream-both\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|peer-calls|drain-by|held-caller|held-server|groups-sender|groups-receiver|handshake|control|applied|redial|stream-*\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -614,6 +848,14 @@ int main(int argc, char **argv) {
 		applied();
 	else if (which == "redial")
 		redial();
+	else if (which == "held-caller")
+		held_stream("held-caller", 1);
+	else if (which == "held-server")
+		held_stream("held-server", 2);
+	else if (which == "groups-sender")
+		groups("groups-sender", 1);
+	else if (which == "groups-receiver")
+		groups("groups-receiver", 2);
 	else if (which == "stream-caller")
 		stream("stream-caller", 1);
 	else if (which == "stream-server")

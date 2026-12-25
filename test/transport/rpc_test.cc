@@ -463,6 +463,71 @@ void drain_ignored() {
 	drain(net);
 }
 
+// Mutant `uncalled-requeued` (rpc-lane.md, D7): with a requeue, a drain hands back this end's
+// calls whose Call is not yet queued, request byte-equal and done not run, while they wait for
+// `calling` credit, for `outgoing` bytes, or for room in the queue; calls already queued go on.
+void uncalled_requeued() {
+	const auto drained = [](Net &net, Peer &first, Peer &waiting, const std::string &request) {
+		std::vector<Requeued> back;
+		net.a->lane.on_requeue([&](Requeued r) { back.push_back(std::move(r)); });
+		net.a->lane.drain();
+		CHECK(back.size() == 1 && back[0].request == request && back[0].method == 7 && back[0].handle == waiting.h);
+		CHECK(!waiting.completions && !net.a->lane.sendable(waiting.h));
+		net.flow();
+		CHECK(first.ok() && !waiting.completions && net.a->lane.drained() && net.zero());
+	};
+	{ // `calling`: the first call's window holds the whole pool
+		Net net(1 << 20);
+		auto &first = net.call("ping", 4, 1 << 20);
+		auto &waiting = net.call("wait", 4, 64 << 10);
+		CHECK(net.a->calling.used() == 1 << 20 && net.a->lane.small_ready());
+		drained(net, first, waiting, "wait");
+	}
+	{ // `outgoing`: the first Call, a full chunk inline, holds every byte of it
+		Net net(frame_bytes);
+		auto &first = net.call(pattern(chunk_bytes, 'x'), chunk_bytes, 4096);
+		auto &waiting = net.call("wait", 4, 4096);
+		CHECK(net.a->outgoing.used() == frame_bytes && net.a->lane.queued() == frame_bytes);
+		drained(net, first, waiting, "wait");
+	}
+	{ // room: four full Calls fill queue_bytes
+		Net net(64 << 20, {.window = 128 << 10, .queue_bytes = 4 * frame_bytes});
+		std::vector<Peer *> full;
+		for (char c : {'w', 'x', 'y', 'z'})
+			full.push_back(&net.call(pattern(chunk_bytes, c), chunk_bytes));
+		auto &waiting = net.call("wait", 4);
+		CHECK(net.a->lane.queued() == 4 * frame_bytes);
+		drained(net, *full[0], waiting, "wait");
+		for (auto *p : full)
+			CHECK(p->ok());
+	}
+}
+// Mutant `raced-requeued` (rpc-lane.md, D7): a Call that crossed the peer's Drain, inline, is
+// handed back whole once the Drain proves it unprocessed; a streamed one ends not_processed, and a
+// call the Drain covers goes on.
+void raced_requeued() {
+	Net net;
+	std::vector<Requeued> back;
+	net.a->lane.on_requeue([&](Requeued r) { back.push_back(std::move(r)); });
+	auto &covered = net.open();
+	net.flow();
+	auto &raced = net.call("race", 4);
+	auto &streamed = net.call(pattern(1000, 's'), 4);
+	std::vector<std::string> crossing;
+	CHECK(queued(net.a->lane, crossing).size() == 2);  // both Calls on the wire, unread
+	net.b->lane.drain();
+	net.ba();
+	CHECK(back.size() == 1 && back[0].request == "race" && back[0].handle == raced.h && !raced.completions);
+	CHECK(back[0].options.total == 4u);
+	CHECK(streamed.status.outcome == Outcome::not_processed && streamed.completions == 1);
+	for (auto &bytes : crossing)
+		net.b->lane.receive(bytes);  // discarded unanswered: the Drain told the peer
+	CHECK(net.b->lane.live() == 1 && !covered.completions);
+	net.a->lane.send(covered.h, "", true);
+	net.flow();
+	CHECK(covered.ok() && !raced.completions && net.b->lane.drained() && !net.a->lane.live() && net.zero());
+}
+
 // Mutant `no-release-on-close`: a failed connection ends every call and returns every byte.
 void no_release_on_close() {
 	Net net;
@@ -952,6 +1017,8 @@ int main(int argc, char **argv) {
 		{"unread-queue", unread_queue},
 		{"unread-small", unread_small},
 		{"queue-cap", queue_cap},
+		{"uncalled-requeued", uncalled_requeued},
+		{"raced-requeued", raced_requeued},
 	};
 	int ran = 0;
 	for (auto &[name, run] : cases)

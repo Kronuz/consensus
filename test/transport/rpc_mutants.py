@@ -35,7 +35,7 @@ MUTANTS = {
     "split-release": [("\t\tconst std::size_t held = in.pool->renew(in.held, wanted);",
                        "\t\tin.pool->release(in.held);\n\t\tconst std::size_t held = in.pool->renew(0, wanted);")],
     # the caller keeps calling after a Drain
-    "drain-ignored": [("\t\tpeer_drained_ = true;\n\t\tnot_processed(id);", "\t\t(void)id;")],
+    "drain-ignored": [("\t\tpeer_drained_ = true;\n", ""), ("\t\tnot_processed(id);\n\t}", "\t}")],
     # ids allocated when a call is made, not when its Call is queued
     "id-at-call": [("\t\t\tc.called = true;\n\t\t\tallocate(c, h);", "\t\t\tc.called = true;"),
                    ("\t\tc.method = method;\n", "\t\tc.method = method;\n\t\tallocate(c, h);\n")],
@@ -71,7 +71,7 @@ MUTANTS = {
     "hello-limits-ignored": [(HOST, "here.report(route.group, {route.source, limits});",
                               "here.report(route.group, {route.source, kronuz::consensus::Limits{}});")],
     # rpc_host_test stop-drain: a fetch whose deadline passed after its Call left ends io_error
-    "fetch-deadline-io-error": [(HOST, "\t\t\t\tif (status.code == std::uint32_t(rpc::Code::deadline_exceeded))\n\t\t\t\t\treturn later(std::make_error_code(errc::timed_out), std::nullopt);\n", "")],
+    "fetch-deadline-io-error": [(HOST, "\t\t\tif (status.code == std::uint32_t(rpc::Code::deadline_exceeded))\n\t\t\t\treturn fetched(k, state, std::make_error_code(errc::timed_out), std::nullopt);\n", "")],
     # rpc_host_test fetch-stall: Bulk on the node's group loop, beside its Control link and groups
     "bulk-on-group-loops": [(HOST, "\t\treturn groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);",
                              "\t\treturn loop_of_node(node);")],
@@ -79,23 +79,15 @@ MUTANTS = {
     "accept-by-node": [(HOST, "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };",
                         "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane) { return loops_[loop_of_node(node)].links.get(); };")],
     # rpc_host_test bulk-loops readmitted: remove_node leaves the call table on the aborted Bulk link until it ends
-    "remove-table-late": [(HOST, "\t\t\t\tclose_rpc(it->second);  // now, so a call posted before the aborted link ends dials anew\n", "")],
+    "remove-table-late": [(HOST, "\t\t\t\tclose_tables(it->second);  // now, so a call posted before the aborted links end dials anew\n", "")],
     # rpc_host_test bulk-loops remove-node: remove_node leaves the bulk loop's route, Bulk link and calls
     "remove-control-only": [(HOST, "\t\t\tthere.links->unroute(node);\n", "")],
-    # rotate_test calls (C2, N13): make-before-break, the slot freed at Drain and a redial at once;
-    # the new link's open closes the draining lane, so the held call ends connection_aborted
-    "rotate-early-redial": [(HOST, "\t\t\t\treturn start_drain(k, link.peer, here.rotate_by, true);",
-                             "\t\t\t\tstart_drain(k, link.peer, here.rotate_by, true);\n\t\t\t\there.lanes[{link.peer, LinkLane::Bulk}].link = nullptr;\n\t\t\t\treturn pump(k, link.peer, LinkLane::Bulk);"),
-                            (LINKS, "|| slot.dialing || slot.offered || find(peer, lane))", "|| slot.dialing || slot.offered)"),
-                            (LINKS, "if (stopping_ || find(peer, lane) || slot.offered) {", "if (stopping_ || slot.offered) {"),
-                            (LINKS, "\t\tif (const auto *held = find(peer, lane))\n\t\t\treturn held == lapsed;\n\t\tconst auto it = slots_.find({peer, lane});\n\t\tif (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())\n\t\t\treturn false;",
-                             "\t\tconst auto it = slots_.find({peer, lane});")],
     # rotate_test calls (C6): Bulk rotates by a graceful close at once, as Control (Links::retire)
     "rotate-by-retire": [(HOST, "\t\tif (link.lane == LinkLane::Bulk)\n\t\t\tif (const auto it = here.rpc.find(link.peer);",
                           "\t\tif (false)\n\t\t\tif (const auto it = here.rpc.find(link.peer);")],
     # rotate_test drain-by (C7): the rotation's drain takes the idle drain's deadline
-    "rotate-drain-by-ignored": [(HOST, "return start_drain(k, link.peer, here.rotate_by, true);",
-                                 "return start_drain(k, link.peer, options_.rpc.drain_deadline, true);")],
+    "rotate-drain-by-ignored": [(HOST, "return start_drain(k, link.peer, link, here.rotate_by, true);",
+                                 "return start_drain(k, link.peer, link, options_.rpc.drain_deadline, true);")],
     # rotate_test handshake (C4): a link from a handshake begun before the rotate stays
     "rotate-stale-kept": [(HOST, "const bool moved = link.rotation < loops_[k].links->rotation();", "const bool moved = false;")],
     # rotate_test control (C5): Control links stay on the old context
@@ -107,14 +99,25 @@ MUTANTS = {
     # groups_test rotate-sender, rotate-receiver (C11): the drained close aborts, its queue lost
     "rotate-drained-abort": [(HOST, "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.close();",
                               "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.abort();")],
-    # groups_test rotate-held (N14): a draining link's slot takes a hello before its peer's stream is read out
-    "wins-while-reading": [(LINKS, "\t\tif (it != slots_.end() && it->second.link && !it->second.link->connection->read_out())\n\t\t\treturn false;\n", "")],
+    # rotate_test calls, held-caller, held-server (A1): new calls wait for the old link's end, as
+    # break-before-make: a drained link still counts, so no replacement is dialed while it runs
+    "queue-behind-drain": [(HOST, "\t\t\treturn it == loops_[k].rpc.end() || !it->second.is_retired(*link);", "\t\t\treturn true;")],
+    # rotate_test calls, held-caller, held-server (A2): the replacement's table closes the old link
+    "close-old-at-new": [(HOST, "\t\tpeer.current.link = &link;\n\t\tpeer.redial.reset();",
+                          "\t\tfor (auto &t : peer.retired)\n\t\t\tt.link->connection->abort();\n\t\tpeer.current.link = &link;\n\t\tpeer.redial.reset();")],
+    # rotate_test groups-sender, groups-receiver (A3): a group's frames move to the newest link at its hellos
+    "groups-follow-new": [(HOST, "\t\tif (lane.link) {\n\t\t\tlane.later.push_back({&link});", "\t\tif (false) {\n\t\t\tlane.later.push_back({&link});")],
+    # rpc uncalled-requeued (F1): a drain ends this end's unqueued calls not_processed
+    "uncalled-requeued": [("if (requeue_ && (c.called ? c.retained.has_value() : c.out.pending.size() == 1 && !c.out.queued))",
+                           "if (requeue_ && c.called && c.retained.has_value())")],
+    # rpc raced-requeued, rotate_test peer-calls (F2): a Call that crossed the peer's Drain ends not_processed
+    "raced-requeued": [("if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())", "if (false)")],
     # rotate_test redial (R4's bound): a failed dial re-arms the redial for queued frames
     "redial-after-failed": [(HOST, "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
     # rotate_test redial: lost dials re-arm for queued frames with no end
     "redial-unbounded": [(HOST, "\t\treturn here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);", "\t\treturn window != 0;")],
     # rotate_test redial: remove_node leaves the removed node's queued frames
-    "remove-keeps-frames": [(HOST, "\t\t\tif (auto it = there.lanes.find({node, LinkLane::Bulk}); it != there.lanes.end())\n\t\t\t\tdrop(there, it->second);\n", "")],
+    "remove-keeps-frames": [(HOST, "\t\t\t\tdrop(there, it->second);\n\t\t\t\tit->second.later.clear();  // aborted with the rest: none becomes the group link\n", "")],
     # rotate_test redial (R4): lost dials do not redial for queued frames
     "frames-not-waiting": [(HOST, "\t\tif (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)\n\t\t\treturn false;",
                             "\t\tif (true)\n\t\t\treturn false;")],

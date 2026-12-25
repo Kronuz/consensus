@@ -39,7 +39,7 @@
 //            node's term changes, the held call ok (control: rotate-drained-abort)
 //   rotate-held  N14: rotate-receiver with the old connection's reads held at the receiver from
 //            the rotate until the leader's redial hello is settled: refused 0 (control:
-//            wins-while-reading)
+//            groups-follow-new)
 // A timing case the host stalled (a 250 ms oversleep) runs again, at most twice. Each step prints
 // as it starts; a case still running after 100 s prints its step, which loops stopped turning
 // and every thread's stack, then exits 3.

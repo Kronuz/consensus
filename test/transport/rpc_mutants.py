@@ -107,6 +107,8 @@ MUTANTS = {
                           "\t\tfor (auto &t : peer.retired)\n\t\t\tt.link->connection->abort();\n\t\tpeer.current.link = &link;\n\t\tpeer.redial.reset();")],
     # rotate_test groups-sender, groups-receiver (A3): a group's frames move to the newest link at its hellos
     "groups-follow-new": [(HOST, "\t\tif (lane.link) {\n\t\t\tlane.later.push_back({&link});", "\t\tif (false) {\n\t\t\tlane.later.push_back({&link});")],
+    # rotate_test groups-window (F3): the group link's receive bound keeps the old link's window when the next takes over
+    "arriving-kept": [(HOST, "\t\tlane.arriving.clear();\n", "")],
     # rpc uncalled-requeued (F1): a drain ends this end's unqueued calls not_processed
     "uncalled-requeued": [("\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tunprocessed(h);",
                            "\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tcalls_.at(h).called ? unprocessed(h) : finish(h, {Outcome::not_processed});")],

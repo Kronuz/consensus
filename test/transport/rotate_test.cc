@@ -19,6 +19,9 @@
 //              host 2, sent across a rotation at the sender or the receiver while a held call
 //              keeps the old link up, arrive each once and in order, none dropped or refused
 //              (control: groups-follow-new)
+//   groups-window  F3, A3: one group's full data window waits at host 2's held group loop from
+//              the old link while host 1 rotates and sends a fresh window on the replacement:
+//              overrun 0, every frame once and in order (control: arriving-kept)
 //   drain-by   C7, A2: a call and a stream outliving the rotation's drain_by end
 //              connection_aborted with rotate_aborted 2, at drain_by (control: rotate-drain-by-ignored)
 //   handshake  C4: a Bulk dial held after its TLS handshake across a rotate becomes a link that
@@ -656,6 +659,85 @@ void groups(const char *c, NodeId rotating) {
 	two.stop();
 }
 
+// F3 (A3): one group's full data window waits at host 2 (its group loop held) from the old link
+// when host 1 rotates; the old link ends and host 1 sends a fresh window on the replacement: each
+// link keeps its own receive bound, so overrun 0, and every frame arrives once and in order once
+// the loop goes on (control: arriving-kept).
+void groups_window() {
+	const char *c = "groups-window";
+	constexpr std::size_t size = 16 << 10;
+	const auto window = HostTransportOptions{}.window;
+	const auto frames = std::uint32_t(2 * window / (size + 12) + 8);  // two windows, and some queued
+	Pair p;
+	auto &one = p.one, &two = p.two;
+	const GroupId g = groups_on(one.groups, 1, 1)[0];  // off loop 0, which accepts the replacement
+	one.stores({g});
+	two.stores({g});
+	std::mutex mutex;
+	std::vector<std::uint32_t> seen;
+	std::atomic<std::uint32_t> delivered{0};
+	for (std::uint32_t k = 0; k != two.groups; ++k)
+		two.transport->on_deliver(k, [&](const Received &r) {
+			if (r.route.group == g && is_transfer(r) && r.payload.size() >= 12) {
+				std::uint32_t n;
+				std::memcpy(&n, r.payload.data() + 8, 4);
+				std::lock_guard lock(mutex);
+				seen.push_back(n);
+				++delivered;
+			}
+			return true;
+		});
+	p.start();
+	auto first = start_call(one, 2, echo, 1000);
+	check(c, until([&] { return first->done.load(); }, 10s) && answered(*first, 1000), "a first echo links Bulk");
+	std::promise<void> go;
+	auto gate = go.get_future().share();
+	two.post(two.transport->loop_of_group(g), [gate] { gate.wait(); });
+	const auto at = one.transport->loop_of_group(g);
+	for (std::uint32_t n = 0; n != frames; ++n) {
+		std::string frame = "RFTXFR01" + std::string(4, '\0') + std::string(size, char(n));
+		std::memcpy(frame.data() + 8, &n, 4);
+		one.loops[at]->at([&] {
+			send_transfer(*one.transport, at, g, 1, 2, 2, frame);
+			return 0;
+		});
+	}
+	const auto received = [&] { return two.total(&HostTransportStats::received); };
+	const auto settled = [&](std::uint64_t floor) {
+		for (auto last = received(); until([&] { return received() >= floor; }, 5s);) {
+			std::this_thread::sleep_for(300ms);
+			if (received() == last)
+				return last;
+			last = received();
+		}
+		return received();
+	};
+	const auto old_window = settled(window / (size + 64));
+	check(c, rotate(one), "host 1, the sender, rotates with a window unread at host 2's group loop");
+	const auto both = settled(old_window + window / (size + 64));
+	const auto overrun = two.total(&HostTransportStats::overrun);
+	std::printf("%s: window %llu; host 2 read %llu frames on the old link, %llu in all before its group loop went on; overrun %llu\n", c,
+				(unsigned long long)window, (unsigned long long)old_window, (unsigned long long)both, (unsigned long long)overrun);
+	check(c, both > old_window + window / (2 * size), "F3: a second window came on the replacement while the first waited");
+	check(c, overrun == 0, "F3: each link's bound holds its own window: overrun 0");
+	go.set_value();
+	check(c, until([&] { return delivered == frames; }, 20s), "every frame arrives");
+	bool ordered = true;
+	{
+		std::lock_guard lock(mutex);
+		for (std::uint32_t i = 0; i != seen.size(); ++i)
+			ordered &= seen[i] == i;
+		ordered &= seen.size() == frames;
+	}
+	const auto dropped = one.total(&HostTransportStats::dropped), refused = two.total(&HostTransportStats::refused),
+			   malformed = two.total(&HostTransportStats::malformed);
+	std::printf("%s: %u of %u frames delivered; dropped %llu at host 1, refused %llu malformed %llu at host 2\n", c, delivered.load(), frames,
+				(unsigned long long)dropped, (unsigned long long)refused, (unsigned long long)malformed);
+	check(c, ordered && dropped == 0 && refused == 0 && malformed == 0, "A3: each frame arrives once, in order, none dropped or refused");
+	one.stop();
+	two.stop();
+}
+
 std::atomic<bool> hold_armed{false}, hold_reached{false}, hold_released{false};
 std::optional<task::scheduler_ref> hold_loop;
 void handshake() {
@@ -853,7 +935,7 @@ void applied() {
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> calls|peer-calls|drain-by|held-caller|held-server|groups-sender|groups-receiver|handshake|control|applied|redial|stream-*\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> calls|peer-calls|drain-by|held-caller|held-server|groups-sender|groups-receiver|groups-window|handshake|control|applied|redial|stream-*\n", argv[0]);
 		return 2;
 	}
 #ifndef SO_NOSIGPIPE
@@ -884,6 +966,8 @@ int main(int argc, char **argv) {
 		groups("groups-sender", 1);
 	else if (which == "groups-receiver")
 		groups("groups-receiver", 2);
+	else if (which == "groups-window")
+		groups_window();
 	else if (which == "stream-caller")
 		stream("stream-caller", 1);
 	else if (which == "stream-server")

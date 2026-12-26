@@ -27,12 +27,15 @@
 #include "consensus/core.h"
 #include "consensus/storage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +45,8 @@ using namespace kronuz::consensus;
 namespace {
 
 constexpr Timing compact{20, 40, 100, 200, 60000};
+constexpr Timing resting{20, 40, 100, 200, 60000, true};  // compact, with quiescence
+constexpr auto never = std::numeric_limits<std::uint64_t>::max();
 int failures = 0;
 void check(bool value, std::string_view what) {
 	if (!value) { ++failures; std::printf("FAIL %.*s\n", int(what.size()), what.data()); }
@@ -58,6 +63,7 @@ struct Node {
 	FixedConfiguration fixed;
 	Limits limits;
 	RetainedStatePolicy retained;
+	Timing timing;
 	std::unique_ptr<Core> core;
 	std::vector<std::string> journal;
 	std::optional<RecoveredState> checkpoint;
@@ -71,11 +77,11 @@ struct Node {
 	bool crash_next_persist = false;
 	std::uint64_t now = 0;
 	Token nonce = 7;
-	Node(NodeId local, std::vector<NodeId> voters) : fixed(config(local, std::move(voters))) {
+	Node(NodeId local, std::vector<NodeId> voters, Timing timing = compact) : fixed(config(local, std::move(voters))), timing(timing) {
 		RecoveredState state; state.configuration = fixed;
 		if (fixed.voters.empty()) { state.membership = Membership{}; journal.push_back(encode_join(fixed)); }
 		else { journal.push_back(encode_initialization(fixed)); }
-		core = std::make_unique<Core>(fixed, std::move(state), limits, compact, Flow{}, retained);
+		core = std::make_unique<Core>(fixed, std::move(state), limits, timing, Flow{}, retained);
 	}
 	void step(Event event) { consume(core->step(std::move(event))); }
 	void consume(Actions actions) {
@@ -98,15 +104,15 @@ struct Node {
 			else if (auto f = std::get_if<Fenced>(&action)) { check(false, "fenced: " + f->reason); }
 		}
 	}
-	void start() { step(Tick{now, compact.election_min}); step(Start{nonce}); }
-	void tick(std::uint64_t dt = 10) { now += dt; step(Tick{now, compact.election_min}); }
+	void start() { step(Tick{now, timing.election_min}); step(Start{nonce}); }
+	void tick(std::uint64_t dt = 10) { now += dt; step(Tick{now, timing.election_min}); }
 	// A new process: a Core from the checkpoint and the records after it.
 	void restart() {
 		Recovery recovery(fixed);
 		std::size_t from = 0;
 		if (checkpoint) { recovery.restore(*checkpoint, covered); from = covered; }
 		for (std::size_t i = from; i < journal.size(); ++i) { recovery.replay(i + 1, journal[i]); }
-		core = std::make_unique<Core>(fixed, recovery.finish(journal.size()), limits, compact, Flow{}, retained);
+		core = std::make_unique<Core>(fixed, recovery.finish(journal.size()), limits, timing, Flow{}, retained);
 		outbox.clear(); ++nonce;
 	}
 	// A checkpoint at the applied index, as the Worker publishes one.
@@ -314,6 +320,163 @@ void learner_read() {
 	check(leader.core->noop_deferred() && !leader.persists_log_since(0), "the read leaves the NoOp deferred");
 }
 
+// Replicas on one clock that tick only at their deadlines (Core::next_deadline), as a host's
+// timer fires: `wakes` counts those ticks, `frames` the messages delivered, `dropped` those `drop` lost.
+struct Cluster {
+	Timing timing;
+	std::vector<std::unique_ptr<Node>> nodes;
+	std::uint64_t now = 0;
+	std::size_t wakes = 0, frames = 0, dropped = 0;
+	std::map<NodeId, std::size_t> woke;
+	std::function<bool(NodeId to)> drop;
+	Node& add(NodeId id, std::vector<NodeId> voters) {
+		nodes.push_back(std::make_unique<Node>(id, std::move(voters), timing)); nodes.back()->now = now;
+		return *nodes.back();
+	}
+	Node& node(NodeId id) {
+		for (auto& n : nodes) { if (n->fixed.local == id) { return *n; } }
+		throw std::out_of_range("no such node");
+	}
+	void step(Node& n, Event event) { n.now = now; n.step(Tick{now, timing.election_min}); n.step(std::move(event)); pump(); }
+	void pump() {
+		for (bool moved = true; moved;) {
+			moved = false;
+			for (auto& from : nodes) {
+				while (!from->outbox.empty()) {
+					auto [peer, message] = std::move(from->outbox.front()); from->outbox.pop_front(); moved = true;
+					if (drop && drop(peer)) { ++dropped; continue; }
+					auto& to = node(peer); ++frames;
+					to.now = now; to.step(Tick{now, timing.election_min}); to.step(Receive{from->fixed.local, std::move(message)});
+				}
+			}
+		}
+	}
+	void run(std::uint64_t window) {
+		const auto end = now + window;
+		for (std::size_t turns = 0;; ++turns) {
+			auto next = never;
+			for (auto& n : nodes) { next = std::min(next, n->core->next_deadline()); }
+			if (next > end) { break; }
+			if (turns == 10'000'000) { check(false, "the deadlines never pass the window"); break; }
+			now = std::max(now, next);
+			for (auto& n : nodes) {
+				if (n->core->next_deadline() > now) { continue; }
+				++wakes; ++woke[n->fixed.local]; n->now = now; n->step(Tick{now, timing.election_min});
+			}
+			pump();
+		}
+		now = end;
+	}
+	void reset() { wakes = frames = dropped = 0; woke.clear(); }
+	bool rest() { for (auto& n : nodes) { if (!n->core->resting() || n->core->next_deadline() != never) { return false; } } return true; }
+};
+
+// A lone voter 1 adds learner 2 (the NoOp at 1, the change at 2) and both settle; then a new
+// process of the voter elects itself lazy over the learner at commit 2, and the round settles.
+Cluster lazy_over_learner(Timing timing) {
+	Cluster c{timing};
+	auto& leader = c.add(1, {1}); auto& learner = c.add(2, {});
+	leader.start(); learner.start(); c.run(timing.election_max);
+	const auto next = with_learner(leader.core->membership(), 2);
+	c.step(leader, ChangeMembership{1, next}); c.step(leader, ChangeMembership{2, next});
+	c.run(10 * timing.election_max);
+	check(learner.core->committed() == 2 && learner.core->leader() == 1, "the learner follows, at the change's commit");
+	const Term before = leader.core->term();
+	leader.restart(); leader.batches.clear(); leader.now = c.now; leader.start(); c.pump();
+	c.run(10 * timing.election_max);
+	check(leader.core->role() == Role::Leader && leader.core->term() == before + 1 && leader.core->noop_deferred() && leader.core->committed() == 2,
+		"the new process leads the next term, lazy at commit 2");
+	check(learner.core->leader() == 1 && learner.core->term() == before + 1 && learner.core->committed() == 2, "the learner follows the new term at commit 2");
+	return c;
+}
+
+// N3: a lazy leader rests once its commit is its last index and every learner matched it, with
+// no write: over 100 election timeouts neither replica wakes or sends.
+void learner_rest() {
+	auto c = lazy_over_learner(resting);
+	auto& leader = c.node(1);
+	check(c.rest(), "the lazy leader and its learner rest, no timer armed");
+	c.reset();
+	c.run(100 * resting.election_max);
+	check(c.wakes == 0 && c.frames == 0, "learner_rest: " + std::to_string(c.wakes) + " wakes and " + std::to_string(c.frames) + " frames in 100 election timeouts at rest, none expected");
+	check(c.rest() && leader.core->noop_deferred() && !leader.persists_log_since(0), "still at rest and lazy: rest appends nothing");
+	std::printf("learner_rest: %zu wakes, %zu frames in 100 election timeouts\n", c.wakes, c.frames);
+}
+
+// A write leaves the learner behind: it wakes the lazy leader, which places the NoOp and the
+// command, keeps sending while the learner hears nothing, and rests again once it matched both.
+void learner_behind() {
+	auto c = lazy_over_learner(resting);
+	auto& leader = c.node(1); auto& learner = c.node(2);
+	check(c.rest(), "the group rests before the write");
+	c.drop = [](NodeId to) { return to == 2; };
+	c.step(leader, Propose{10, "a"});
+	check(leader.placed.contains(10) && leader.placed[10] == 4 && leader.core->committed() == 4 && !leader.core->noop_deferred(), "the write places at 4 behind the NoOp at 3, committed");
+	check(!leader.core->resting(), "the write wakes the leader");
+	c.reset();
+	c.run(10 * resting.election_max);
+	check(!leader.core->resting() && c.woke[1] > 0 && c.dropped > 0 && learner.core->committed() == 2,
+		"learner_behind: the leader stays awake over the lost learner: " + std::to_string(c.woke[1]) + " wakes, " + std::to_string(c.dropped) + " frames lost");
+	c.drop = nullptr;
+	c.run(10 * resting.election_max);
+	check(learner.core->last_index() == 4 && learner.core->committed() == 4, "the learner matches 4 and commits it");
+	check(c.rest(), "both rest again at 4");
+	c.reset();
+	c.run(100 * resting.election_max);
+	check(c.wakes == 0 && c.frames == 0, "learner_behind: " + std::to_string(c.wakes) + " wakes at rest after the write, none expected");
+}
+
+// A new learner wakes the lazy leader at rest: the change appends the NoOp first (NotReady), then
+// places; the leader replicates to both learners and rests once both matched. Frames are delivered
+// within the step, so a round can end, and the leader rest again, inside it.
+void new_learner() {
+	auto c = lazy_over_learner(resting);
+	auto& leader = c.node(1); auto& learner = c.node(2);
+	check(c.rest(), "the group rests before the change");
+	auto& third = c.add(3, {}); third.start();
+	const auto next = with_learner(leader.core->membership(), 3);
+	c.step(leader, ChangeMembership{20, next});
+	check(leader.rejected.contains(20) && leader.rejected[20] == RejectReason::NotReady && !leader.core->noop_deferred() && leader.core->committed() == 3,
+		"the change answers NotReady behind the NoOp at 3");
+	check(learner.core->last_index() == 3, "new_learner: the change wakes the leader: the NoOp reaches the learner");
+	c.step(leader, ChangeMembership{21, next});
+	check(leader.placed.contains(21) && leader.placed[21] == 4 && leader.core->membership() == next, "the change then places at 4");
+	c.run(10 * resting.election_max);
+	check(third.core->last_index() == 4 && third.core->committed() == 4 && third.core->leader() == 1, "the new learner matches 4 and commits it");
+	check(learner.core->last_index() == 4 && learner.core->committed() == 4, "the first learner matches 4 too");
+	check(c.rest(), "all three rest again at 4");
+	c.reset();
+	c.run(100 * resting.election_max);
+	check(c.wakes == 0 && c.frames == 0, "new_learner: " + std::to_string(c.wakes) + " wakes at rest after the change, none expected");
+}
+
+// The host's AppendNoOp wakes a lazy leader at rest: the NoOp reaches the learner, and both rest
+// again at its commit.
+void noop_at_rest() {
+	auto c = lazy_over_learner(resting);
+	auto& leader = c.node(1); auto& learner = c.node(2);
+	check(c.rest(), "the group rests before the request");
+	c.reset();
+	c.step(leader, AppendNoOp{30});
+	check(leader.placed.contains(30) && leader.placed[30] == 3 && leader.core->committed() == 3 && !leader.core->noop_deferred(), "the NoOp places at 3, committed");
+	check(c.frames > 0, "noop_at_rest: the request wakes the leader, which sends at once: " + std::to_string(c.frames) + " frames");
+	c.run(10 * resting.election_max);
+	check(learner.core->last_index() == 3 && learner.core->committed() == 3, "noop_at_rest: the learner matches the NoOp at 3 and commits it");
+	check(c.rest(), "both rest again at 3");
+}
+
+// A3 (a probe, no checks): a read-only group of a lazy lone voter and one learner at the default
+// Timing with quiescence, over one minute of the clock once settled.
+void idle_wakes() {
+	Timing timing; timing.quiesce = true;
+	auto c = lazy_over_learner(timing);
+	c.reset();
+	c.run(60'000);
+	std::printf("idle_wakes: per minute idle (heartbeat %llu ms): leader %zu wakes, learner %zu wakes, %zu frames; leader %s, learner %s\n",
+		(unsigned long long)timing.heartbeat, c.woke[1], c.woke[2], c.frames, c.node(1).core->resting() ? "at rest" : "awake",
+		c.node(2).core->resting() ? "at rest" : "awake");
+}
+
 // Row 9: a lazy leader's closed state reopens a new Core in its term, still lazy and serving
 // reads; a record claiming a leader with no entry of its term where condition (1) fails is stale.
 void reopen() {
@@ -434,7 +597,8 @@ const std::map<std::string, void (*)()> cases{
 	{"supersede", &supersede},
 	{"election", &election}, {"first_write", &first_write}, {"several_voters", &several_voters},
 	{"crash_commit_below_last", &crash_commit_below_last}, {"change_membership", &change_membership},
-	{"host_request", &host_request}, {"learner_read", &learner_read}, {"reopen", &reopen}, {"closed_hard", &closed_hard},
+	{"host_request", &host_request}, {"learner_read", &learner_read}, {"learner_rest", &learner_rest}, {"learner_behind", &learner_behind},
+	{"new_learner", &new_learner}, {"noop_at_rest", &noop_at_rest}, {"idle_wakes", &idle_wakes}, {"reopen", &reopen}, {"closed_hard", &closed_hard},
 	{"batch_one", &batch_one},
 };
 

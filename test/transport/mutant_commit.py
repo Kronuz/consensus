@@ -65,7 +65,7 @@ MUTANTS = {
     # consensus-quiescence A2: LeaderGone dropped for one group, and in Core
     "leader-gone-skips-one": ("include/consensus/driver_calls.h", "g.notices.emplace_back(LeaderGone{node}); mark_ready(g);",
                               "if (&g != groups_.begin()->second.get()) { g.notices.emplace_back(LeaderGone{node}); mark_ready(g); }"),
-    "node-gone-unreported": (T + "host_transport.h", "if (link.lane == LinkLane::Control && !loops_[k].stopping)", "if (false)"),
+    "node-gone-unreported": (T + "host_transport_links.h", "if (link.lane == LinkLane::Control && !loops_[k].stopping)", "if (false)"),
     "leader-gone-ignored": ("include/consensus/core_election.h", "\tfollower(0, output); leader_contact_ = 0;\n", "\t(void)output;\n"),
     # links.h (A4's tie-break, A1's lookup)
     "refuse-when-offered": (T + "links.h", "return !offered || offered == lapsed || peer < pins_.local();", "return !offered || offered == lapsed;"),
@@ -86,22 +86,22 @@ MUTANTS = {
     "dial-one-expression": (T + "links.h", "\t\tif (!connection)\n\t\t\tco_return false;\n\t\tco_return co_await offer(",
                             "\t\tco_return connection && co_await offer("),
     # host_transport.h, links.h (transport-groups A1, A2)
-    "bulk-ahead-of-control": (T + "host_transport.h", "\t\t\tif (lane.rings[control_ring].size) {",
-                              "\t\t\tif (lane.rings[control_ring].size && !lane.rings[data_ring].size) {"),
+    "bulk-ahead-of-control": (T + "host_transport_send.h", "\t\tif (lane.rings[control_ring].size) {",
+                              "\t\tif (lane.rings[control_ring].size && !lane.rings[data_ring].size) {"),
     # consensus-transport-budgets: the defaults count payload only (A3), and posts between loops unbounded (A4)
     "payload-budgets": (T + "host_transport.h", "std::uint64_t window = 2 * data_frame_bound(), data_queue = 4 * data_frame_bound();",
                         "std::uint64_t window = 2 * control_frame_bound({}), data_queue = 4 * control_frame_bound({});"),
-    "post-unbounded": (T + "host_transport.h", "(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))", "false"),
+    "post-unbounded": (T + "host_transport_send.h", "(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))", "false"),
     # A7: a served fetch reply is charged only as its frames queue
-    "fetch-uncharged": (T + "host_transport.h", "\t\t\t\tif (!serving_.try_acquire(n, n))\n\t\t\t\t\treturn stop(c, rpc::Code::overloaded);\n\t\t\t\tstate->held = rpc::Charge(serving_, n);\n", ""),
-    "no-credit": (T + "host_transport.h", "return !a.data.empty() && (!a.outstanding || a.outstanding + a.data.front().size() <= options_.window);",
+    "fetch-uncharged": (T + "host_transport_fetch.h", "\t\t\tif (!serving_.try_acquire(n, n))\n\t\t\t\treturn stop(c, rpc::Code::overloaded);\n\t\t\tstate->held = rpc::Charge(serving_, n);\n", ""),
+    "no-credit": (T + "host_transport_send.h", "return !a.data.empty() && (!a.outstanding || a.outstanding + a.data.front().size() <= options_.window);",
                   "return !a.data.empty();"),
-    "reader-loop-delivers": (T + "host_transport.h", "\t\t\tif (to == k) {\n\t\t\t\tdeliver(k, std::move(moved));",
-                             "\t\t\tif (true) {\n\t\t\t\tdeliver(k, std::move(moved));"),
+    "reader-loop-delivers": (T + "host_transport_receive.h", "\t\tif (to == k) {\n\t\t\tdeliver(k, std::move(moved));",
+                             "\t\tif (true) {\n\t\t\tdeliver(k, std::move(moved));"),
     "no-hand-off": (T + "links.h", "Links *home = owner ? owner(peer) : nullptr;", "Links *home = nullptr;"),
     # host_transport.h (transport-groups review F3: credit comes back)
-    "no-credit-on-refuse": (T + "host_transport.h", "\t\t\tif (r.data)\n\t\t\t\towe_for", "\t\t\tif (r.data && taken)\n\t\t\t\towe_for"),
-    "no-reset-on-end": (T + "host_transport.h", "\t\t\ta.outstanding = 0;\n\t\t\ta.in = 0;", "\t\t\ta.in = 0;"),
+    "no-credit-on-refuse": (T + "host_transport_receive.h", "\t\tif (r.data)\n\t\t\towe_for", "\t\tif (r.data && taken)\n\t\t\towe_for"),
+    "no-reset-on-end": (T + "host_transport_send.h", "\t\ta.outstanding = 0;\n\t\ta.in = 0;", "\t\ta.in = 0;"),
     # host_transport.h (transport-identity A1: the per-frame rule, R7, and the group-open exchange)
     "admit-unstored": (T + "host_transport.h", "\tif (!held)\n\t\treturn Admission::unstored;\n", ""),
     "admit-unopened": (T + "host_transport.h", "\tif (!opened)\n\t\treturn Admission::unopened;\n", ""),
@@ -111,29 +111,27 @@ MUTANTS = {
     "open-group": (T + "host_transport.h", "\tif (remote.group != local.group)\n\t\treturn \"group\";\n", ""),
     "open-epoch": (T + "host_transport.h", "\tif (remote.epoch != local.epoch)\n\t\treturn \"epoch\";\n", ""),
     "open-profile": (T + "host_transport.h", "\tif (remote.profile != local.profile)\n\t\treturn \"profile\";\n", ""),
-    "closed-ignored": (T + "host_transport.h", "\t\t\tlane.opened.erase(kronuz::journal::get64(rest));\n\t\t\t++here.stats.closed;",
-                       "\t\t\t++here.stats.closed;"),
-    "open-once": (T + "host_transport.h", "\t\tif (carried == a.open.serial)\n\t\t\treturn 0;", "\t\tif (carried)\n\t\t\treturn 0;"),
+    "closed-ignored": (T + "host_transport_receive.h", "\t\tlane.opened.erase(kronuz::journal::get64(rest));\n\t\t++here.stats.closed;",
+                       "\t\t++here.stats.closed;"),
+    "open-once": (T + "host_transport_send.h", "\tif (carried == a.open.serial)\n\t\treturn 0;", "\tif (carried)\n\t\treturn 0;"),
     # host_transport.h (transport-feed-scan A3: the ready rings)
-    "ring-at-front": (T + "host_transport.h",
-                      "\t\tif (r.size++)\n\t\t\tlane.active.find(r.tail)->next[ring] = id;\n\t\telse\n\t\t\tr.head = id;\n\t\tr.tail = id;",
-                      "\t\ta.next[ring] = r.head;\n\t\tr.head = id;\n\t\tif (!r.size++)\n\t\t\tr.tail = id;"),
-    "uncredited-kept": (T + "host_transport.h", "\t\t\t\there.stats.uncredited -= credited;\n", ""),
-    "store-keeps-opens": (T + "host_transport.h", "\t\there.stored[group] = {incarnation, ++here.serial};\n\t\tunopen(here, group);",
-                          "\t\there.stored[group] = {incarnation, ++here.serial};"),
+    "ring-at-front": (T + "host_transport_send.h",
+                      "\tif (r.size++)\n\t\tlane.active.find(r.tail)->next[ring] = id;\n\telse\n\t\tr.head = id;\n\tr.tail = id;",
+                      "\ta.next[ring] = r.head;\n\tr.head = id;\n\tif (!r.size++)\n\t\tr.tail = id;"),
+    "uncredited-kept": (T + "host_transport_receive.h", "\t\t\there.stats.uncredited -= credited;\n", ""),
+    "store-keeps-opens": (T + "host_transport_hosting.h", "\there.stored[group] = {incarnation, ++here.serial};\n\tunopen(here, group);",
+                          "\there.stored[group] = {incarnation, ++here.serial};"),
     # transport-feed-scan review F3: the per-connection generation rule on the group loop
-    "no-generation-clear": (T + "host_transport.h", "\t\t\tconnection.generation = batch.peer.generation;\n\t\t\tconnection.groups.clear();",
-                            "\t\t\tconnection.generation = batch.peer.generation;"),
-    "no-current": (T + "host_transport.h", "const bool current = batch.peer.generation == connection.generation;", "const bool current = true;"),
+    "no-generation-clear": (T + "host_transport_receive.h", "\t\tconnection.generation = batch.peer.generation;\n\t\tconnection.groups.clear();",
+                            "\t\tconnection.generation = batch.peer.generation;"),
+    "no-current": (T + "host_transport_receive.h", "const bool current = batch.peer.generation == connection.generation;", "const bool current = true;"),
     # transport-feed-scan review G1: owe's merge keeps only the first record's bytes per group
     "coalesce-drops-credit": (T + "host_transport.h", "\t\t\t\tv[m - 1].bytes += v[i].bytes;\n", "\t\t\t\t(void)0;\n"),
     # consensus-transport A1, A2: hold (T3), Drain before a lane_idle close (D7, T8), the reader (T5)
-    "hold-ignored": (T + "host_transport.h", "\t\t++loops_[k].rpc[node].holds;\n", "\t\t(void)loops_[k].rpc[node];\n"),
+    "hold-ignored": (T + "host_transport_rpc.h", "\t++loops_[k].rpc[node].holds;\n", "\t(void)loops_[k].rpc[node];\n"),
     "rpc-no-drain": (T + "host_transport.h", "\t\tpeer.lane->drain();\n\t\trpc_ready(k, node);", "\t\tpeer.link->connection->close();"),
-    "lane-via-other-loop": (T + "host_transport.h", "\t\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\")\n\t\t\treturn rpc_arrived(k, link, frame);",
-                            "\t\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\") {\n\t\t\tconst auto o = (k + 1) % std::uint32_t(loops_.size());\n"
-                            "\t\t\ton(o, [this, k, node = link.peer, f = std::string(frame)] { on(k, [this, k, node, f] {\n"
-                            "\t\t\t\tif (auto *l = loops_[k].rpc[node].link)\n\t\t\t\t\trpc_arrived(k, *l, f);\n\t\t\t}); });\n\t\t\treturn;\n\t\t}"),
+    "lane-via-other-loop": (T + "host_transport_receive.h", "\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\")\n\t\treturn rpc_arrived(k, link, frame);",
+                            "\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\") {\n\t\tconst auto o = (k + 1) % std::uint32_t(loops_.size());\n\t\ton(o, [this, k, node = link.peer, f = std::string(frame)] { on(k, [this, k, node, f] {\n\t\t\tif (auto *l = loops_[k].rpc[node].link)\n\t\t\t\trpc_arrived(k, *l, f);\n\t\t}); });\n\t\treturn;\n\t}"),
     # transport-receive-bound: what a connection's frames hold before their group loop takes them
     "data-unbounded": (T + "host_transport.h", "} else if (held.data && held.data + frame.size() > options_.window) {", "} else if (false) {"),
     "control-unbounded": (T + "host_transport.h", "if (held.frames >= options_.arriving) {", "if (false) {"),
@@ -141,15 +139,15 @@ MUTANTS = {
     "owing-keeps-prefix": (T + "host_transport.h", "\t\tif (repaid_ * 2 >= records_.size())\n\t\t\tdrop_repaid();\n", ""),
     "closes-unbounded": (T + "host_transport.h", "if (r.close && closes_ < closes) {", "if (r.close) {"),
     "owed-before-control": [
-        (T + "host_transport.h", "\t\t\tif (lane.rings[control_ring].size) {\n\t\t\t\tauto [id, a] = pop(lane, control_ring, stats);",
-         "\t\t\tif (!lane.owed.empty()) {\n\t\t\t\tfed += repay(k, lane, stats);\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tif (lane.rings[control_ring].size) {\n\t\t\t\tauto [id, a] = pop(lane, control_ring, stats);"),
+        (T + "host_transport_send.h", "\t\tif (lane.rings[control_ring].size) {\n\t\t\tauto [id, a] = pop(lane, control_ring, stats);",
+         "\t\tif (!lane.owed.empty()) {\n\t\t\tfed += repay(k, lane, stats);\n\t\t\tcontinue;\n\t\t}\n\t\tif (lane.rings[control_ring].size) {\n\t\t\tauto [id, a] = pop(lane, control_ring, stats);"),
     ],
     # security review S1: a read that fails after handing frames over leaves them for the next read
     "read-fails-unflushed": (T + "connection.h",
                              "\t\t\t\tif (on_read)\n\t\t\t\t\ton_read();  // the frames this read handed over, even when it then failed\n\t\t\t\tif (failed)\n\t\t\t\t\tstd::rethrow_exception(failed);",
                              "\t\t\t\tif (failed)\n\t\t\t\t\tstd::rethrow_exception(failed);\n\t\t\t\tif (on_read)\n\t\t\t\t\ton_read();"),
     # security review N2: a zero identity stored
-    "store-zero": (T + "host_transport.h", "open.cluster == Identity{} || open.group == Identity{} || open.epoch == Identity{})", "false)"),
+    "store-zero": (T + "host_transport_hosting.h", "open.cluster == Identity{} || open.group == Identity{} || open.epoch == Identity{})", "false)"),
     # the control: Detent:73e96d6's rule, only a sender that votes in the receiver's membership
     "voters-only": (T + "host_transport.h", "source && source->node != node)",
                     "!source || source->role == kronuz::consensus::MemberRole::Learner || source->node != node)"),

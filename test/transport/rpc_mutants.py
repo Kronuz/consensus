@@ -40,7 +40,7 @@ MUTANTS = {
     "id-at-call": [("\t\t\tc.called = true;\n\t\t\tallocate(c, h);", "\t\t\tc.called = true;"),
                    ("\t\tc.method = method;\n", "\t\tc.method = method;\n\t\tallocate(c, h);\n")],
     # group-full: lane frames wait while the groups' data holds the credit (one credit for both)
-    "rpc-shared-credit": [(HOST, "rpc::Lane *calls = lane.link->lane == LinkLane::Bulk ? rpc_lane(k, *lane.link) : nullptr;",
+    "rpc-shared-credit": [("include/consensus/transport/host_transport_send.h", "rpc::Lane *calls = lane.link->lane == LinkLane::Bulk ? rpc_lane(k, *lane.link) : nullptr;",
                            "rpc::Lane *calls = lane.link->lane == LinkLane::Bulk && stats.uncredited + rpc::chunk_bytes + frame_header <= options_.window ? rpc_lane(k, *lane.link) : nullptr;")],
     # stream: a body goes in chunks that ignore the peer's credit
     "rpc-past-credit": [("\t\treturn std::min<std::uint64_t>(chunk_bytes, o.limit - o.sent);",
@@ -48,7 +48,7 @@ MUTANTS = {
     # late-deadline (T7): a deadline found late ends the call, as if the loop had run
     "late-deadline": [("\t\t\tif (c.deadline <= now && options_.late && !c.extended)", "\t\t\tif (false)")],
     # hello_test version (review F3): the constructor takes a frame bound below the lane's frame
-    "lane-frame-unchecked": [(HOST, "if (options_.links.rpc_max && options_.links.connection.maximum_frame < rpc::frame_bytes)",
+    "lane-frame-unchecked": [("include/consensus/transport/host_transport_hosting.h", "if (options_.links.rpc_max && options_.links.connection.maximum_frame < rpc::frame_bytes)",
                               "if (false)")],
     # rpc_host_test local-throw (review F7): a throw from this end's handler closes the connection
     "local-throw-closes": [("\t\t} catch (...) {\n\t\t\t++failed_;\n\t\t\tpools_.serving.release(held);",
@@ -68,47 +68,47 @@ MUTANTS = {
     "send-past-total": [("(bytes.size() > o.total - o.sent || end != (o.sent + bytes.size() == o.total))",
                          "end != (o.sent + bytes.size() == o.total)")],
     # hello_test leader: the transport reports default limits, not the ones the peer's hello carried
-    "hello-limits-ignored": [(HOST, "here.report(route.group, {route.source, limits});",
+    "hello-limits-ignored": [("include/consensus/transport/host_transport_receive.h", "here.report(route.group, {route.source, limits});",
                               "here.report(route.group, {route.source, kronuz::consensus::Limits{}});")],
     # rpc_host_test stop-drain: a fetch whose deadline passed after its Call left ends io_error
-    "fetch-deadline-io-error": [(HOST, "\t\t\tif (status.code == std::uint32_t(rpc::Code::deadline_exceeded))\n\t\t\t\treturn fetched(k, state, std::make_error_code(errc::timed_out), std::nullopt);\n", "")],
+    "fetch-deadline-io-error": [("include/consensus/transport/host_transport_fetch.h", "\t\tif (status.code == std::uint32_t(rpc::Code::deadline_exceeded))\n\t\t\treturn fetched(k, state, std::make_error_code(errc::timed_out), std::nullopt);\n", "")],
     # rpc_host_test fetch-stall: Bulk on the node's group loop, beside its Control link and groups
-    "bulk-on-group-loops": [(HOST, "\t\treturn groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);",
-                             "\t\treturn loop_of_node(node);")],
+    "bulk-on-group-loops": [("include/consensus/transport/host_transport_hosting.h", "\treturn groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);",
+                             "\treturn loop_of_node(node);")],
     # rpc_host_test bulk-loops placement: an accepted Bulk connection stays on the node's group loop
-    "accept-by-node": [(HOST, "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };",
+    "accept-by-node": [("include/consensus/transport/host_transport_hosting.h", "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };",
                         "loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane) { return loops_[loop_of_node(node)].links.get(); };")],
     # rpc_host_test bulk-loops readmitted: remove_node leaves the call table on the aborted Bulk link until it ends
-    "remove-table-late": [(HOST, "\t\t\t\tclose_tables(it->second);  // now, so a call posted before the aborted links end dials anew\n", "")],
+    "remove-table-late": [("include/consensus/transport/host_transport_hosting.h", "\t\t\tclose_tables(it->second);  // now, so a call posted before the aborted links end dials anew\n", "")],
     # rpc_host_test bulk-loops remove-node: remove_node leaves the bulk loop's route, Bulk link and calls
-    "remove-control-only": [(HOST, "\t\t\tthere.links->unroute(node);\n", "")],
+    "remove-control-only": [("include/consensus/transport/host_transport_hosting.h", "\t\tthere.links->unroute(node);\n", "")],
     # rotate_test calls (C6): Bulk rotates by a graceful close at once, as Control (Links::retire)
-    "rotate-by-retire": [(HOST, "\t\tif (link.lane == LinkLane::Bulk)\n\t\t\tif (const auto it = here.rpc.find(link.peer);",
-                          "\t\tif (false)\n\t\t\tif (const auto it = here.rpc.find(link.peer);")],
+    "rotate-by-retire": [("include/consensus/transport/host_transport_links.h", "\tif (link.lane == LinkLane::Bulk)\n\t\tif (const auto it = here.rpc.find(link.peer);",
+                          "\tif (false)\n\t\tif (const auto it = here.rpc.find(link.peer);")],
     # rotate_test drain-by (C7): the rotation's drain takes the idle drain's deadline
-    "rotate-drain-by-ignored": [(HOST, "return start_drain(k, link.peer, link, here.rotate_by, true);",
+    "rotate-drain-by-ignored": [("include/consensus/transport/host_transport_links.h", "return start_drain(k, link.peer, link, here.rotate_by, true);",
                                  "return start_drain(k, link.peer, link, options_.rpc.drain_deadline, true);")],
     # rotate_test handshake (C4): a link from a handshake begun before the rotate stays
-    "rotate-stale-kept": [(HOST, "const bool moved = link.rotation < loops_[k].links->rotation();", "const bool moved = false;")],
+    "rotate-stale-kept": [("include/consensus/transport/host_transport_links.h", "const bool moved = link.rotation < loops_[k].links->rotation();", "const bool moved = false;")],
     # rotate_test control (C5): Control links stay on the old context
-    "rotate-skips-control": [(HOST, "\t\tauto &here = loops_[k];\n\t\tif (link.connection->draining())\n\t\t\treturn;",
-                              "\t\tauto &here = loops_[k];\n\t\tif (link.connection->draining() || link.lane == LinkLane::Control)\n\t\t\treturn;")],
+    "rotate-skips-control": [("include/consensus/transport/host_transport_links.h", "\tauto &here = loops_[k];\n\tif (link.connection->draining())\n\t\treturn;",
+                              "\tauto &here = loops_[k];\n\tif (link.connection->draining() || link.lane == LinkLane::Control)\n\t\treturn;")],
     # rotate_test applied (C8): applied runs once loop 0 ran the reload, not every loop
-    "applied-early": [(HOST, "if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && *applied)",
+    "applied-early": [("include/consensus/transport/host_transport_hosting.h", "if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && *applied)",
                        "if ((left->fetch_sub(1, std::memory_order_acq_rel), k == 0) && *applied)")],
     # groups_test rotate-sender, rotate-receiver (C11): the drained close aborts, its queue lost
-    "rotate-drained-abort": [(HOST, "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.close();",
-                              "\t\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\t\tconnection.abort();")],
+    "rotate-drained-abort": [("include/consensus/transport/host_transport_send.h", "\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\tconnection.close();",
+                              "\t\t++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify\n\t\tconnection.abort();")],
     # rotate_test calls, held-caller, held-server (A1): new calls wait for the old link's end, as
     # break-before-make: a drained link still counts, so no replacement is dialed while it runs
-    "queue-behind-drain": [(HOST, "\t\t\treturn it == loops_[k].rpc.end() || !it->second.is_retired(*link);", "\t\t\treturn true;")],
+    "queue-behind-drain": [("include/consensus/transport/host_transport_send.h", "\t\treturn it == loops_[k].rpc.end() || !it->second.is_retired(*link);", "\t\treturn true;")],
     # rotate_test calls, held-caller, held-server (A2): the replacement's table closes the old link
-    "close-old-at-new": [(HOST, "\t\tpeer.current.link = &link;\n\t\tpeer.redial.reset();",
-                          "\t\tfor (auto &t : peer.retired)\n\t\t\tt.link->connection->abort();\n\t\tpeer.current.link = &link;\n\t\tpeer.redial.reset();")],
+    "close-old-at-new": [("include/consensus/transport/host_transport_rpc.h", "\tpeer.current.link = &link;\n\tpeer.redial.reset();",
+                          "\tfor (auto &t : peer.retired)\n\t\tt.link->connection->abort();\n\tpeer.current.link = &link;\n\tpeer.redial.reset();")],
     # rotate_test groups-sender, groups-receiver (A3): a group's frames move to the newest link at its hellos
-    "groups-follow-new": [(HOST, "\t\tif (lane.link) {\n\t\t\tlane.later.push_back({&link});", "\t\tif (false) {\n\t\t\tlane.later.push_back({&link});")],
+    "groups-follow-new": [("include/consensus/transport/host_transport_links.h", "\tif (lane.link) {\n\t\tlane.later.push_back({&link});", "\tif (false) {\n\t\tlane.later.push_back({&link});")],
     # rotate_test groups-window (F3): the group link's receive bound keeps the old link's window when the next takes over
-    "arriving-kept": [(HOST, "\t\tlane.arriving.clear();\n", "")],
+    "arriving-kept": [("include/consensus/transport/host_transport_send.h", "\tlane.arriving.clear();\n", "")],
     # rpc uncalled-requeued (F1): a drain ends this end's unqueued calls not_processed
     "uncalled-requeued": [("\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tunprocessed(h);",
                            "\t\tfor (auto h : stopped)\n\t\t\tif (calls_.count(h))\n\t\t\t\tcalls_.at(h).called ? unprocessed(h) : finish(h, {Outcome::not_processed});")],
@@ -120,16 +120,16 @@ MUTANTS = {
     "raced-streamed-requeued": [("if (requeue_ && !c.serving && c.out.queued == p.bytes.size())",
                                  "if (requeue_ && !c.serving && p.end && c.out.queued == p.bytes.size())")],
     # rpc_host_test peer-shutdown (D8, review C1): every hand-back by a peer's Drain is placed again
-    "peer-drain-unbounded": [(HOST, "\t\tif (r.unread && std::exchange(it->second.unread, true))\n", "\t\tif (false)\n")],
+    "peer-drain-unbounded": [("include/consensus/transport/host_transport_rpc.h", "\tif (r.unread && std::exchange(it->second.unread, true))\n", "\tif (false)\n")],
     # rotate_test redial (R4's bound): a failed dial re-arms the redial for queued frames
-    "redial-after-failed": [(HOST, "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
+    "redial-after-failed": [("include/consensus/transport/host_transport_send.h", "lane.lost_since = dialed == Dialed::lost ?", "lane.lost_since = dialed != Dialed::up ?")],
     # rotate_test redial: lost dials re-arm for queued frames with no end
-    "redial-unbounded": [(HOST, "\t\treturn here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);", "\t\treturn window != 0;")],
+    "redial-unbounded": [("include/consensus/transport/host_transport_send.h", "\treturn here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);", "\treturn window != 0;")],
     # rotate_test redial: remove_node leaves the removed node's queued frames
-    "remove-keeps-frames": [(HOST, "\t\t\t\tdrop(there, it->second);\n\t\t\t\tit->second.later.clear();  // aborted with the rest: none becomes the group link\n", "")],
+    "remove-keeps-frames": [("include/consensus/transport/host_transport_hosting.h", "\t\t\tdrop(there, it->second);\n\t\t\tit->second.later.clear();  // aborted with the rest: none becomes the group link\n", "")],
     # rotate_test redial (R4): lost dials do not redial for queued frames
-    "frames-not-waiting": [(HOST, "\t\tif (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)\n\t\t\treturn false;",
-                            "\t\tif (true)\n\t\t\treturn false;")],
+    "frames-not-waiting": [("include/consensus/transport/host_transport_send.h", "\tif (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)\n\t\treturn false;",
+                            "\tif (true)\n\t\treturn false;")],
     # rpc_host_test fetch (Linux, where SO_NOSIGPIPE is missing): the host does not ignore SIGPIPE
     "sigpipe-default": [("test/transport/rpc_host_test.cc", "\tstd::signal(SIGPIPE, SIG_IGN);", "\t(void)0;")],
 }

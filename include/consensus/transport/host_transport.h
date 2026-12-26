@@ -425,61 +425,19 @@ class HostTransport {
 	// L..L+B-1 for `bulk`.
 	HostTransport(std::vector<HostLoop> loops, std::vector<HostLoop> bulk, std::shared_ptr<asio::ssl::context> tls,
 				  const NodePins &pins, kronuz::consensus::Identity cluster,
-				  const std::map<kronuz::consensus::NodeId, PeerAddress> &addresses, HostTransportOptions options = {})
-		: options_(std::move(options)), serving_(options_.rpc.serving_bytes), calling_(options_.rpc.calling_bytes),
-		  outgoing_(options_.rpc.outgoing_bytes), groups_(std::uint32_t(loops.size())), bulk_(std::uint32_t(bulk.size())),
-		  loops_(loops.size() + bulk.size()) {
-		if (loops.empty() || loops.size() > 4096 || bulk.empty() || bulk.size() > 4096)
-			throw std::invalid_argument("host transport: 1 to 4,096 loops and 1 to 4,096 bulk loops");
-		loops.insert(loops.end(), bulk.begin(), bulk.end());
-		if (!options_.member_of || !options_.open_of)
-			throw std::invalid_argument("host transport: member_of and open_of are required");
-		kronuz::consensus::validate_limits(options_.links.limits);
-		if (options_.links.connection.maximum_frame < frame_header + control_frame_bound(options_.links.limits))
-			throw std::invalid_argument("host transport: maximum_frame below a frame of this node's rpc_bytes");
-		if (options_.links.rpc_max && options_.links.connection.maximum_frame < rpc::frame_bytes)
-			throw std::invalid_argument("host transport: maximum_frame below the RPC lane's largest frame");
-		if (options_.rpc.outgoing_bytes < rpc::frame_bytes)
-			throw std::invalid_argument("host transport: rpc_outgoing_bytes below the RPC lane's largest frame");
-		for (std::uint32_t k = 0; k != loops_.size(); ++k) {
-			auto &loop = loops_[k];
-			loop.at = loops[k];
-			loop.out.resize(loops_.size());
-			loop.in.resize(loops_.size());
-			loop.links = std::make_unique<Links>(loop.at.executor, loop.at.scheduler, tls, pins, cluster, addresses, options_.links);
-			loop.links->owner = [this](kronuz::consensus::NodeId node, LinkLane lane) { return loops_[loop_of(node, lane)].links.get(); };
-			loop.links->on_established = [this, k](const Link &link) { established(k, link); };
-			loop.links->on_ended = [this, k](const Link &link) { ended(k, link); };
-			loop.links->on_frame = [this, k](const Link &link, std::string_view frame) { arrived(k, link, frame); };
-		}
-		if (options_.join) {
-			joins_ = std::make_shared<JoinService>(tls, cluster, options_.join, options_.joins);
-			for (auto &loop : loops_)
-				loop.links->joins = joins_;
-		}
-		if (options_.rpc.reader)
-			serves_[fetch_method] = [this](RpcCall c, const rpc::Incoming &in) { return serve_fetch(c, in); };
-	}
+				  const std::map<kronuz::consensus::NodeId, PeerAddress> &addresses, HostTransportOptions options = {});
 	HostTransport(const HostTransport &) = delete;
 	HostTransport &operator=(const HostTransport &) = delete;
 
 	// The group loops, what groups place by; bulk loops follow them.
 	std::uint32_t loops() const noexcept { return groups_; }
 	std::uint32_t bulk_loops() const noexcept { return bulk_; }
-	std::uint32_t loop_of_group(GroupId group) const noexcept {
-		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(group), groups_);
-	}
+	std::uint32_t loop_of_group(GroupId group) const noexcept;
 	// The group loop of `node`'s Control connection.
-	std::uint32_t loop_of_node(kronuz::consensus::NodeId node) const noexcept {
-		return kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), groups_);
-	}
+	std::uint32_t loop_of_node(kronuz::consensus::NodeId node) const noexcept;
 	// The bulk loop of `node`'s Bulk connection, its calls and the fetches it serves.
-	std::uint32_t bulk_loop_of_node(kronuz::consensus::NodeId node) const noexcept {
-		return groups_ + kronuz::journal::host_detail::loop(kronuz::journal::host_detail::slot(node), bulk_);
-	}
-	std::uint32_t loop_of(kronuz::consensus::NodeId node, LinkLane lane) const noexcept {
-		return lane == LinkLane::Bulk ? bulk_loop_of_node(node) : loop_of_node(node);
-	}
+	std::uint32_t bulk_loop_of_node(kronuz::consensus::NodeId node) const noexcept;
+	std::uint32_t loop_of(kronuz::consensus::NodeId node, LinkLane lane) const noexcept;
 	const HostTransportStats &stats(std::uint32_t loop) const { return loops_.at(loop).stats; }
 	const LaneStats &lane_stats(std::uint32_t loop) const { return loops_.at(loop).lane_stats; }
 	const rpc::ByteBudget &serving_pool() const noexcept { return serving_; }
@@ -498,84 +456,30 @@ class HostTransport {
 	// peer's open matches it; storing again (after the open changes, say) replaces both and opens
 	// the group again on every connection. A zero cluster, group or epoch is refused, as a hello
 	// refused it.
-	void store(GroupId group, kronuz::consensus::NodeId incarnation) {
-		if (!incarnation)
-			throw std::invalid_argument("host transport: incarnation 0");
-		using kronuz::consensus::Identity;
-		if (const auto open = options_.open_of(group); open.cluster == Identity{} || open.group == Identity{} || open.epoch == Identity{})
-			throw std::invalid_argument("host transport: a zero identity in a group's open");
-		auto &here = loops_[loop_of_group(group)];
-		here.stored[group] = {incarnation, ++here.serial};
-		unopen(here, group);
-	}
+	void store(GroupId group, kronuz::consensus::NodeId incarnation);
 	// On the group's loop: the host no longer stores `group`; its frames are refused, and it
 	// queues none (frames already queued on a connection still go).
-	void forget(GroupId group) {
-		auto &here = loops_[loop_of_group(group)];
-		here.stored.erase(group);
-		unopen(here, group);
-	}
+	void forget(GroupId group);
 
 	// On loop_of_node(node): admits `node` at `address`, pinned to `pin` or, with none, to the
 	// certificate the trust policy accepts at its first join (NodePins::admit); its dials go to
 	// `address` from now on, its Bulk dials once the route posted to its bulk loop runs there (before
 	// anything posted there after this returns). Admitting it again moves its address.
-	void admit_node(kronuz::consensus::NodeId node, PeerAddress address, std::optional<Fingerprint> pin = std::nullopt) {
-		auto &links = *loops_[loop_of_node(node)].links;
-		links.pins().admit(node, pin);
-		links.route(node, address);
-		on(bulk_loop_of_node(node), [this, node, address = std::move(address)]() mutable {
-			loops_[bulk_loop_of_node(node)].links->route(node, std::move(address));
-		});
-	}
+	void admit_node(kronuz::consensus::NodeId node, PeerAddress address, std::optional<Fingerprint> pin = std::nullopt);
 	// On loop_of_node(node): removes `node` (Links::remove): its certificates are refused and its
 	// Control connection aborts; then on its bulk loop, posted, its Bulk connection aborts and its
 	// calls end, not_connected or connection_aborted. It is not dialed until admitted again.
-	void remove_node(kronuz::consensus::NodeId node) {
-		loops_[loop_of_node(node)].links->remove(node);
-		on(bulk_loop_of_node(node), [this, node] {
-			auto &there = loops_[bulk_loop_of_node(node)];
-			there.links->unroute(node);
-			if (auto it = there.lanes.find({node, LinkLane::Bulk}); it != there.lanes.end()) {
-				drop(there, it->second);
-				it->second.later.clear();  // aborted with the rest: none becomes the group link
-			}
-			if (auto it = there.rpc.find(node); it != there.rpc.end()) {
-				close_tables(it->second);  // now, so a call posted before the aborted links end dials anew
-				fail(it->second, rpc::Outcome::not_connected);
-			}
-		});
-	}
+	void remove_node(kronuz::consensus::NodeId node);
 
 	// From any thread: `tls`, a context with this node's renewed certificate (the same key) or a
 	// new CA bundle, replaces the host's. New connections use it, every check verifies against
 	// its CAs, and each loop then aborts the links whose peer's chain no longer verifies, and
 	// with `how.rotate` moves the others (Reload). Throws std::invalid_argument when its
 	// certificate is not this node's key.
-	void reload(std::shared_ptr<asio::ssl::context> tls, Reload how = {}) {
-		if (!tls)
-			throw std::invalid_argument("host transport: reload without a context");
-		cache_certificates(*tls);  // before any loop handshakes with it
-		loops_[0].links->pins().reload(tls->native_handle());
-		if (joins_)
-			joins_->reload(tls);
-		auto left = std::make_shared<std::atomic<std::size_t>>(loops_.size());
-		auto applied = std::make_shared<std::function<void()>>(std::move(how.applied));
-		for (std::uint32_t k = 0; k != loops_.size(); ++k)
-			on(k, [this, k, tls, rotate = how.rotate, by = how.drain_by, left, applied] {
-				loops_[k].links->reload(tls, rotate);
-				if (rotate)
-					rotate_links(k, by);
-				if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && *applied)
-					on(0, [applied] { (*applied)(); });
-			});
-	}
+	void reload(std::shared_ptr<asio::ssl::context> tls, Reload how = {});
 	// From any thread: the boot this host's hellos carry, and the directory version that admitted
 	// it (0 before admission, M7), on every loop from its next connection on.
-	void boot(kronuz::consensus::Identity id, std::uint64_t directory) {
-		for (auto &loop : loops_)
-			asio::post(loop.at.executor, [links = loop.links.get(), id, directory] { links->boot(id, directory); });
-	}
+	void boot(kronuz::consensus::Identity id, std::uint64_t directory);
 	// The joins this host serves on its port, or null without HostTransportOptions::join.
 	const JoinService *joins() const noexcept { return joins_.get(); }
 	// Accepts on `acceptor`, a socket of loop 0, until stop(); each listening address its own.
@@ -585,77 +489,22 @@ class HostTransport {
 	// each connection's loop in one post once the running work yields. A group the host does not
 	// store sends nothing.
 	void send(std::uint32_t loop, LinkLane lane, FrameKind kind, Route route, kronuz::consensus::NodeId node,
-			  std::string_view payload) {
-		if (kind == FrameKind::credit)
-			throw std::invalid_argument("host transport: credit is the transport's own");
-		std::string frame;
-		frame.reserve(frame_header + payload.size());
-		frame.push_back(char(kind));
-		for (auto value : {route.group, route.source, route.destination})
-			kronuz::journal::put64(frame, value);
-		frame.append(payload);
-		auto &here = loops_.at(loop);
-		const auto *stored = here.stored.find(route.group);
-		const auto to = loop_of(node, lane);
-		if (frame.size() > options_.links.connection.maximum_frame || !stored ||
-			(to != loop && !hold_post(here, node, lane, route.group, kind == FrameKind::data, frame.size()))) {
-			++here.stats.dropped;  // no connection carries it, no open, or past the send bound
-			return;
-		}
-		here.out[to].push_back({node, lane, kind, route.group, std::move(frame), {options_.open_of(route.group), stored->serial}});
-		if (!here.flushing) {
-			here.flushing = true;
-			asio::post(here.at.executor, [this, loop] { flush(loop); });
-		}
-	}
+			  std::string_view payload);
 
 	// Before serve(): the handler of `method` (D6). Calls of a method with none end unknown_method.
-	void handle(rpc::MethodId method, Serve serve) {
-		if (!method || (method == fetch_method && options_.rpc.reader))
-			throw std::invalid_argument("host transport: method 0, or 1 with a fetch reader");
-		serves_[method] = std::move(serve);
-	}
+	void handle(rpc::MethodId method, Serve serve);
 	// On bulk_loop_of_node(node): starts a call on the lane to `node` (rpc::Lane::call), on its Bulk
 	// connection, which it dials when there is none: any node with an address, sharing a group or
 	// not. Its events run on this loop; `done` runs once, at once when the node has no address.
 	RpcCall call(kronuz::consensus::NodeId node, rpc::MethodId method, rpc::CallOptions options, std::string request,
-				 rpc::Events events) {
-		return place(node, method, std::move(options), std::move(request), std::move(events), false);
-	}
+				 rpc::Events events);
 	// On the call's loop, each as rpc::Lane's own; a call that ended, or waits for its connection,
 	// takes nothing (sendable 0).
-	std::size_t sendable(RpcCall c) const {
-		const auto *lane = lane_of(c);
-		return lane ? lane->sendable(handle_of(c)) : 0;
-	}
-	void write(RpcCall c, std::string bytes, bool end) {
-		if (auto *lane = lane_of(c))
-			lane->send(handle_of(c), std::move(bytes), end);
-	}
-	void consume(RpcCall c, std::size_t n) {
-		if (auto *lane = lane_of(c))
-			lane->consume(handle_of(c), n);
-	}
-	void total(RpcCall c, std::uint64_t total) {
-		if (auto *lane = lane_of(c))
-			lane->total(handle_of(c), total);
-	}
-	void stop(RpcCall c, rpc::Code code, std::string_view text = {}) {
-		auto &here = loops_[bulk_loop_of_node(c.node)];
-		const auto it = here.rpc.find(c.node);
-		if (it == here.rpc.end() || !it->second.calls.contains(c.id))
-			return;
-		if (auto *lane = lane_of(c))
-			return lane->stop(handle_of(c), code, text);
-		auto &pending = it->second.pending;  // not yet on a connection: it ends here alone
-		const auto p = std::find_if(pending.begin(), pending.end(), [&](const Pending &p) { return p.id == c.id; });
-		if (p == pending.end())
-			return;
-		auto done = std::move(p->call.events.done);
-		pending.erase(p);
-		done({code == rpc::Code::deadline_exceeded ? rpc::Outcome::timed_out : rpc::Outcome::cancel, std::uint32_t(code),
-			  std::string(text.substr(0, rpc::text_bytes))});
-	}
+	std::size_t sendable(RpcCall c) const;
+	void write(RpcCall c, std::string bytes, bool end);
+	void consume(RpcCall c, std::size_t n);
+	void total(RpcCall c, std::uint64_t total);
+	void stop(RpcCall c, rpc::Code code, std::string_view text = {});
 
 	// On bulk_loop_of_node(node) (D8): asks `node` for `name` on the lane, method 1. `done` runs once,
 	// on this loop and never within this call: the bytes, nullopt when the node holds none, or an
@@ -669,86 +518,23 @@ class HostTransport {
 	// connection_aborted when the redial makes no connection, and, never asked again, when this
 	// host drains, stops or removes the node (docs/mechanisms/rpc-lane.md, A fetch whose
 	// connection ends).
-	void fetch(kronuz::consensus::NodeId node, std::string name, FetchDone done) {
-		if (!done || name.empty() || name.size() > rpc::chunk_bytes)
-			throw std::invalid_argument("host transport: fetch");
-		const auto k = bulk_loop_of_node(node);
-		auto state = std::make_shared<Fetch>();
-		state->node = node;
-		state->name = std::move(name);
-		state->deadline = rpc::Clock::now() + options_.rpc.fetch_deadline;
-		state->done = std::move(done);
-		auto &peer = loops_[k].rpc[node];
-		if (peer.fetching >= options_.rpc.fetches)
-			return fetched(k, *state, std::make_error_code(std::errc::resource_unavailable_try_again), std::nullopt);
-		++peer.fetching;
-		ask(k, state);
-	}
+	void fetch(kronuz::consensus::NodeId node, std::string name, FetchDone done);
 	// On bulk_loop_of_node(node) (T3): keep a Bulk connection to `node`, dialing it when there is
 	// none, whether or not they share a group, until as many release(node) calls; then lane_idle (D7).
-	void hold(kronuz::consensus::NodeId node) {
-		const auto k = bulk_loop_of_node(node);
-		if (loops_[k].stopping || !loops_[k].links->routed(node))
-			return;
-		++loops_[k].rpc[node].holds;
-		pump(k, node, LinkLane::Bulk);
-		arm(k, node);
-	}
-	void release(kronuz::consensus::NodeId node) {
-		const auto k = bulk_loop_of_node(node);
-		auto &peer = loops_[k].rpc[node];
-		if (peer.holds && !--peer.holds)
-			arm(k, node);
-	}
+	void hold(kronuz::consensus::NodeId node);
+	void release(kronuz::consensus::NodeId node);
 	// On `loop`: whether a connection to `node` on `which` is up.
-	bool linked(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const {
-		const auto it = loops_.at(loop).lanes.find({node, which});
-		return it != loops_.at(loop).lanes.end() && it->second.link;
-	}
+	bool linked(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const;
 	// On `loop`: the wire version negotiated with `node` on `which` (Link::wire), 0 when it is down.
-	std::uint32_t wire(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const {
-		const auto it = loops_.at(loop).lanes.find({node, which});
-		return it != loops_.at(loop).lanes.end() && it->second.link ? it->second.link->wire : 0;
-	}
+	std::uint32_t wire(std::uint32_t loop, kronuz::consensus::NodeId node, LinkLane which) const;
 	// From any thread, before stop(), for a graceful shutdown (T8): every lane sends Drain, its
 	// calls end or get drain_deadline, and each Bulk connection closes gracefully once drained;
 	// new calls end not_processed. lanes_drained(loop) says when the loop's lanes are closed.
-	void drain() {
-		for (std::uint32_t k = 0; k != loops_.size(); ++k)
-			asio::post(loops_[k].at.executor, [this, k] {
-				auto &loop = loops_[k];
-				loop.draining = true;
-				for (auto &[node, peer] : loop.rpc) {
-					fail(peer, rpc::Outcome::not_processed);
-					if (peer.current.link)
-						start_drain(k, node, *peer.current.link, options_.rpc.drain_deadline);
-				}
-			});
-	}
-	bool lanes_drained(std::uint32_t loop) const {
-		for (auto &[node, peer] : loops_.at(loop).rpc)
-			if (peer.current.link || !peer.retired.empty())
-				return false;
-		return true;
-	}
+	void drain();
+	bool lanes_drained(std::uint32_t loop) const;
 	// From any thread: every loop stops dialing and accepting and aborts its connections; calls
 	// not yet on a connection end not_connected.
-	void stop() {
-		for (std::uint32_t k = 0; k != loops_.size(); ++k)
-			asio::post(loops_[k].at.executor, [this, k] {
-				auto &loop = loops_[k];
-				loop.stopping = true;
-				loop.links->stop();
-				for (auto &[node, peer] : loop.rpc) {
-					if (peer.timer)
-						peer.timer->cancel();
-					fail(peer, rpc::Outcome::not_connected);
-				}
-				for (auto &[key, lane] : loop.lanes)
-					if (lane.confirm)
-						lane.confirm->cancel();
-			});
-	}
+	void stop();
 	// On `loop`: its connections and their tasks are gone.
 	bool drained(std::uint32_t loop) const { return loops_.at(loop).links->drained(); }
 
@@ -814,15 +600,7 @@ class HostTransport {
 		std::string &front() noexcept { return v[head]; }
 		const std::string &front() const noexcept { return v[head]; }
 		void push_back(std::string f) { v.push_back(std::move(f)); }
-		void pop_front() {
-			if (++head == v.size()) {
-				std::vector<std::string>().swap(v);
-				head = 0;
-			} else if (head >= 16 && head * 2 >= v.size()) {
-				v.erase(v.begin(), v.begin() + std::ptrdiff_t(head));
-				head = 0;
-			}
-		}
+		void pop_front();
 	};
 	// A group with something to send on a lane, or data sent and not yet credited; an idle group has none.
 	struct Active {
@@ -885,10 +663,7 @@ class HostTransport {
 		bool again = false;  // a fetch's second ask (place)
 	};
 	// T7: deadline.h's rule, for call deadlines.
-	static rpc::Clock::duration late_rule(rpc::Clock::duration late, rpc::Clock::duration timeout) {
-		const auto ns = [](rpc::Clock::duration d) { return std::uint64_t(std::max<std::int64_t>(0, std::chrono::nanoseconds(d).count())); };
-		return std::chrono::duration_cast<rpc::Clock::duration>(std::chrono::nanoseconds(late_extension(ns(late), ns(timeout))));
-	}
+	static rpc::Clock::duration late_rule(rpc::Clock::duration late, rpc::Clock::duration timeout);
 	// One Bulk link's call table. `drain_by`: this end drained it, and it aborts then (`rotating`:
 	// a rotation's, what it ends counts in rotate_aborted).
 	struct Table {
@@ -917,17 +692,8 @@ class HostTransport {
 		std::size_t holds = 0;     // hold(node) without its release (T3)
 		std::size_t fetching = 0;  // this host's fetches awaiting the peer (D8)
 		bool feeding = false;
-		Table *table_of(const Link &link) {
-			if (current.link == &link)
-				return &current;
-			for (auto &t : retired)
-				if (t.link == &link)
-					return &t;
-			return nullptr;
-		}
-		bool is_retired(const Link &link) const {
-			return std::any_of(retired.begin(), retired.end(), [&](const Table &t) { return t.link == &link; });
-		}
+		Table *table_of(const Link &link);
+		bool is_retired(const Link &link) const;
 	};
 	struct Loop {
 		HostLoop at;
@@ -951,934 +717,148 @@ class HostTransport {
 		LaneStats lane_stats;
 	};
 
-	template <class F> void on(std::uint32_t loop, F f) {
-		asio::post(loops_[loop].at.executor, std::move(f));
-	}
+	template <class F> void on(std::uint32_t loop, F f);
 	// The group opens again on every connection: a store or a forget.
-	static void unopen(Loop &here, GroupId group) {
-		for (auto &[peer, opened] : here.opened)
-			opened.groups.erase(group);
-	}
+	static void unopen(Loop &here, GroupId group);
 	// The group loop's queued frames, one post per connection loop.
-	void flush(std::uint32_t k) {
-		auto &here = loops_[k];
-		here.flushing = false;
-		for (std::uint32_t to = 0; to != loops_.size(); ++to) {
-			if (here.out[to].empty())
-				continue;
-			auto frames = std::move(here.out[to]);
-			here.out[to].clear();
-			if (to == k) {
-				enqueue(to, std::move(frames));
-				continue;
-			}
-			std::vector<Posted> runs;
-			for (const auto &f : frames) {
-				if (runs.empty() || runs.back().node != f.node || runs.back().lane != f.lane || runs.back().group != f.group)
-					runs.push_back({f.node, f.lane, f.group});
-				if (f.kind == FrameKind::data)
-					runs.back().data += f.frame.size();
-				else
-					++runs.back().frames;
-			}
-			on(to, [this, k, to, frames = std::move(frames), runs = std::move(runs)]() mutable {
-				enqueue(to, std::move(frames));
-				on(k, [this, k, runs = std::move(runs)] { release_posts(k, runs); });
-			});
-		}
-	}
+	void flush(std::uint32_t k);
 	// The send bound: a group's frames posted to another loop's connection and not queued there
 	// yet hold what that connection's queues admit, `data_queue` bytes (one frame when none is
 	// held) and `control_queue` frames, so a connection loop held in the kernel holds its senders.
-	bool hold_post(Loop &here, kronuz::consensus::NodeId node, LinkLane lane, GroupId group, bool data, std::size_t bytes) {
-		auto &table = here.posted[{node, lane}];
-		auto &held = table[group];
-		if (data ? held.data && held.data + bytes > options_.data_queue : held.frames >= options_.control_queue) {
-			if (release(table, group, 0, 0))
-				here.posted.erase({node, lane});
-			return false;
-		}
-		if (data)
-			held.data += bytes;
-		else
-			++held.frames;
-		return true;
-	}
+	bool hold_post(Loop &here, kronuz::consensus::NodeId node, LinkLane lane, GroupId group, bool data, std::size_t bytes);
 	// On the sending group loop, once the connection's loop queued a post: its frames leave the send bound.
-	void release_posts(std::uint32_t k, const std::vector<Posted> &runs) {
-		auto &posted = loops_[k].posted;
-		for (const auto &r : runs)
-			if (const auto it = posted.find({r.node, r.lane}); it != posted.end() && release(it->second, r.group, r.data, r.frames))
-				posted.erase(it);
-	}
+	void release_posts(std::uint32_t k, const std::vector<Posted> &runs);
 	// A group's held frames go down by `data` bytes and `frames`; one holding nothing goes. True
 	// when the table is then empty.
-	static bool release(GroupTable<Held> &table, GroupId group, std::uint64_t data, std::uint32_t frames) {
-		if (auto *held = table.find(group)) {
-			held->data -= std::min(held->data, data);
-			held->frames -= std::min(held->frames, frames);
-			if (!held->data && !held->frames)
-				table.erase(group);
-		}
-		return table.empty();
-	}
+	static bool release(GroupTable<Held> &table, GroupId group, std::uint64_t data, std::uint32_t frames);
 
 	// The rings. A group is in `control` while it has a control frame, and in `data` while its
 	// next data frame fits its credit (one always fits when nothing is outstanding).
-	bool data_ready(const Active &a) const noexcept {
-		return !a.data.empty() && (!a.outstanding || a.outstanding + a.data.front().size() <= options_.window);
-	}
-	static void push(Lane &lane, int ring, GroupId id, Active &a) {
-		if (a.in & (1u << ring))
-			return;
-		a.in |= std::uint8_t(1u << ring);
-		auto &r = lane.rings[ring];
-		if (r.size++)
-			lane.active.find(r.tail)->next[ring] = id;
-		else
-			r.head = id;
-		r.tail = id;
-	}
+	bool data_ready(const Active &a) const noexcept;
+	static void push(Lane &lane, int ring, GroupId id, Active &a);
 	// The ring's head: its group and record, the one lookup a frame's feed makes.
-	static std::pair<GroupId, Active *> pop(Lane &lane, int ring, HostTransportStats &stats) {
-		auto &r = lane.rings[ring];
-		const auto id = r.head;
-		auto *a = lane.active.find(id);
-		++stats.visited;
-		a->in &= std::uint8_t(~(1u << ring));
-		if (--r.size)
-			r.head = a->next[ring];
-		return {id, a};
-	}
+	static std::pair<GroupId, Active *> pop(Lane &lane, int ring, HostTransportStats &stats);
 	// An Active with nothing left and in no ring goes.
-	static void settle(Lane &lane, GroupId id, const Active &a) {
-		if (!a.in && a.control.empty() && a.data.empty() && !a.outstanding)
-			lane.active.erase(id);
-	}
+	static void settle(Lane &lane, GroupId id, const Active &a);
 	// A removed node's queued frames go, each counted dropped.
-	static void drop(Loop &here, Lane &lane) {
-		for (auto &[id, a] : lane.active) {
-			here.stats.dropped += a.control.size() + a.data.size();
-			here.stats.uncredited -= a.outstanding;
-		}
-		lane.active.clear();
-		for (auto &r : lane.rings)
-			r = {};
-	}
+	static void drop(Loop &here, Lane &lane);
 	// A batch's records join what the lane owes (Owing).
-	void owe(Lane &lane, std::vector<Owed> owed, HostTransportStats &stats) {
-		const auto held = lane.owed.held();
-		stats.unanswered += lane.owed.add(std::move(owed), options_.closes);
-		stats.owed += lane.owed.held();
-		stats.owed -= held;
-	}
+	void owe(Lane &lane, std::vector<Owed> owed, HostTransportStats &stats);
 	// A connection begins or ends: it carries no open, nothing is outstanding or owed, and the
 	// rings are rebuilt from what is queued.
-	void reset(Lane &lane, HostTransportStats &stats) {
-		lane.opened.clear();
-		lane.arriving.clear();
-		lane.grouped = false;
-		stats.owed -= lane.owed.held();
-		lane.owed.clear();
-		for (auto &r : lane.rings)
-			r = {};
-		for (auto &[id, a] : lane.active) {
-			stats.uncredited -= a.outstanding;
-			a.outstanding = 0;
-			a.in = 0;
-		}
-		std::vector<GroupId> idle;
-		for (auto &[id, a] : lane.active) {
-			if (!a.control.empty())
-				push(lane, control_ring, id, a);
-			if (data_ready(a))
-				push(lane, data_ring, id, a);
-			if (!a.in && a.control.empty() && a.data.empty())
-				idle.push_back(id);
-		}
-		for (auto id : idle)
-			lane.active.erase(id);
-	}
+	void reset(Lane &lane, HostTransportStats &stats);
 
-	void enqueue(std::uint32_t k, std::vector<Outgoing> frames) {
-		auto &here = loops_[k];
-		std::vector<std::pair<kronuz::consensus::NodeId, LinkLane>> touched;
-		for (auto &f : frames) {
-			auto &lane = here.lanes[{f.node, f.lane}];
-			auto &a = lane.active[f.group];
-			const bool data = f.kind == FrameKind::data;
-			a.open = f.open;
-			if (data ? a.queued && a.queued + f.frame.size() > options_.data_queue : a.control.size() >= options_.control_queue) {
-				++here.stats.dropped;
-			} else {
-				a.queued += data ? f.frame.size() : 0;
-				(data ? a.data : a.control).push_back(std::move(f.frame));
-				if (!data || data_ready(a))
-					push(lane, data ? data_ring : control_ring, f.group, a);
-			}
-			settle(lane, f.group, a);
-			if (touched.empty() || touched.back() != std::pair{f.node, f.lane})
-				touched.emplace_back(f.node, f.lane);
-		}
-		for (auto &[node, lane] : touched)
-			pump(k, node, lane);
-	}
+	void enqueue(std::uint32_t k, std::vector<Outgoing> frames);
 	// Whether a live link of the lane counts: every link does but a Bulk one whose call table an end
 	// drained, which waits for its replacement (rpc-lane.md, D2). A closing link counts until it ends.
-	bool counted(std::uint32_t k, kronuz::consensus::NodeId node, LinkLane which, const Lane &lane) {
-		const auto counts = [&](const Link *link) {
-			if (which != LinkLane::Bulk)
-				return true;
-			const auto it = loops_[k].rpc.find(node);
-			return it == loops_[k].rpc.end() || !it->second.is_retired(*link);
-		};
-		if (lane.link && counts(lane.link))
-			return true;
-		return std::any_of(lane.later.begin(), lane.later.end(), [&](const Later &l) { return counts(l.link); });
-	}
+	bool counted(std::uint32_t k, kronuz::consensus::NodeId node, LinkLane which, const Lane &lane);
 	// Feeds the lane's connections, and dials when no link of it counts.
-	void pump(std::uint32_t k, kronuz::consensus::NodeId node, LinkLane which) {
-		auto &here = loops_[k];
-		auto &lane = here.lanes[{node, which}];
-		feed_all(k, lane);
-		if (counted(k, node, which, lane) || lane.dialing || here.stopping)
-			return;
-		if (const auto now = here.at.scheduler.now(); now < lane.dial_after) {
-			// What waits on Bulk dials once the spacing passes, not at its calls' deadlines.
-			if (which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {
-				here.rpc[node].redial = rpc::Clock::now() + std::chrono::nanoseconds(lane.dial_after - now);
-				arm(k, node);
-			}
-			return;
-		}
-		lane.dialing = true;
-		task::spawn(here.at.scheduler, dial(*here.links, node, which),
-					[this, k, node, which](std::exception_ptr, std::optional<Dialed> dialed) {
-						auto &lane = loops_[k].lanes[{node, which}];
-						lane.dialing = false;
-						const auto now = loops_[k].at.scheduler.now();
-						lane.lost_since = dialed == Dialed::lost ? (lane.lost_since ? lane.lost_since : now) : 0;
-						if (counted(k, node, which, lane) || dialed == Dialed::up)
-							return;
-						lane.dial_after = now + std::uint64_t(std::chrono::nanoseconds(options_.redial).count());
-						if (which != LinkLane::Bulk)
-							return;  // Control's frames dial again with the group's next send (Raft resends)
-						auto &peer = loops_[k].rpc[node];
-						if (dialed != Dialed::lost)
-							fail_again(peer);
-						if (waiting(k, node)) {
-							peer.redial = rpc::Clock::now() + options_.redial;  // calls wait to their deadlines
-							arm(k, node);
-						}
-					});
-	}
+	void pump(std::uint32_t k, kronuz::consensus::NodeId node, LinkLane which);
 	// On Bulk to `node`: calls or a hold wait for a connection, or groups' frames (a transfer's)
 	// after lost dials, a peer's hello refusing the redial while its old link reads out: a window
 	// of dead_after and one redial spacing from the first, as the old link reads out or dies by then.
-	bool waiting(std::uint32_t k, kronuz::consensus::NodeId node) {
-		auto &here = loops_[k];
-		const auto &peer = here.rpc[node];
-		if (!peer.pending.empty() || peer.holds)
-			return true;
-		const auto it = here.lanes.find({node, LinkLane::Bulk});
-		if (it == here.lanes.end() || it->second.active.empty() || !it->second.lost_since)
-			return false;
-		const auto window = std::chrono::nanoseconds(options_.links.connection.dead_after + options_.redial).count();
-		return here.at.scheduler.now() - it->second.lost_since < std::uint64_t(window);
-	}
+	bool waiting(std::uint32_t k, kronuz::consensus::NodeId node);
 	// Links::dial in its halves: failed when it made no connection (refused, unreachable, or the
 	// TLS handshake failed), lost when the hellos did not make it the link (the peer's dial won,
 	// or they failed).
 	enum class Dialed { up, lost, failed };
-	static task::task<Dialed> dial(Links &links, kronuz::consensus::NodeId node, LinkLane which) {
-		auto connection = co_await links.connect(node, which);
-		if (!connection)
-			co_return links.find(node, which) ? Dialed::lost : Dialed::failed;
-		co_return co_await links.offer(node, which, std::move(connection)) ? Dialed::up : Dialed::lost;
-	}
-	std::size_t put(std::uint32_t k, Lane &lane, std::string_view frame) {
-		lane.link->connection->send(frame);
-		++loops_[k].stats.sent;
-		return frame.size();
-	}
+	static task::task<Dialed> dial(Links &links, kronuz::consensus::NodeId node, LinkLane which);
+	std::size_t put(std::uint32_t k, Lane &lane, std::string_view frame);
 	// Once the connection's queue is out, hands it up to `feed` bytes: control frames first, then
 	// credit and closed, then data frames, so a control frame waits behind at most one data frame
 	// and never behind what the lane owes. Each frame takes the head of one ring: no group is
 	// looked at but the one it sends.
-	void feed(std::uint32_t k, Lane &lane) {
-		auto &connection = *lane.link->connection;
-		if (connection.queued() || connection.draining())
-			return;
-		auto &stats = loops_[k].stats;
-		// D1: on Bulk the lane's small frames go first, and its chunks alternate with groups' data.
-		rpc::Lane *calls = lane.link->lane == LinkLane::Bulk ? rpc_lane(k, *lane.link) : nullptr;
-		for (std::size_t fed = 0; fed < options_.feed;) {
-			if (calls && calls->small_ready()) {
-				fed += put_rpc(k, connection, *calls->next());
-				continue;
-			}
-			if (lane.rings[control_ring].size) {
-				auto [id, a] = pop(lane, control_ring, stats);
-				fed += open_first(k, lane, id, *a);
-				const auto frame = std::move(a->control.front());
-				a->control.pop_front();
-				fed += put(k, lane, frame);
-				if (!a->control.empty())
-					push(lane, control_ring, id, *a);
-				settle(lane, id, *a);
-				continue;
-			}
-			if (!lane.owed.empty()) {
-				fed += repay(k, lane, stats);
-				continue;
-			}
-			if (calls && calls->chunk_ready() && (lane.lane_turn || !lane.rings[data_ring].size)) {
-				fed += put_rpc(k, connection, *calls->next());
-				lane.lane_turn = false;
-				continue;
-			}
-			if (!lane.rings[data_ring].size)
-				break;
-			auto [id, a] = pop(lane, data_ring, stats);
-			fed += open_first(k, lane, id, *a);
-			const auto frame = std::move(a->data.front());
-			a->data.pop_front();
-			a->queued -= frame.size();
-			a->outstanding += frame.size();
-			stats.uncredited += frame.size();
-			fed += put(k, lane, frame);
-			lane.lane_turn = true;
-			if (data_ready(*a))
-				push(lane, data_ring, id, *a);
-			settle(lane, id, *a);
-		}
-		if (calls && calls->drained() && !calls->small_ready() && !calls->chunk_ready()) {
-			++loops_[k].lane_stats.retired;  // T8: what is queued, then close_notify
-			connection.close();
-		}
-	}
+	void feed(std::uint32_t k, Lane &lane);
 	// A later link of the lane: its call table's frames alone, small ones first (D1's order without
 	// groups), and the graceful close once it is drained.
-	void feed_calls(std::uint32_t k, const Link &link) {
-		auto &connection = *link.connection;
-		auto *calls = connection.queued() || connection.draining() ? nullptr : rpc_lane(k, link);
-		if (!calls)
-			return;
-		for (std::size_t fed = 0; fed < options_.feed && (calls->small_ready() || calls->chunk_ready());)
-			fed += put_rpc(k, connection, *calls->next());
-		if (calls->drained() && !calls->small_ready() && !calls->chunk_ready()) {
-			++loops_[k].lane_stats.retired;
-			connection.close();
-		}
-	}
+	void feed_calls(std::uint32_t k, const Link &link);
 	// Every link of the lane: the group link with its groups, each later link with its calls.
-	void feed_all(std::uint32_t k, Lane &lane) {
-		if (lane.link)
-			feed(k, lane);
-		for (std::size_t i = 0; i < lane.later.size(); ++i)
-			feed_calls(k, *lane.later[i].link);
-	}
+	void feed_all(std::uint32_t k, Lane &lane);
 	// The link `link` of its lane can write again.
-	void drained_out(std::uint32_t k, const Link &link) {
-		auto &lane = loops_[k].lanes[{link.peer, link.lane}];
-		if (lane.link == &link)
-			feed(k, lane);
-		else if (std::any_of(lane.later.begin(), lane.later.end(), [&](const Later &l) { return l.link == &link; }))
-			feed_calls(k, link);
-	}
+	void drained_out(std::uint32_t k, const Link &link);
 	// The next record owed: its credit, then its closed. The records go once all are repaid.
-	std::size_t repay(std::uint32_t k, Lane &lane, HostTransportStats &stats) {
-		const auto held = lane.owed.held();
-		const auto o = lane.owed.next();
-		const auto id = o.group;
-		++stats.visited;
-		stats.owed += lane.owed.held();
-		stats.owed -= held;
-		std::size_t fed = 0;
-		std::string frame;
-		if (o.bytes) {
-			frame.push_back(char(FrameKind::credit));
-			kronuz::journal::put64(frame, id);
-			kronuz::journal::put64(frame, o.bytes);
-			fed += put(k, lane, frame);
-		}
-		if (o.close) {
-			frame.assign(1, char(FrameKind::closed));
-			kronuz::journal::put64(frame, id);
-			fed += put(k, lane, frame);
-		}
-		return fed;
-	}
+	std::size_t repay(std::uint32_t k, Lane &lane, HostTransportStats &stats);
 	// Before a group's frame: its open, unless the connection carries the group's latest one.
-	std::size_t open_first(std::uint32_t k, Lane &lane, GroupId group, const Active &a) {
-		lane.grouped = true;
-		auto &carried = lane.opened[group];
-		if (carried == a.open.serial)
-			return 0;
-		carried = a.open.serial;
-		return put(k, lane, encode_open(group, a.open.open));
-	}
+	std::size_t open_first(std::uint32_t k, Lane &lane, GroupId group, const Active &a);
 
-	void established(std::uint32_t k, const Link &link) {
-		auto &lane = loops_[k].lanes[{link.peer, link.lane}];
-		++loops_[k].stats.links;
-		lane.lost_since = 0;
-		lane.confirm_until = 0;
-		if (lane.link) {
-			lane.later.push_back({&link});  // the group link still runs: a replacement (A lane's links)
-		} else {
-			lane.link = &link;
-			++lane.generation;
-			reset(lane, loops_[k].stats);
-		}
-		link.connection->on_read = [this, k, &link] { read(k, link); };
-		link.connection->on_drained = [this, k, &link] { drained_out(k, link); };
-		// A handshake begun before a rotating reload makes a link that moves at once (Rotation).
-		const bool moved = link.rotation < loops_[k].links->rotation();
-		if (link.lane == LinkLane::Bulk)
-			open_rpc(k, link, moved);
-		if (moved)
-			rotate(k, link);
-		feed_all(k, lane);
-	}
+	void established(std::uint32_t k, const Link &link);
 	// On loop k, a rotating reload: each link made under an older context moves.
-	void rotate_links(std::uint32_t k, std::chrono::milliseconds by) {
-		auto &here = loops_[k];
-		here.rotate_by = by;
-		std::vector<const Link *> moving;
-		for (auto &[key, lane] : here.lanes) {
-			if (lane.link && lane.link->rotation < here.links->rotation())
-				moving.push_back(lane.link);
-			for (auto &l : lane.later)
-				if (l.link->rotation < here.links->rotation())
-					moving.push_back(l.link);
-		}
-		for (const auto *link : moving)
-			rotate(k, *link);
-	}
+	void rotate_links(std::uint32_t k, std::chrono::milliseconds by);
 	// A link moves off its context: on Bulk its call table drains by the rotation's drain_by and
 	// the lane dials its replacement (make-before-break), and feed closes the old link gracefully
 	// once drained; Control, or Bulk without the lane, closes gracefully now, its queued frames
 	// first. A link already closing, or that this end drained, ends as it is.
-	void rotate(std::uint32_t k, const Link &link) {
-		auto &here = loops_[k];
-		if (link.connection->draining())
-			return;
-		if (link.lane == LinkLane::Bulk)
-			if (const auto it = here.rpc.find(link.peer); it != here.rpc.end())
-				if (auto *t = it->second.table_of(link); t && t->lane) {
-					if (t->drain_by)
-						return;  // a drain under way keeps its own deadline
-					++here.stats.rotated;
-					return start_drain(k, link.peer, link, here.rotate_by, true);
-				}
-		++here.stats.rotated;
-		link.connection->close();
-	}
-	void ended(std::uint32_t k, const Link &link) {
-		auto &stats = loops_[k].stats;
-		const auto end = link.connection->end();
-		stats.dead += end == ConnectionEnd::dead;
-		stats.stuck += link.connection->stuck();
-		stats.failed += end == ConnectionEnd::failed && !link.connection->stuck();
-		auto &lane = loops_[k].lanes[{link.peer, link.lane}];
-		bool waiting = false;
-		if (auto it = loops_[k].rpc.find(link.peer); link.lane == LinkLane::Bulk && it != loops_[k].rpc.end()) {
-			close_table(it->second, link);
-			waiting = !it->second.pending.empty() || it->second.holds;  // calls its calls' done made again, or a hold
-		}
-		if (lane.link != &link) {
-			// A later link ended first: the group frames that waited on it go with it (Raft resends).
-			std::erase_if(lane.later, [&](const Later &l) { return l.link == &link; });
-			if (waiting)
-				pump(k, link.peer, link.lane);
-			return;
-		}
-		lane.link = nullptr;
-		if (!lane.later.empty()) {
-			promote(k, lane);  // a link is up: no node gone, no redial
-			return pump(k, link.peer, link.lane);
-		}
-		reset(lane, loops_[k].stats);
-		if (link.lane == LinkLane::Control && !loops_[k].stopping && end == ConnectionEnd::closed) {
-			// A graceful close (a rotation's) is no node gone: the redial decides (Node gone).
-			lane.confirm_until = loops_[k].at.scheduler.now() + ns(options_.links.connection.dead_after);
-			return confirm(k, link.peer);
-		}
-		if (!lane.active.empty() || waiting)
-			pump(k, link.peer, link.lane);
-		if (link.lane == LinkLane::Control && !loops_[k].stopping)
-			node_gone(link.peer);
-	}
+	void rotate(std::uint32_t k, const Link &link);
+	void ended(std::uint32_t k, const Link &link);
 	// The group link ended and the oldest later link takes its place: a new generation, the rings
 	// rebuilt, credit and opens reset, then the group frames read on it go through the receive
 	// path in order (A lane's links).
-	void promote(std::uint32_t k, Lane &lane) {
-		auto next = std::move(lane.later.front());
-		lane.later.erase(lane.later.begin());
-		lane.link = next.link;
-		++lane.generation;
-		reset(lane, loops_[k].stats);
-		for (const auto &frame : next.frames)
-			arrived(k, *next.link, frame);
-		post_batches(k, *next.link);
-	}
+	void promote(std::uint32_t k, Lane &lane);
 	// From any loop: every group loop hears that `node` is gone.
-	void node_gone(kronuz::consensus::NodeId node) {
-		for (std::uint32_t j = 0; j != groups_; ++j)
-			on(j, [this, j, node] {
-				auto &there = loops_[j];
-				if (there.stopping || !there.gone)
-					return;
-				++there.stats.gone;
-				there.gone(node);
-			});
-	}
+	void node_gone(kronuz::consensus::NodeId node);
 	static std::uint64_t ns(std::chrono::nanoseconds d) { return std::uint64_t(std::max<std::int64_t>(0, d.count())); }
 	// Control to `node` after a graceful close, each `redial` until its deadline: dials while no
 	// link is up, and at the deadline, with none up, reports the node gone.
-	void confirm(std::uint32_t k, kronuz::consensus::NodeId node) {
-		auto &here = loops_[k];
-		auto &lane = here.lanes[{node, LinkLane::Control}];
-		if (here.stopping || lane.link || !lane.confirm_until)
-			return;
-		const auto now = here.at.scheduler.now();
-		if (now >= lane.confirm_until) {
-			lane.confirm_until = 0;
-			return node_gone(node);
-		}
-		pump(k, node, LinkLane::Control);
-		if (!lane.confirm)
-			lane.confirm = std::make_unique<asio::steady_timer>(here.at.executor);
-		lane.confirm->expires_after(std::chrono::nanoseconds(std::min(lane.confirm_until - now, ns(options_.redial))));
-		lane.confirm->async_wait([this, k, node](asio::error_code error) {
-			if (!error)
-				confirm(k, node);
-		});
-	}
+	void confirm(std::uint32_t k, kronuz::consensus::NodeId node);
 	// On the connection's loop, each frame: credit and closed apply here; a message or an open
 	// joins its group loop's batch for this read; a lane frame goes to the call table at once (T5).
-	void arrived(std::uint32_t k, const Link &link, std::string_view frame) {
-		auto &here = loops_[k];
-		if (frame.size() >= 4 && frame.substr(0, 4) == "DTRP")
-			return rpc_arrived(k, link, frame);
-		const auto kind = frame.empty() ? 0 : int(static_cast<unsigned char>(frame[0]));
-		auto rest = frame.substr(std::min<std::size_t>(frame.size(), 1));
-		auto &lane = here.lanes[{link.peer, link.lane}];
-		if (lane.link != &link)
-			return wait_frame(k, link, lane, frame);
-		if (kind == int(FrameKind::closed) && frame.size() == closed_frame) {
-			lane.opened.erase(kronuz::journal::get64(rest));
-			++here.stats.closed;
-			return;
-		}
-		if (kind == int(FrameKind::credit) && frame.size() == 17) {
-			const auto group = kronuz::journal::get64(rest);
-			const auto bytes = kronuz::journal::get64(rest);
-			if (auto *a = lane.active.find(group)) {
-				const auto credited = std::min(bytes, a->outstanding);
-				a->outstanding -= credited;
-				here.stats.uncredited -= credited;
-				if (data_ready(*a))
-					push(lane, data_ring, group, *a);
-				settle(lane, group, *a);
-			}
-			return;
-		}
-		const bool open = kind == int(FrameKind::open) && frame.size() == open_frame;
-		if (!open && ((kind != int(FrameKind::control) && kind != int(FrameKind::data)) || frame.size() < frame_header)) {
-			++here.stats.malformed;
-			link.connection->abort();
-			return;
-		}
-		Received r;
-		r.route.group = kronuz::journal::get64(rest);
-		r.node = link.peer;
-		lane.grouped = true;
-		// The receive bound: what the group's frames hold here until its group loop takes them.
-		auto &held = lane.arriving[r.route.group];
-		if (open || kind == int(FrameKind::control)) {
-			if (held.frames >= options_.arriving) {
-				++here.stats.flooded;
-				release(lane.arriving, r.route.group, 0, 0);
-				return;
-			}
-			++held.frames;
-		} else if (held.data && held.data + frame.size() > options_.window) {
-			++here.stats.overrun;  // past the credit the sender was given
-			link.connection->abort();
-			return;
-		} else {
-			held.data += frame.size();
-		}
-		if (open) {
-			r.payload.assign(frame);
-			here.in[loop_of_group(r.route.group)].frames.emplace_back(std::move(r), true);
-			return;
-		}
-		r.route.source = kronuz::journal::get64(rest);
-		r.route.destination = kronuz::journal::get64(rest);
-		r.data = kind == int(FrameKind::data);
-		r.payload.assign(rest);
-		++here.stats.received;
-		here.in[loop_of_group(r.route.group)].frames.emplace_back(std::move(r), false);
-	}
+	void arrived(std::uint32_t k, const Link &link, std::string_view frame);
 	// A group's frame read on a later link waits there, under the receive bound as if it had
 	// arrived, until every older link of the lane ended (promote). A link of no lane's (its node
 	// removed) refuses it.
-	void wait_frame(std::uint32_t k, const Link &link, Lane &lane, std::string_view frame) {
-		auto &here = loops_[k];
-		const auto it = std::find_if(lane.later.begin(), lane.later.end(), [&](const Later &l) { return l.link == &link; });
-		if (it == lane.later.end()) {
-			++here.stats.refused;
-			return;
-		}
-		const auto kind = frame.empty() ? 0 : int(static_cast<unsigned char>(frame[0]));
-		if (kind < int(FrameKind::control) || kind > int(FrameKind::closed) || frame.size() < 9) {
-			++here.stats.malformed;
-			link.connection->abort();
-			return;
-		}
-		auto rest = frame.substr(1);
-		const auto group = kronuz::journal::get64(rest);
-		auto &held = it->held[group];
-		if (kind != int(FrameKind::data)) {
-			if (held.frames >= options_.arriving) {
-				++here.stats.flooded;
-				release(it->held, group, 0, 0);
-				return;
-			}
-			++held.frames;
-		} else if (held.data && held.data + frame.size() > options_.window) {
-			++here.stats.overrun;
-			link.connection->abort();
-			return;
-		} else {
-			held.data += frame.size();
-		}
-		it->frames.emplace_back(frame);
-	}
+	void wait_frame(std::uint32_t k, const Link &link, Lane &lane, std::string_view frame);
 	// After each read: each loop's batch goes there in one post, the reader's own delivered here.
 	// A later link's group frames wait (wait_frame), so it posts none.
-	void read(std::uint32_t k, const Link &link) {
-		auto &lane = loops_[k].lanes[{link.peer, link.lane}];
-		if (lane.link != &link)
-			return;
-		post_batches(k, link);
-		feed(k, lane);  // credit that arrived in this read
-	}
-	void post_batches(std::uint32_t k, const Link &link) {
-		auto &here = loops_[k];
-		const auto generation = here.lanes[{link.peer, link.lane}].generation;
-		bool any = false;
-		for (std::uint32_t to = 0; to != loops_.size(); ++to) {
-			auto &batch = here.in[to];
-			if (batch.frames.empty())
-				continue;
-			if (!any)
-				++here.stats.reads;  // before its posts, so a reader loading posts first sees at most L - 1 a read
-			any = true;
-			batch.from = k;
-			batch.peer = {link.peer, link.lane, generation};
-			batch.limits = link.remote.limits;
-			auto moved = std::move(batch);
-			batch = Batch{};
-			if (to == k) {
-				deliver(k, std::move(moved));
-			} else {
-				++here.stats.posts;
-				on(to, [this, to, moved = std::move(moved)]() mutable { deliver(to, std::move(moved)); });
-			}
-		}
-	}
+	void read(std::uint32_t k, const Link &link);
+	void post_batches(std::uint32_t k, const Link &link);
 	// On the group's loop: each open checked, each message frame through the per-frame rule to
 	// the host; then the batch's data credit and the groups it refused back to its connection.
-	void deliver(std::uint32_t k, Batch batch) {
-		auto &here = loops_[k];
-		auto &connection = here.opened[{batch.peer.node, batch.peer.lane}];
-		if (batch.peer.generation > connection.generation) {
-			connection.generation = batch.peer.generation;
-			connection.groups.clear();
-		}
-		const bool current = batch.peer.generation == connection.generation;
-		std::vector<Owed> owed;  // a run of one group's frames shares a record
-		auto owe_for = [&](GroupId group) -> Owed & {
-			if (owed.empty())
-				owed.reserve(batch.frames.size());
-			if (owed.empty() || owed.back().group != group)
-				owed.push_back({group});
-			return owed.back();
-		};
-		for (auto &[r, open] : batch.frames) {
-			const auto *stored = here.stored.find(r.route.group);
-			if (open) {
-				auto &o = owe_for(r.route.group);
-				++o.frames;
-				if (!opening(here, stored, current, connection, r.route.group, r.payload))
-					o.close = true;
-				continue;
-			}
-			bool taken = false;
-			try {
-				auto *opened = stored && current ? connection.groups.find(r.route.group) : nullptr;
-				switch (admit(r.route, r.node, stored ? stored->incarnation : 0, opened != nullptr, options_.member_of)) {
-				case Admission::admitted:
-					report(here, *opened, r.route, batch.limits);
-					taken = here.deliver && here.deliver(r);
-					here.stats.refused += !taken;
-					break;
-				case Admission::unstored:
-					++here.stats.unstored;
-					owe_for(r.route.group).close = true;
-					break;
-				case Admission::unopened:
-					++here.stats.unopened;
-					owe_for(r.route.group).close = true;
-					break;
-				case Admission::misrouted:
-					++here.stats.misrouted;
-					break;
-				case Admission::spoofed:
-					++here.stats.spoofed;
-					break;
-				}
-			} catch (...) {
-				++here.stats.refused;
-			}
-			if (r.data)
-				owe_for(r.route.group).bytes += frame_header + r.payload.size();
-			else
-				++owe_for(r.route.group).frames;
-		}
-		if (owed.empty())
-			return;
-		auto grant = [this, from = batch.from, peer = batch.peer, owed = std::move(owed)]() mutable {
-			auto &lane = loops_[from].lanes[{peer.node, peer.lane}];
-			if (lane.generation != peer.generation || !lane.link)
-				return;  // the connection the frames came on ended; its credit went with it
-			for (const auto &o : owed)
-				release(lane.arriving, o.group, o.bytes, o.frames);  // the group loop took them: the receive bound releases them
-			owe(lane, std::move(owed), loops_[from].stats);
-			feed(from, lane);
-		};
-		if (batch.from == k)
-			grant();
-		else
-			on(batch.from, std::move(grant));
-	}
+	void deliver(std::uint32_t k, Batch batch);
 
 	// A source's node limits, once per connection, before its first admitted frame there.
-	static void report(Loop &here, kronuz::consensus::NodeId &last, const Route &route, const kronuz::consensus::Limits &limits) {
-		if (last == route.source || !here.report)
-			return;
-		last = route.source;
-		here.report(route.group, {route.source, limits});
-	}
+	static void report(Loop &here, kronuz::consensus::NodeId &last, const Route &route, const kronuz::consensus::Limits &limits);
 	// A peer's open on its connection: it opens the group there when the group is stored here and
 	// every field matches; otherwise it closes it there (false: tell the peer).
-	bool opening(Loop &here, const Stored *stored, bool current, Opened &connection, GroupId group, std::string_view frame) {
-		const auto open = decode_open(frame);
-		if (!stored) {
-			++here.stats.unstored;
-			return false;
-		}
-		if (!current) {
-			++here.stats.mismatched;
-			return false;  // a stale connection's open changes nothing on the current one
-		}
-		if (!open || open_fault(options_.open_of(group), open->second)) {
-			connection.groups.erase(group);
-			++here.stats.mismatched;
-			return false;
-		}
-		(void)connection.groups[group];  // an open again keeps the source already reported
-		++here.stats.opens;
-		return true;
-	}
+	bool opening(Loop &here, const Stored *stored, bool current, Opened &connection, GroupId group, std::string_view frame);
 
 	// The RPC lane (docs/mechanisms/rpc-lane.md, On Bulk), on the connection's loop.
-	rpc::Lane *rpc_lane(std::uint32_t k, const Link &link) {
-		const auto it = loops_[k].rpc.find(link.peer);
-		auto *t = it != loops_[k].rpc.end() ? it->second.table_of(link) : nullptr;
-		return t ? t->lane.get() : nullptr;
-	}
-	const rpc::Lane *lane_of(RpcCall c) const {
-		const auto &here = loops_[bulk_loop_of_node(c.node)];
-		const auto it = here.rpc.find(c.node);
-		if (it == here.rpc.end())
-			return nullptr;
-		const auto call = it->second.calls.find(c.id);
-		return call != it->second.calls.end() && call->second.handle ? call->second.on : nullptr;
-	}
+	rpc::Lane *rpc_lane(std::uint32_t k, const Link &link);
+	const rpc::Lane *lane_of(RpcCall c) const;
 	rpc::Lane *lane_of(RpcCall c) { return const_cast<rpc::Lane *>(std::as_const(*this).lane_of(c)); }
 	rpc::Handle handle_of(RpcCall c) const { return loops_[bulk_loop_of_node(c.node)].rpc.at(c.node).calls.at(c.id).handle; }
 	// A call's done, wrapped: the call leaves its peer's table and is counted, then the caller's runs.
-	std::function<void(const rpc::Status &)> ending(std::uint32_t k, RpcCall c, std::function<void(const rpc::Status &)> done) {
-		return [this, k, c, done = std::move(done)](const rpc::Status &status) {
-			auto &here = loops_[k];
-			if (auto it = here.rpc.find(c.node); it != here.rpc.end())
-				it->second.calls.erase(c.id);
-			++here.lane_stats.outcomes[std::size_t(status.outcome)];
-			if (done)
-				done(status);
-			arm(k, c.node);  // the last call's end starts lane_idle
-		};
-	}
+	std::function<void(const rpc::Status &)> ending(std::uint32_t k, RpcCall c, std::function<void(const rpc::Status &)> done);
 	// call(); with `again`, a fetch's second ask, which only a connection that comes up takes: a
 	// dial that makes none, or the end of its wait, ends it connection_aborted.
 	RpcCall place(kronuz::consensus::NodeId node, rpc::MethodId method, rpc::CallOptions options, std::string request,
-				  rpc::Events events, bool again) {
-		const auto total = options.total.value_or(request.size());
-		if (!method || request.size() > rpc::chunk_bytes || !options.window || request.size() > total)
-			throw std::invalid_argument("host transport: rpc call");
-		const auto k = bulk_loop_of_node(node);
-		auto &here = loops_[k];
-		const RpcCall c{node, ++here.rpc_ids};
-		++here.lane_stats.calls;
-		events.done = ending(k, c, std::move(events.done));
-		if (here.stopping || !here.links->routed(node)) {
-			events.done({rpc::Outcome::not_connected});
-			return c;
-		}
-		if (here.draining) {
-			events.done({rpc::Outcome::not_processed});
-			return c;
-		}
-		auto &peer = here.rpc[node];
-		peer.calls[c.id] = {};
-		if (peer.current.lane && !peer.current.lane->draining())
-			begin(peer, c.id, {method, std::move(options), std::move(request), std::move(events)}, again);
-		else
-			peer.pending.push_back({c.id, {method, options, std::move(request), std::move(events)},
-									options.deadline - rpc::Clock::now(), false, again});
-		pump(k, node, LinkLane::Bulk);
-		arm(k, node);
-		return c;
-	}
+				  rpc::Events events, bool again);
 	// Hands a call to the peer's current table; its done may run within, and leaves no handle behind.
-	static void begin(RpcPeer &peer, std::uint64_t id, Made made, bool again) {
-		auto *on = peer.current.lane.get();
-		const auto h = on->call(made.method, std::move(made.options), std::move(made.request), std::move(made.events));
-		if (auto it = peer.calls.find(id); it != peer.calls.end())
-			it->second = {on, h, again, it->second.unread};
-	}
+	static void begin(RpcPeer &peer, std::uint64_t id, Made made, bool again);
 	// Ends every call still waiting for a connection; a fetch's second ask connection_aborted.
-	static void fail(RpcPeer &peer, rpc::Outcome outcome) {
-		auto pending = std::move(peer.pending);
-		peer.pending.clear();
-		for (auto &p : pending)
-			p.call.events.done({p.again ? rpc::Outcome::connection_aborted : outcome});
-	}
+	static void fail(RpcPeer &peer, rpc::Outcome outcome);
 	// A dial made no connection: each fetch's second ask waiting for one ends connection_aborted.
-	static void fail_again(RpcPeer &peer) {
-		std::vector<rpc::Events> ended;
-		std::erase_if(peer.pending, [&](Pending &p) {
-			if (p.again)
-				ended.push_back(std::move(p.call.events));
-			return p.again;
-		});
-		for (auto &events : ended)
-			events.done({rpc::Outcome::connection_aborted});
-	}
+	static void fail_again(RpcPeer &peer);
 	// A Bulk link is up: its call table, at the version the hellos agreed (T1), takes the calls
 	// that waited for it, unless it moves at once (`moved`): they wait for the redial. A link with
 	// the lane off ends them protocol_not_supported.
-	void open_rpc(std::uint32_t k, const Link &link, bool moved) {
-		auto &peer = loops_[k].rpc[link.peer];
-		if (peer.current.link)
-			close_table(peer, *peer.current.link);  // none counts when Links takes a new link
-		peer.current.link = &link;
-		peer.redial.reset();
-		peer.idle.reset();
-		if (!link.rpc)
-			return fail(peer, rpc::Outcome::protocol_not_supported);
-		auto options = options_.rpc.lane;
-		options.version = link.rpc;
-		options.late = late_rule;
-		const auto node = link.peer;
-		peer.current.lane = std::make_unique<rpc::Lane>(
-			link.dialed, rpc::Pools{serving_, calling_, outgoing_}, options,
-			[this, k, &link](const rpc::Incoming &in) { return accept_rpc(k, link, in); },
-			[this, k](std::function<void()> f) { on(k, std::move(f)); }, [this, k, node] { rpc_ready(k, node); });
-		peer.current.lane->on_requeue(
-			[this, k, node, lane = peer.current.lane.get()](rpc::Requeued r) { requeued(k, node, *lane, std::move(r)); });
-		if (!moved) {
-			auto pending = std::move(peer.pending);
-			peer.pending.clear();
-			for (auto &p : pending)
-				if (peer.current.lane)
-					begin(peer, p.id, std::move(p.call), p.again);
-		}
-		if (loops_[k].draining)
-			start_drain(k, node, link, options_.rpc.drain_deadline);
-		arm(k, node);
-	}
+	void open_rpc(std::uint32_t k, const Link &link, bool moved);
 	// D7: a call `lane` handed back, never processed by the peer (a drain at either end, or its
 	// connection's end before its Call queued), goes to the current table, or waits for one, a
 	// fetch's second ask still one; when this host drains it ends not_processed, and not_connected
 	// once it stops or the node is removed. D8: the second hand-back by a peer's Drain that read
 	// none of this end's Calls ends it not_processed: that peer takes no call (its drain()).
-	void requeued(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Lane &lane, rpc::Requeued r) {
-		auto &here = loops_[k];
-		auto &peer = here.rpc[node];
-		const auto it = std::find_if(peer.calls.begin(), peer.calls.end(),
-									 [&](const auto &c) { return c.second.on == &lane && c.second.handle == r.handle; });
-		if (it == peer.calls.end())
-			return r.events.done({rpc::Outcome::not_processed});  // no place of its own: never dropped
-		const auto id = it->first;
-		if (here.stopping || !here.links->routed(node) || here.draining)
-			return r.events.done({here.draining && !here.stopping ? rpc::Outcome::not_processed : rpc::Outcome::not_connected});
-		if (r.unread && std::exchange(it->second.unread, true))
-			return r.events.done({rpc::Outcome::not_processed});
-		++here.lane_stats.requeued;
-		it->second.on = nullptr;
-		it->second.handle = 0;
-		Made made{r.method, r.options, std::move(r.request), std::move(r.events)};
-		if (peer.current.lane && !peer.current.lane->draining())
-			return begin(peer, id, std::move(made), it->second.again);
-		peer.pending.push_back({id, std::move(made), r.options.deadline - rpc::Clock::now(), false, it->second.again});
-		arm(k, node);  // its deadline, and the redial
-	}
+	void requeued(std::uint32_t k, kronuz::consensus::NodeId node, const rpc::Lane &lane, rpc::Requeued r);
 	// Sends `link`'s Drain (D4) and retires its table (rpc-lane.md, D2): feed closes the connection
 	// once it is drained, and it aborts `by` later if it is not (`rotating`: a rotation's, counted).
 	// A table the peer drained first is drained here too, since the peer sends no Call after its
 	// Drain. New calls go to the replacement, which a rotation dials at once and any other drain
 	// while anything waits.
 	void start_drain(std::uint32_t k, kronuz::consensus::NodeId node, const Link &link, std::chrono::milliseconds by,
-					 bool rotating = false) {
-		auto &here = loops_[k];
-		auto &peer = here.rpc[node];
-		auto *t = peer.table_of(link);
-		if (!t || !t->lane || t->drain_by)
-			return;
-		++here.lane_stats.drains;
-		peer.idle.reset();
-		t->rotating = rotating;
-		t->drain_by = rpc::Clock::now() + by;
-		auto *lane = t->lane.get();
-		retire(k, node, link);
-		lane->drain();
-		rpc_ready(k, node);
-		if (!here.draining && (rotating || waiting(k, node)))  // a rotation dials its replacement at once
-			pump(k, node, LinkLane::Bulk);
-		arm(k, node);
-	}
+					 bool rotating = false);
 	// The current table moves to the retired ones and its link stops counting (D2).
-	void retire(std::uint32_t k, kronuz::consensus::NodeId node, const Link &link) {
-		auto &peer = loops_[k].rpc[node];
-		if (peer.current.link != &link)
-			return;
-		peer.retired.push_back(std::move(peer.current));
-		peer.current = {};
-		loops_[k].links->supersede(link);
-	}
+	void retire(std::uint32_t k, kronuz::consensus::NodeId node, const Link &link);
 	// D7: the peer's Bulk connection carries no group, no hold, no call and nothing waiting.
-	bool lane_idle(std::uint32_t k, kronuz::consensus::NodeId node, const RpcPeer &peer) const {
-		if (!peer.current.lane || peer.holds || !peer.calls.empty() || !peer.pending.empty())
-			return false;
-		const auto it = loops_[k].lanes.find({node, LinkLane::Bulk});
-		return it != loops_[k].lanes.end() && it->second.link == peer.current.link && !it->second.grouped;
-	}
+	bool lane_idle(std::uint32_t k, kronuz::consensus::NodeId node, const RpcPeer &peer) const;
 	// A fetch across its calls: the first, and one more when a connection ends under it.
 	struct Fetch {
 		kronuz::consensus::NodeId node = 0;
@@ -1889,305 +869,32 @@ class HostTransport {
 		bool over = false, asked_again = false;
 	};
 	// One call of a fetch, on the connection to its node now or the next one.
-	void ask(std::uint32_t k, const std::shared_ptr<Fetch> &state) {
-		rpc::Events events;
-		events.body = [this, state](std::string_view bytes, bool) {
-			if (state->over)
-				return;
-			if (state->bytes.size() + bytes.size() > options_.rpc.fetch_bytes) {
-				state->over = true;
-				return stop(state->call, rpc::Code::message_size);
-			}
-			state->bytes.append(bytes);
-			consume(state->call, bytes.size());
-		};
-		events.done = [this, k, state](const rpc::Status &status) {
-			if (!ended_under(status))
-				return end(k, *state, status);
-			if (state->asked_again || rpc::Clock::now() >= state->deadline)
-				return end(k, *state, {rpc::Outcome::connection_aborted});
-			state->asked_again = true;  // a read is safe to ask again: the next connection serves it
-			state->bytes.clear();
-			on(k, [this, k, state] {
-				auto &here = loops_[k];
-				if (here.stopping || here.draining || !here.links->routed(state->node))
-					return end(k, *state, {rpc::Outcome::connection_aborted});
-				++here.lane_stats.fetches_asked_again;
-				ask(k, state);
-			});
-		};
-		const auto size = state->name.size();
-		state->call = place(state->node, fetch_method, {.deadline = state->deadline, .total = size}, state->name,
-							std::move(events), state->asked_again);
-	}
+	void ask(std::uint32_t k, const std::shared_ptr<Fetch> &state);
 	// A fetch's call ended with its connection, its Call gone out (connection_aborted). One still
 	// waiting on the lane when the connection ends is handed back and placed again (requeued).
 	static bool ended_under(const rpc::Status &status) { return status.outcome == rpc::Outcome::connection_aborted; }
 	// A fetch's last call ended: it frees its `fetches` slot, and `done` gets the outcome.
-	void end(std::uint32_t k, Fetch &state, const rpc::Status &status) {
-		using std::errc;
-		auto &here = loops_[k];
-		if (auto it = here.rpc.find(state.node); it != here.rpc.end() && it->second.fetching)
-			--it->second.fetching;
-		switch (status.outcome) {
-		case rpc::Outcome::ok:
-			return fetched(k, state, {}, std::move(state.bytes));
-		case rpc::Outcome::error:
-			if (status.code == std::uint32_t(fetch_missing))
-				return fetched(k, state, {}, std::nullopt);
-			if (status.code == std::uint32_t(rpc::Code::overloaded))
-				return fetched(k, state, std::make_error_code(errc::resource_unavailable_try_again), std::nullopt);
-			return fetched(k, state, std::make_error_code(errc::io_error), std::nullopt);
-		case rpc::Outcome::cancel:  // this end's stop: past fetch_bytes, or the deadline after the Call left
-			if (status.code == std::uint32_t(rpc::Code::deadline_exceeded))
-				return fetched(k, state, std::make_error_code(errc::timed_out), std::nullopt);
-			return fetched(k, state, std::make_error_code(state.over ? errc::message_size : errc::io_error), std::nullopt);
-		case rpc::Outcome::timed_out:
-			return fetched(k, state, std::make_error_code(errc::timed_out), std::nullopt);
-		case rpc::Outcome::not_processed:
-			return fetched(k, state, std::make_error_code(errc::resource_unavailable_try_again), std::nullopt);
-		case rpc::Outcome::connection_aborted:
-			return fetched(k, state, std::make_error_code(errc::connection_aborted), std::nullopt);
-		default:
-			return fetched(k, state, std::make_error_code(errc::not_connected), std::nullopt);
-		}
-	}
+	void end(std::uint32_t k, Fetch &state, const rpc::Status &status);
 	// A fetch's end: its done runs on the loop, never within the call that ended it.
-	void fetched(std::uint32_t k, Fetch &state, std::error_code e, std::optional<std::string> bytes) {
-		on(k, [done = std::move(state.done), e, bytes = std::move(bytes)]() mutable { done(e, std::move(bytes)); });
-	}
+	void fetched(std::uint32_t k, Fetch &state, std::error_code e, std::optional<std::string> bytes);
 	// `link` ended, or its node was removed: its table's calls end connection_aborted, and those
 	// whose Call never queued are handed back (requeued).
-	static void close_table(RpcPeer &peer, const Link &link) {
-		Table t;
-		if (peer.current.link == &link) {
-			t = std::move(peer.current);
-			peer.current = {};
-			peer.idle.reset();
-		} else if (const auto it = std::find_if(peer.retired.begin(), peer.retired.end(), [&](const Table &r) { return r.link == &link; });
-				   it != peer.retired.end()) {
-			t = std::move(*it);
-			peer.retired.erase(it);
-		}
-		if (t.lane)
-			t.lane->close();
-	}
-	static void close_tables(RpcPeer &peer) {
-		if (peer.current.link)
-			close_table(peer, *peer.current.link);
-		while (!peer.retired.empty())
-			close_table(peer, *peer.retired.front().link);
-	}
-	std::optional<rpc::Events> accept_rpc(std::uint32_t k, const Link &link, const rpc::Incoming &in) {
-		const auto serve = serves_.find(in.method);
-		if (serve == serves_.end())
-			return std::nullopt;
-		auto &here = loops_[k];
-		const auto node = link.peer;
-		const RpcCall c{node, ++here.rpc_ids};
-		auto &peer = here.rpc[node];
-		peer.calls[c.id] = {rpc_lane(k, link), in.handle};
-		std::optional<rpc::Events> events;
-		try {
-			events = serve->second(c, in);
-		} catch (...) {
-			peer.calls.erase(c.id);
-			throw;  // the call table fails the call alone (handler_failed)
-		}
-		if (!events) {
-			peer.calls.erase(c.id);
-			return std::nullopt;
-		}
-		++here.lane_stats.served;
-		events->done = ending(k, c, std::move(events->done));
-		return events;
-	}
+	static void close_table(RpcPeer &peer, const Link &link);
+	static void close_tables(RpcPeer &peer);
+	std::optional<rpc::Events> accept_rpc(std::uint32_t k, const Link &link, const rpc::Incoming &in);
 	// Method 1's server (D8): the name, then the file's bytes under the call's credit, or
 	// fetch_missing, handler_failed (the reader or the read threw, or the read's size differs),
 	// message_size (over fetch_bytes, before it is read) or overloaded (the reply does not fit the
 	// serving pool). The reply's bytes count in the serving pool from before the read until the
 	// call ends, so what a peer holds by not reading stays within rpc_serving_bytes.
-	std::optional<rpc::Events> serve_fetch(RpcCall c, const rpc::Incoming &in) {
-		if (in.total > rpc::chunk_bytes)
-			return std::nullopt;
-		struct State {
-			std::string name, bytes;
-			rpc::Charge held;
-			std::size_t sent = 0;
-			bool replying = false;
-		};
-		auto state = std::make_shared<State>();
-		auto pump = [this, c, state] {
-			while (state->replying && state->sent < state->bytes.size()) {
-				const auto n = std::min(sendable(c), state->bytes.size() - state->sent);
-				if (!n)
-					return;
-				write(c, state->bytes.substr(state->sent, n), state->sent + n == state->bytes.size());
-				state->sent += n;
-			}
-		};
-		rpc::Events events;
-		events.credit = pump;
-		events.body = [this, c, state, pump](std::string_view bytes, bool end) {
-			state->name.append(bytes);
-			consume(c, bytes.size());
-			if (!end)
-				return;
-			std::optional<FetchFile> file;
-			try {
-				file = options_.rpc.reader(state->name);
-			} catch (...) {
-				return stop(c, rpc::Code::handler_failed);
-			}
-			if (!file)
-				return stop(c, fetch_missing);
-			if (file->size > options_.rpc.fetch_bytes)
-				return stop(c, rpc::Code::message_size);
-			if (file->size) {
-				const auto n = std::size_t(file->size);
-				if (!serving_.try_acquire(n, n))
-					return stop(c, rpc::Code::overloaded);
-				state->held = rpc::Charge(serving_, n);
-				try {
-					state->bytes = file->read();
-				} catch (...) {
-					return stop(c, rpc::Code::handler_failed);
-				}
-				if (state->bytes.size() != file->size)
-					return stop(c, rpc::Code::handler_failed);
-			}
-			total(c, file->size);
-			if (!file->size)
-				return write(c, {}, true);
-			state->replying = true;
-			pump();
-		};
-		events.done = [state](const rpc::Status &) {
-			std::string().swap(state->bytes);
-			state->held = {};
-		};
-		return events;
-	}
+	std::optional<rpc::Events> serve_fetch(RpcCall c, const rpc::Incoming &in);
 	// The lane has a frame to write: the connection is fed once the running work yields.
-	void rpc_ready(std::uint32_t k, kronuz::consensus::NodeId node) {
-		auto &peer = loops_[k].rpc[node];
-		if (std::exchange(peer.feeding, true))
-			return;
-		on(k, [this, k, node] {
-			loops_[k].rpc[node].feeding = false;
-			feed_all(k, loops_[k].lanes[{node, LinkLane::Bulk}]);
-		});
-	}
-	std::size_t put_rpc(std::uint32_t k, Connection &connection, rpc::Outgoing out) {
-		connection.send(out.bytes);
-		auto &stats = loops_[k].lane_stats;
-		++stats.frames_out;
-		stats.bytes_out += out.bytes.size();
-		return out.bytes.size();  // the frame's charge returns here, at the connection's queue
-	}
-	void rpc_arrived(std::uint32_t k, const Link &link, std::string_view frame) {
-		auto &here = loops_[k];
-		auto *lane = link.lane == LinkLane::Bulk ? rpc_lane(k, link) : nullptr;
-		if (lane) {
-			++here.lane_stats.frames_in;
-			here.lane_stats.bytes_in += frame.size();
-			try {
-				lane->receive(frame);
-				// The peer's Drain: the link stops counting here too, and the replacement takes new calls (D2).
-				if (auto &peer = here.rpc[link.peer]; peer.current.link == &link && peer.current.lane->draining()) {
-					retire(k, link.peer, link);
-					if (waiting(k, link.peer))
-						pump(k, link.peer, LinkLane::Bulk);
-				}
-				return arm(k, link.peer);
-			} catch (...) {
-				close_table(here.rpc[link.peer], link);  // D3: a frame that breaks a rule closes the connection
-			}
-		}
-		++here.stats.malformed;
-		link.connection->abort();
-	}
+	void rpc_ready(std::uint32_t k, kronuz::consensus::NodeId node);
+	std::size_t put_rpc(std::uint32_t k, Connection &connection, rpc::Outgoing out);
+	void rpc_arrived(std::uint32_t k, const Link &link, std::string_view frame);
 	// The peer's timer, at its earliest deadline: a waiting call's, the lane's, or the redial.
-	void arm(std::uint32_t k, kronuz::consensus::NodeId node) {
-		auto &here = loops_[k];
-		auto &peer = here.rpc[node];
-		if (!lane_idle(k, node, peer))
-			peer.idle.reset();
-		else if (!peer.idle)
-			peer.idle = rpc::Clock::now() + options_.rpc.idle;
-		auto next = peer.current.lane ? peer.current.lane->next_deadline() : std::nullopt;
-		const auto sooner = [&](const std::optional<rpc::Clock::time_point> &at) {
-			if (at && (!next || *at < *next))
-				next = at;
-		};
-		sooner(peer.idle);
-		for (const auto &t : peer.retired) {
-			sooner(t.lane ? t.lane->next_deadline() : std::nullopt);
-			sooner(t.drain_by);
-		}
-		for (auto &p : peer.pending)
-			if (!next || p.call.options.deadline < *next)
-				next = p.call.options.deadline;
-		if (peer.redial && (!next || *peer.redial < *next))
-			next = peer.redial;
-		if (!next || here.stopping || (peer.armed && *peer.armed <= *next))
-			return;
-		if (!peer.timer)
-			peer.timer = std::make_unique<asio::steady_timer>(here.at.executor);
-		peer.armed = next;
-		peer.timer->expires_at(*next);
-		peer.timer->async_wait([this, k, node](asio::error_code error) {
-			if (!error)
-				expire_rpc(k, node);
-		});
-	}
-	void expire_rpc(std::uint32_t k, kronuz::consensus::NodeId node) {
-		auto &peer = loops_[k].rpc[node];
-		const auto now = rpc::Clock::now();
-		peer.armed.reset();
-		std::vector<rpc::Events> due;
-		std::erase_if(peer.pending, [&](Pending &p) {
-			if (p.call.options.deadline <= now && !p.extended)
-				if (const auto more = late_rule(now - p.call.options.deadline, p.timeout); more > rpc::Clock::duration::zero()) {
-					p.call.options.deadline = now + more;
-					p.extended = true;
-				}
-			if (p.call.options.deadline > now)
-				return false;
-			due.push_back(std::move(p.call.events));
-			return true;
-		});
-		for (auto &events : due)
-			events.done({rpc::Outcome::timed_out});
-		if (peer.current.lane)
-			peer.current.lane->expire();
-		std::vector<const Link *> late;  // retired tables past their drain_by
-		for (auto &t : peer.retired) {
-			if (t.lane)
-				t.lane->expire();
-			if (t.drain_by && *t.drain_by <= now) {
-				t.drain_by = rpc::Clock::time_point::max();  // aborted once; it ends with its link
-				if (std::exchange(t.rotating, false))
-					loops_[k].stats.rotate_aborted += std::size_t(std::count_if(peer.calls.begin(), peer.calls.end(), [&](const auto &c) {
-						return c.second.handle && c.second.on == t.lane.get();
-					}));
-				late.push_back(t.link);
-			}
-		}
-		for (const auto *link : late)
-			link->connection->abort();  // the drain's calls did not end in time
-		if (peer.idle && *peer.idle <= now && lane_idle(k, node, peer))
-			start_drain(k, node, *peer.current.link, options_.rpc.drain_deadline);
-		if (peer.redial && *peer.redial <= now) {
-			peer.redial.reset();
-			if (waiting(k, node)) {
-				pump(k, node, LinkLane::Bulk);
-				if (const auto &lane = loops_[k].lanes[{node, LinkLane::Bulk}]; !counted(k, node, LinkLane::Bulk, lane) && !lane.dialing)
-					peer.redial = now + std::chrono::milliseconds(10);  // the dial's own spacing has not passed
-			}
-		}
-		arm(k, node);
-	}
+	void arm(std::uint32_t k, kronuz::consensus::NodeId node);
+	void expire_rpc(std::uint32_t k, kronuz::consensus::NodeId node);
 
 	HostTransportOptions options_;
 	rpc::ByteBudget serving_, calling_, outgoing_;  // the lane's pools, shared by every loop (D5); outlive every Lane
@@ -2228,3 +935,11 @@ inline std::optional<kronuz::consensus::Receive> receive_message(const Received 
 	}
 }
 } // namespace kronuz::consensus::transport
+
+// The member definitions, one header per mechanism (docs/dev/splits.md).
+#include "host_transport_hosting.h"
+#include "host_transport_send.h"
+#include "host_transport_links.h"
+#include "host_transport_receive.h"
+#include "host_transport_rpc.h"
+#include "host_transport_fetch.h"

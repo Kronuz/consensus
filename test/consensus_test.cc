@@ -1582,7 +1582,7 @@ void snapshot_timeout_retries() {
 
 struct SnapshotSenderFixture {
 	// With `learner`, node 4 joins voters 1-3 as a learner at the base.
-	static RecoveredState state(bool learner) {
+	static RecoveredState state(bool learner = false) {
 		auto result = empty(1); result.hard = {1, 1, 2}; result.base_index = result.applied_index = 2; result.base_term = 1; result.entries = {{3, 1, EntryKind::Command, "tail"}};
 		if (learner) { result.membership = Membership{{{1, 1}, {2, 2}, {3, 3}, {4, 4, MemberRole::Learner}}, 5}; }
 		return result;

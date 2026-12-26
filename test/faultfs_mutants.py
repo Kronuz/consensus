@@ -13,7 +13,7 @@ MUTANTS = {
         ("worker_turn.h", 1, '\tif (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }\n', ""),
     ],
     # A throw that ends the Driver's loop leaves its callers suspended (close_crash).
-    "loop-throw-suspends": ("driver.h", 1,
+    "loop-throw-suspends": ("driver_loop.h", 1,
         "} catch (...) { shutdown(); throw; }",
         "} catch (...) { throw; }",
     ),

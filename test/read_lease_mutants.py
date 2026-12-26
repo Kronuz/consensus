@@ -172,7 +172,7 @@ CASES = {
     # A read counts a learner's acknowledgement toward its quorum (D4).
     "read-counts-non-voters": ("consensus", ("include/consensus/core_reads.h", "return std::size_t(std::count_if(read.acknowledgements.begin(), read.acknowledgements.end(), [&](NodeId id) { return is_voter(id); }));", "return read.acknowledgements.size();")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
-    "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
+    "driver-serves-leases": ("driver:lease_refused", ("include/consensus/driver_calls.h", "\tif (options.timing.lease_drift) { throw", "\tif (false) { throw")),
 }
 mutant_commit.MUTANTS = {name: edit for name, (case, edit) in CASES.items()}
 

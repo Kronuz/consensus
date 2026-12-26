@@ -109,13 +109,13 @@ MUTANTS = {
     ),
     # Driver::close drops its mode: a deferred close commits its table record at once
     # (driver_close_test close_modes).
-    "close-drops-mode": ("driver.h",
-        "\t\t\tg.worker->close_mode(now ? Close::now : Close::deferred);\n",
+    "close-drops-mode": ("driver_calls.h",
+        "\t\tg.worker->close_mode(now ? Close::now : Close::deferred);\n",
         "",
     ),
     # Joined closes take the last one's mode: a deferred close joined by one made now stages
     # (driver_close_test close_modes).
-    "close-last-mode": ("driver.h",
+    "close-last-mode": ("driver_calls.h",
         "now |= x->kind == Kind::close && !x->deferred;",
         "now = x->kind == Kind::close ? !x->deferred : now;",
     ),
@@ -123,7 +123,7 @@ MUTANTS = {
     # passes (lazy_noop_test change_membership).
     # The Driver submits a lazy leader's change without its NoOp: the Core rejects it NotReady
     # (driver_test rows, lazy_change_lost).
-    "change-skips-lazy-noop": ("driver.h",
+    "change-skips-lazy-noop": ("driver_loop.h",
         "if (std::holds_alternative<ChangeMembership>(*x->event) && w.noop_deferred() && x->noop != w.term()) {",
         "if (false) {",
     ),
@@ -155,50 +155,50 @@ MUTANTS = {
         "\treturn false;\n",
     ),
     # GroupState::last reports the commit index instead of the log end.
-    "group-last-committed": ("driver.h",
+    "group-last-committed": ("driver_calls.h",
         "w.committed(), w.applied_index(), w.last_index(), w.membership()",
         "w.committed(), w.applied_index(), w.committed(), w.membership()",
     ),
     # Completion resumes the caller before it unlinks the waiter from the group.
-    "complete-resumes-before-unlink": ("driver.h",
-        "\t\tunlink(g, w);\n\t\tif (!w.claim(Waiter::completed)) { return; }\n\t\tw.error = std::move(error);\n\t\tw.home.post(w.handle);\n",
-        "\t\tif (!w.claim(Waiter::completed)) { unlink(g, w); return; }\n\t\tw.error = std::move(error);\n\t\tw.home.post(w.handle);\n\t\tunlink(g, w);\n",
+    "complete-resumes-before-unlink": ("driver_waiters.h",
+        "\tunlink(g, w);\n\tif (!w.claim(Waiter::completed)) { return; }\n\tw.error = std::move(error);\n\tw.home.post(w.handle);\n",
+        "\tif (!w.claim(Waiter::completed)) { unlink(g, w); return; }\n\tw.error = std::move(error);\n\tw.home.post(w.handle);\n\tunlink(g, w);\n",
     ),
     # A cancel's hop resumes the caller before it unlinks the waiter.
-    "hop-resumes-before-unlink": ("driver.h",
-        "\t\t\t\tif (w->owner) { w->hop_to(w->owner, *w); }\n\t\t\t\tw->home.post(w->handle);\n",
-        "\t\t\t\tauto* owner = w->owner;\n\t\t\t\tw->home.post(w->handle);\n\t\t\t\tif (owner) { w->hop_to(owner, *w); }\n",
+    "hop-resumes-before-unlink": ("driver_waiters.h",
+        "\tif (w->owner) { w->hop_to(w->owner, *w); }\n\tw->home.post(w->handle);\n",
+        "\tauto* owner = w->owner;\n\tw->home.post(w->handle);\n\tif (owner) { w->hop_to(owner, *w); }\n",
     ),
     # A waiter destroyed unresumed (teardown) stays linked.
-    "destructor-leaves-linked": ("driver.h",
-        "\t\t\tcallback.reset();  // waits for a callback running on another thread\n\t\t\tif (waiter.owner) { driver.unlink(*static_cast<Group*>(waiter.owner), waiter); }\n",
-        "\t\t\tcallback.reset();  // waits for a callback running on another thread\n",
+    "destructor-leaves-linked": ("driver_waiters.h",
+        "\tcallback.reset();  // waits for a callback running on another thread\n\tif (waiter.owner) { driver.unlink(*static_cast<Group*>(waiter.owner), waiter); }\n",
+        "\tcallback.reset();  // waits for a callback running on another thread\n",
     ),
     # Close frees the group's state while waiters are still linked.
-    "close-frees-with-waiters": ("driver.h",
-        "\t\tif (others) { return; }\n",
+    "close-frees-with-waiters": ("driver_close.h",
+        "\tif (others) { return; }\n",
         "",
     ),
     # Close after shutdown links its waiter on a loop nothing steps (ff0cdbc's close).
-    "close-after-stop-links": ("driver.h",
-        "\t\tif (stopping_) { call.fail(std::make_exception_ptr(task::cancelled{})); co_await call; co_return; }\n",
+    "close-after-stop-links": ("driver_calls.h",
+        "\tif (stopping_) { call.fail(std::make_exception_ptr(task::cancelled{})); co_await call; co_return; }\n",
         "",
     ),
     # A Sink's throw mid-batch leaves the Worker unfenced (the rest of the batch lost).
-    "sink-throw-unfenced": ("driver.h",
-        "\t\t\tw.fence(g.fence_reason);\n",
+    "sink-throw-unfenced": ("driver_loop.h",
+        "\t\tw.fence(g.fence_reason);\n",
         "",
     ),
     # leave() closes its group and deletes nothing (docs/DRIVER.md, Leave and rejoin): the host
     # keeps the closed group, so node 3's fresh create fails in driver_leave_test.
-    "leave-skips-delete": ("driver.h",
-        "\t\t\thost_.delete_group(id);\n",
+    "leave-skips-delete": ("driver_close.h",
+        "\t\thost_.delete_group(id);\n",
         "",
     ),
     # leave() fails with delete_group's EWOULDBLOCK instead of waiting for the staged records'
     # turn: driver_leave_test busy fails.
-    "leave-no-retry": ("driver.h",
-        "\t\tif (left && !stopping_ && settling(g.id, left)) { watch(g); return; }\n",
+    "leave-no-retry": ("driver_close.h",
+        "\tif (left && !stopping_ && settling(g.id, left)) { watch(g); return; }\n",
         "",
     ),
     # A local checkpoint captures none of the retained log above its boundary (msg-1).
@@ -264,9 +264,9 @@ MUTANTS = {
     ),
     # recover's gate runs after Start, once the open completes (consensus:recover-gate): a refused
     # lone voter has already campaigned and a refused follower voted (driver_test recover_gate_*).
-    "gate-after-start": ("driver.h",
-        "\t\t\t\tif (auto refused = refuse(*call.group, accept)) { call.fail(std::move(refused)); }\n\t\t\t\tcall.group->opened = true;\n\t\t\t}\n\t\t\tcatch (...) { call.fail(opening_error(id)); }\n\t\t}\n\t\tco_await call;\n",
-        "\t\t\t\tcall.group->opened = true;\n\t\t\t}\n\t\t\tcatch (...) { call.fail(opening_error(id)); }\n\t\t}\n\t\tco_await call;\n\t\tif (auto* g = live(id)) { if (auto refused = refuse(*g, accept)) { std::rethrow_exception(refused); } }\n",
+    "gate-after-start": ("driver_calls.h",
+        "\t\t\tif (auto refused = refuse(*call.group, accept)) { call.fail(std::move(refused)); }\n\t\t\tcall.group->opened = true;\n\t\t}\n\t\tcatch (...) { call.fail(opening_error(id)); }\n\t}\n\tco_await call;\n",
+        "\t\t\tcall.group->opened = true;\n\t\t}\n\t\tcatch (...) { call.fail(opening_error(id)); }\n\t}\n\tco_await call;\n\tif (auto* g = live(id)) { if (auto refused = refuse(*g, accept)) { std::rethrow_exception(refused); } }\n",
     ),
     # create_from_capture takes its group with create, whose first records (an empty checkpoint,
     # then the founding batch) are durable before the capture's artifacts: a cut between them

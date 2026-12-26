@@ -879,8 +879,10 @@ void compacted_replication() {
 	auto commit = find<Persist>(advance); check(commit && core.committed() == 2, "verified fresh Append stages commitment behind durability");
 	if (!commit) { return; } core.step(Persisted{commit->token}); core.step(Applied{4});
 	auto read = core.step(Read{80}); auto probe = append_to(read, 2); if (!probe) { throw std::runtime_error("fixture read probe"); }
-	auto no_quorum = core.step(Receive{2, AppendResponse{2, probe->rpc, false, 0, 5, probe->read_probe, LogBoundary{4, 2}}});
-	check(!find<ReadReady>(no_quorum), "compacted hint contributes no fresh read quorum");
+	// A refusal of this term and start answers a frame sent after the probe (read-lease.md).
+	auto refused = core.step(Receive{2, AppendResponse{2, probe->rpc, false, 0, 5, probe->read_probe, LogBoundary{4, 2}}});
+	check(find<ReadReady>(refused), "a compacted refusal of this start echoing the probe confirms the read");
+	core.step(Read{81});
 	auto retries = core.step(Tick{180, 100}); auto fresh = append_to(retries, 2);
 	if (!fresh) { throw std::runtime_error("fixture fresh read probe"); }
 	auto ready = core.step(Receive{2, AppendResponse{2, fresh->rpc, true, 4, 5, fresh->read_probe}});
@@ -1643,6 +1645,7 @@ void snapshot_sender_keepalive_pacing() {
 	const auto ready = [](const Actions& actions) { return std::ranges::count_if(actions, [](const Action& action) { return std::holds_alternative<ReadReady>(action); }); };
 	auto learner = append_to(fixture.election, 4);
 	check(learner && ready(core.step(Receive{4, AppendResponse{2, learner->rpc, true, learner->previous + learner->entries.size(), learner->previous + learner->entries.size() + 1, probe}})) == 0, "a learner's answer echoing the probe confirms no read (D4)");
+	check(ready(core.step(Receive{2, AppendResponse{1, rpc, true, 4, 5, probe}})) == 0, "an answer of a stale term echoing the probe confirms no read");
 	check(ready(core.step(Receive{2, AppendResponse{2, rpc, true, 4, 5, probe}})) == 10, "a snapshot peer's keepalive answer confirms every read admitted before it");
 }
 void snapshot_sender_retries_and_retention() {

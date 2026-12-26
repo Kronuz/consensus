@@ -1765,8 +1765,9 @@ private:
 		// Read leases: an rpc of this start, answered in this term (docs/mechanisms/read-lease.md).
 		const bool ours = held_ && start_ && response.start == start_;
 		if (ours) { peer.echo = std::max(peer.echo, response.rpc); }
-		// A success of this term, or any answer of this start, answers a frame sent after its probe.
-		if (response.success || ours) { acknowledge_read(source, response.read_probe); }
+		// An answer of this term echoing this start, a success or a refusal, answers a frame sent
+		// after its probe; another start's tokens restart, so its probe names no read here.
+		if (response.start == start_) { acknowledge_read(source, response.read_probe); }
 		// Preserve a keepalive's send time across replies so fixed-time callbacks cannot
 		// turn independent snapshot contact into an immediate request loop.
 		if (peer.keepalive && peer.keepalive->rpc == response.rpc) { if (ours) { credit(peer, *peer.keepalive); } return true; }

@@ -112,7 +112,7 @@ struct Cluster {
 	std::uint64_t refused_entries = 0, refused_commit = 0, refused_other = 0;
 	// With `reads`: the followers' reads (requests from first_read up) and their outcomes.
 	static constexpr RequestId first_read = 900000000;
-	std::uint64_t reads_asked = 0, reads_ready = 0;
+	std::uint64_t reads_attempted = 0, reads_asked = 0, reads_ready = 0;  // asked, taken by a Worker, ready
 	std::map<RejectReason, std::uint64_t> reads_rejected;
 	std::map<RequestId, std::uint64_t> read_taken;  // when each was taken
 	std::vector<std::uint64_t> read_delays;  // taken to ready
@@ -327,7 +327,9 @@ int main(int argc, char** argv) {
 		c.tracing = c.measuring && c.now < settle + trace;
 		if (reading && c.measuring && c.now % 20 == 0) {
 			for (auto& [id, n] : c.nodes) {
-				if (id == elected || !n.worker->ready()) { continue; }
+				if (id == elected) { continue; }
+				++c.reads_attempted;  // one per follower each 20 ms, whether its Worker takes it or not
+				if (!n.worker->ready()) { continue; }
 				if (n.worker->try_submit(Read{Cluster::first_read + c.reads_asked}) == SubmitResult::Accepted) { c.read_taken[Cluster::first_read + c.reads_asked] = c.now; ++c.reads_asked; }
 				c.drain(n);
 			}
@@ -362,7 +364,7 @@ int main(int argc, char** argv) {
 	std::printf("follower lease left at a grant: %zu grants, min %lld, p50 %lld ms\n", c.grant_left.size(),
 		(long long)(c.grant_left.empty() ? 0 : *std::min_element(c.grant_left.begin(), c.grant_left.end())), (long long)percentile(c.grant_left, 0.5));
 	if (reading) {
-		std::printf("follower reads: %llu taken, %llu ready, rejected:", (unsigned long long)c.reads_asked, (unsigned long long)c.reads_ready);
+		std::printf("follower reads: %llu attempted, %llu taken, %llu ready, rejected:", (unsigned long long)c.reads_attempted, (unsigned long long)c.reads_asked, (unsigned long long)c.reads_ready);
 		for (const auto& [reason, count] : c.reads_rejected) { std::printf(" reason %d x %llu", int(reason), (unsigned long long)count); }
 		std::printf("\n");
 		const auto within = [&](std::uint64_t bound) { return std::size_t(std::count_if(c.read_delays.begin(), c.read_delays.end(), [&](auto delay) { return delay <= bound; })); };

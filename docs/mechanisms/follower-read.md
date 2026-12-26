@@ -136,6 +136,7 @@ each mutant as a commit on REF; the plain test of its case fails there.
 | `term` | the follower's own campaign, and a higher term from another voter, refuse it at once | `campaign-keeps-reads` |
 | `identity` | answers from another peer, at another term, for another start or token are ignored; the leader's own completes | `any-peer`, `any-term` |
 | `restart` | a follower restarts in the same term while the leader holds its read unconfirmed and a write commits; its new read reuses the token; the leader's answer to the old read, below the write, does not complete it (V1) | `start-ignored` |
+| `reopen` | a leader reopens its closed term at a new start, its tokens from zero, while the other voters elect a later leader and commit a write; a delayed answer to the previous start's probe confirms no read of the new start | `success-any-start` |
 | `deadline` | an answered read whose apply never arrives, and an unanswered one whose leader heartbeats then goes silent, refuse at `send + election_max`, with the host ticking only at `next_deadline()` (V4) | `no-deadline`, `deadline-unarmed` |
 | `in-flight` | a read arriving while another's probe flies is confirmed only by its own probe; at the follower one answer completes only its read (V5) | `probe-shared`, `answer-completes-all` |
 | `refusals` | `NotReady`, `Busy` and a step-down's `NotLeader` reach the follower at once (V3) | `refusal-unsent` |
@@ -150,4 +151,7 @@ at followers too, so its read oracle now covers forwarded reads.
 A read needs no storage at any step, so a persist delays none (read-lease.md, "Reads while
 persisting"). `test/append_overlap_test.cc`'s `reads` arms check it under steady writes: at least
 95% of the reads the followers take are ready within `election_max`, their deadline, at 100-200 and
-300-600 ms persists, with and without checkpoints; `seed:N` draws other latencies.
+300-600 ms persists, with and without checkpoints; `seed:N` draws other latencies. The harness
+prints the reads asked (one per follower each 20 ms) beside those taken and ready. A Worker steps
+a leader's answer while it persists only with leases (`lease_drift`); without them the answer
+waits for the persist (D15).

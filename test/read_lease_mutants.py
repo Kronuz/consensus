@@ -96,7 +96,7 @@ CASES = {
     # compacted follower a keepalive holds its link, or displaces a held flight.
     "compacted-keepalive-held": ("lease-table", (C, "\t\t\treturn request.entries.empty();\n", "\t\t\treturn false;\n")),
     # A persisting leader asks for no Tick.
-    "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }", "if (busy()) { return maximum; }")),
+    "busy-no-deadline": ("overlap-leader", (C, "if (busy()) { return std::min(held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum, forwarded_deadline()); }", "if (busy()) { return forwarded_deadline(); }")),
     # A peer whose flight is out hears no keepalive.
     "flight-no-keepalive": ("append-overlap", (C, "\t\t\tif (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }\n", "")),
     # The Worker steps no lease part of a frame it refuses.
@@ -145,13 +145,20 @@ CASES = {
     "keepalive-no-probe": ("read-answers", (C, "\t\tconst auto probe = needed_probe(id);\n\t\tauto rpc = token(); peer.keepalive", "\t\tconst Token probe = 0;\n\t\tauto rpc = token(); peer.keepalive")),
     # A probe is acknowledged only at the answer's full step, which a persist holds.
     "ack-at-full-step": ("read-answers", [
-        (C, "\t\tif (response.success || ours) { acknowledge_read(source, response.read_probe); }\n", ""),
+        (C, "\t\tif (response.start == start_) { acknowledge_read(source, response.read_probe); }\n", ""),
         (C, "\t\tauto& peer = peers_.find(source)->second;\n\t\tauto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });\n\t\tif (at == peer.flights.end()) {",
-         "\t\tauto& peer = peers_.find(source)->second;\n\t\tif (response.success) { acknowledge_read(source, response.read_probe); }\n\t\tauto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });\n\t\tif (at == peer.flights.end()) {")]),
+         "\t\tauto& peer = peers_.find(source)->second;\n\t\tif (response.start == start_) { acknowledge_read(source, response.read_probe); }\n\t\tauto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });\n\t\tif (at == peer.flights.end()) {")]),
     # A refusal of the leader's own start (a compacted follower's keepalive answer) confirms nothing.
-    "refusal-unacked": ("read-answers", (C, "if (response.success || ours) { acknowledge_read", "if (response.success) { acknowledge_read")),
-    # Any refusal of the term confirms, one answering another start's frame too.
-    "refusal-any-start": ("read-answers", (C, "if (response.success || ours) { acknowledge_read", "if (true) { acknowledge_read")),
+    "refusal-unacked": ("read-answers", (C, "if (response.start == start_) { acknowledge_read", "if (response.success && response.start == start_) { acknowledge_read")),
+    # Any answer of the term confirms, one answering another start's frame too.
+    "refusal-any-start": ("read-answers", (C, "if (response.start == start_) { acknowledge_read", "if (true) { acknowledge_read")),
+    # F1: a success of another start confirms: after a same-term reopen, the previous start's probe.
+    "success-any-start": ("read-answers", (C, "if (response.start == start_) { acknowledge_read", "if (response.success || response.start == start_) { acknowledge_read")),
+    # A persisting leader's lease step confirms a read but answers it only at the next full step.
+    "lease-step-unready": ("read-answers", (C, "\t\t\t\tresult.done = credit_answer(receive.authenticated_peer, *response);\n\t\t\t\tready_reads(result.actions);\n",
+                                            "\t\t\t\tresult.done = credit_answer(receive.authenticated_peer, *response);\n")),
+    # A persisting follower's next_deadline() omits its forwarded reads' deadline.
+    "busy-deadline-unarmed": ("read-follower", (C, "heartbeat_deadline_ : maximum, forwarded_deadline()); }", "heartbeat_deadline_ : maximum, maximum); }")),
     # Reads complete only while nothing persists.
     "reads-wait-persist": ("read-follower", (C, "\t\tif (install_) { return; }\n\t\tif (role_ != Role::Leader) {", "\t\tif (busy()) { return; }\n\t\tif (role_ != Role::Leader) {")),
     # An Applied while a persist is outstanding completes no read.

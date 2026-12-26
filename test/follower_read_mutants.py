@@ -30,6 +30,8 @@ CASES = {
     "any-term": ("identity", (C, "|| response.term != read->term || hard_.term", "|| hard_.term")),
     # The per-start nonce is not checked: a restart's reused token matches the old answer (review V1).
     "start-ignored": ("restart", (C, "if (response.start != start_ || role_ != Role::Follower) { return; }", "if (role_ != Role::Follower) { return; }")),
+    # F1: a success of another start confirms: after a same-term reopen, the previous start's probe.
+    "success-any-start": ("reopen", (C, "if (response.start == start_) { acknowledge_read", "if (response.success || response.start == start_) { acknowledge_read")),
     # No deadline from the send to the apply (review V4).
     "no-deadline": ("deadline", (C, "if (now_ - read.sent < timing_.election_max) { return false; }", "if (true) { return false; }")),
     # The deadline is kept but not among the follower's: nothing ticks it there.

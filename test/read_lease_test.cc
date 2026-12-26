@@ -1166,6 +1166,8 @@ void read_answers() {
 	const auto at = c.clock(1);
 	auto foreign = core.lease_step(Receive{2, AppendResponse{term, first->rpc, false, 0, 1, first->read_probe, std::nullopt, first->start + 1}, {}, at});
 	check(foreign.done && sends<ReadIndexResponse>(foreign.actions) == 0, "a refusal echoing another start confirms nothing");
+	auto other = core.lease_step(Receive{2, AppendResponse{term, first->rpc, true, 0, 1, first->read_probe, std::nullopt, first->start + 1}, {}, at});
+	check(sends<ReadIndexResponse>(other.actions) == 0, "a success echoing another start confirms nothing (F1)");
 	auto refusal = core.lease_step(Receive{2, AppendResponse{term, first->rpc, false, 0, 1, first->read_probe, std::nullopt, first->start}, {}, at});
 	check(refusal.done && ready(refusal.actions, 77), "a refusal of its own start (a compacted follower's) confirms the read, answered Ready at once");
 	admitted(78);

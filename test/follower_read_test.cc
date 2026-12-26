@@ -66,6 +66,8 @@ struct Host {
 	Token nonce;
 	std::unique_ptr<Core> core;
 	std::vector<std::string> journal;
+	std::optional<RecoveredState> checkpoint;
+	std::size_t covered = 0;  // the journal records the checkpoint covers
 	std::optional<Persist> pending;
 	std::optional<Committed> applying;
 	bool auto_persist = true, auto_apply = true;
@@ -79,7 +81,8 @@ struct Host {
 	// A crash and a restart from the journal: a fresh Core, its token counter from 0, a new nonce.
 	void restart(Token next) {
 		Recovery recovery(config(id, voters), limits);
-		for (std::size_t i = 0; i < journal.size(); ++i) { recovery.replay(i + 1, journal[i]); }
+		if (checkpoint) { recovery.restore(*checkpoint, covered); }
+		for (std::size_t i = checkpoint ? covered : 0; i < journal.size(); ++i) { recovery.replay(i + 1, journal[i]); }
 		auto state = recovery.finish(journal.size());
 		core = std::make_unique<Core>(config(id, voters), std::move(state), limits, timing);
 		nonce = next; pending.reset(); applying.reset(); ready.clear(); rejected.clear();
@@ -113,6 +116,9 @@ struct Network {
 				check(!h.pending, "one disk batch outstanding");
 				h.pending = std::move(*persist);
 				if (h.auto_persist) { complete_disk(id); }
+			} else if (auto published = std::get_if<PersistCheckpoint>(&action)) {
+				h.checkpoint = published->state; h.covered = h.journal.size();
+				consume(id, h.core->step(Persisted{published->token}));
 			} else if (auto send = std::get_if<Send>(&action)) {
 				sent.push_back(Envelope{id, send->peer, send->message});
 				network.push_back(Envelope{id, send->peer, std::move(send->message)});
@@ -391,6 +397,55 @@ void restart_same_term() {
 	check(!n.host(2).ready.contains(new_read), "the old start's answer never completes the new read");
 }
 
+// F1 (correctness review): a leader that reopens its closed term is a new start whose token
+// counter restarts. A delayed answer to the previous start's probe may predate a read of the new
+// start, while the other voters elect a later leader and commit a write: it confirms no such read.
+void reopen_same_term() {
+	auto n = three();
+	n.advance(n.now + 600);  // heartbeats: the first start's tokens rise
+	n.hold = [](const Envelope& e) { const auto* a = as<AppendResponse>(e); return a && a->read_probe && e.from == 2 && e.to == 1; };
+	const auto first = n.read(1);
+	n.pump();
+	check(n.host(1).ready.contains(first), "3's answer confirms the first start's read");
+	const std::vector<Envelope> held(n.held.begin(), n.held.end());
+	n.held.clear(); n.hold = nullptr;
+	Token old_probe = 0;
+	for (const auto& e : held) { old_probe = std::max(old_probe, as<AppendResponse>(e)->read_probe); }
+	check(old_probe != 0, "2's answer to the first start's probe is held");
+	// 1 closes and reopens its term, cut off from 2 and 3: a new start, its tokens from zero.
+	auto& leader = n.core(1);
+	const auto term = leader.term();
+	n.consume(1, leader.step(LocalCheckpoint{++n.request, 1, leader.applied(), *leader.term_at(leader.applied()), config(1, 3).cluster, config(1, 3).configuration, leader.epoch()}));
+	const auto closed = n.core(1).closed_state();
+	check(closed.has_value(), "1 closes at its checkpoint");
+	if (!closed) { return; }
+	n.isolated.insert(1);
+	n.host(1).restart(1077);
+	check(n.core(1).reopen(*closed), "1 reopens its closed term");
+	n.start(1);
+	check(n.core(1).role() == Role::Leader && n.core(1).term() == term, "1 leads its term again at a new start");
+	// 2 and 3 elect a later leader and commit W; 1's clock stays at its reopen.
+	NodeId next = 0;
+	for (int i = 0; i < 100 && !next; ++i) {
+		n.now += 10; n.tick(2); n.tick(3); n.pump();
+		for (NodeId id : {2, 3}) { if (n.core(id).role() == Role::Leader && n.core(id).term() > term) { next = id; } }
+	}
+	check(next != 0, "2 and 3 elect a leader of a later term");
+	if (!next) { return; }
+	n.consume(next, n.core(next).step(Propose{++n.request, "W"}));
+	for (int i = 0; i < 10; ++i) { n.now += 10; n.tick(2); n.tick(3); n.pump(); }
+	const auto written = n.core(next).committed();
+	check(written > closed->hard.commit_index, "W commits at the later term");
+	// The reopened 1 admits a read, then 2's delayed answer to the previous start arrives.
+	const auto second = ++n.request;
+	n.consume(1, n.core(1).step(Read{second}));
+	check(!n.host(1).ready.contains(second) && !n.host(1).rejected.contains(second), "the reopened start's read waits for a quorum");
+	for (const auto& e : held) { n.consume(1, n.core(1).step(Receive{e.from, e.message})); }
+	const auto ready = n.host(1).ready.find(second);
+	check(ready == n.host(1).ready.end(), "an answer to probe " + std::to_string(old_probe) + " of the previous start confirms no read of the reopened start: " +
+		(ready == n.host(1).ready.end() ? std::string("pending") : "ready at " + std::to_string(ready->second) + ", below W at " + std::to_string(written)));
+}
+
 // A3 (review V4): one deadline, election_max from the send, covers the answer and the apply.
 void deadline() {
 	{
@@ -643,7 +698,7 @@ int main(int argc, char** argv) {
 	const std::uint64_t seeds = argc > 2 ? std::stoull(argv[2]) : 30; // fits ctest's 30 s under ASan
 	const std::pair<const char*, std::function<void()>> cases[] = {
 		{"confirmed", confirmed_after_apply}, {"stale", stale_leader}, {"lost", leader_lost}, {"term", term_change},
-		{"identity", answer_identity}, {"restart", restart_same_term}, {"deadline", deadline}, {"in-flight", in_flight},
+		{"identity", answer_identity}, {"restart", restart_same_term}, {"reopen", reopen_same_term}, {"deadline", deadline}, {"in-flight", in_flight},
 		{"refusals", refusals}, {"rest", at_rest}, {"nonce", no_nonce}, {"codec", codec}, {"randomized", [&] { randomized(seeds); }},
 	};
 	bool ran = false;

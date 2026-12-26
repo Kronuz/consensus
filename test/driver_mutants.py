@@ -53,13 +53,13 @@ MUTANTS = {
     # The closed record's hard state is merged only when the table holds the group closed, not
     # from the log's restaged record after a reopen (driver_close_test lazy_kill_after_reopen).
     "closed-table-only": [
-        ("worker.h",
-         "\t\tscheduling_.async_appends = scheduling_.async_storage = true;\n\t\tvalidate_configuration(admission);\n",
-         "\t\tscheduling_.async_appends = scheduling_.async_storage = true;\n\t\tvalidate_configuration(admission);\n\t\tmutant_host_ = &host; mutant_group_ = group;\n"),
-        ("worker.h",
-         "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n",
-         "\ttemplate <class Restore> void recover(Restore restore_application) {\n\t\tunopened();\n\t\tconst bool tabled = mutant_host_ && mutant_host_->status(mutant_group_) == kronuz::journal::GroupStatus::closed;\n"),
-        ("worker.h",
+        ("worker_open.h",
+         "\tscheduling_.async_appends = scheduling_.async_storage = true;\n\tvalidate_configuration(admission);\n",
+         "\tscheduling_.async_appends = scheduling_.async_storage = true;\n\tvalidate_configuration(admission);\n\tmutant_host_ = &host; mutant_group_ = group;\n"),
+        ("worker_open.h",
+         "inline void Worker::recover(Restore restore_application) {\n\tunopened();\n",
+         "inline void Worker::recover(Restore restore_application) {\n\tunopened();\n\tconst bool tabled = mutant_host_ && mutant_host_->status(mutant_group_) == kronuz::journal::GroupStatus::closed;\n"),
+        ("worker_open.h",
          "recovery.supersede(selected.sequence, decode_closed_hard(selected.closed, configuration_));",
          "recovery.supersede(selected.sequence, tabled ? decode_closed_hard(selected.closed, configuration_) : HardState{});"),
         ("worker.h",
@@ -68,20 +68,20 @@ MUTANTS = {
     ],
     # A close supersedes batches after a log change: a created group with founding limits forgets
     # its founding record (driver_close_test lazy_created_founding).
-    "ballot-close-ignores-log": ("worker.h",
-        "\t\treturn log_sequence_ <= frontier.base_sequence || (log_sequence_ == 1 && bare(frontier) && options_founded_);\n",
-        "\t\treturn true;\n",
+    "ballot-close-ignores-log": ("worker_close.h",
+        "\treturn log_sequence_ <= frontier.base_sequence || (log_sequence_ == 1 && bare(frontier) && options_founded_);\n",
+        "\treturn true;\n",
     ),
     # A created group closes over a founding record the options do not give: a new process
     # recovers the options' membership, not its founding limits (driver_close_test
     # lazy_created_founding).
-    "ballot-close-ignores-founding": ("worker.h",
+    "ballot-close-ignores-founding": ("worker_close.h",
         "(log_sequence_ == 1 && bare(frontier) && options_founded_)",
         "(log_sequence_ == 1 && bare(frontier))",
     ),
     # Recovery from a closed record over the founding record keeps the options' hard state, not
     # the record's: a new process re-elects the ballot's term (driver_close_test lazy_created_close).
-    "closed-founding-ignored": ("worker.h",
+    "closed-founding-ignored": ("worker_open.h",
         "recovery.supersede(at, hard);",
         "recovery.supersede(at, HardState{});",
     ),
@@ -89,14 +89,14 @@ MUTANTS = {
     # holds: one founded with limits, recovered (no founding handed to the Worker), closes over its
     # founding record and a new process loses its limits (driver_close_test
     # lazy_created_founding_recovered).
-    "founding-from-options": ("worker.h",
+    "founding-from-options": ("worker_open.h",
         "if (sequence == 1) { options_founded_ = options_record(bytes); }",
         "if (sequence == 1) { options_founded_ = options_record(initial_record()); }",
     ),
     # Recovery does not read whether the replayed founding record is the options' own: a created
     # group killed before its close is released by the next process's close (driver_close_test
     # lazy_created_killed).
-    "founding-ignores-log": ("worker.h",
+    "founding-ignores-log": ("worker_open.h",
         "if (sequence == 1) { options_founded_ = options_record(bytes); }",
         "",
     ),
@@ -133,7 +133,7 @@ MUTANTS = {
     ),
     # The continuation pack at the manifest bound before journal-clean-close (332, not 336):
     # worker_test --continuation-pack pins 1191 bytes and finds 1179.
-    "pack-pre-clean-close-bound": ("worker.h",
+    "pack-pre-clean-close-bound": ("worker_submit.h",
         "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::Journal::append_footprint(tick.appends[i].encoded_bytes).peak);",
         "pack = kronuz::journal::detail::resources_add(pack, kronuz::journal::StorageResources{24 + tick.appends[i].encoded_bytes + 332, 1});",
     ),
@@ -208,9 +208,9 @@ MUTANTS = {
     ),
     # A shared append acknowledges its record (Persisted) once staged, before its loop's turn
     # barrier makes it durable; the Driver simulation's power cuts catch it.
-    "ack-before-turn-barrier": ("worker.h",
-        "\t\t\t\tif (!io_job_->done()) {\n\t\t\t\t\tif (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }\n",
-        "\t\t\t\tif (!io_job_->done() && io_persist_token_ && store_.shared()) {\n\t\t\t\t\tauto token = *io_persist_token_; io_persist_token_.reset();\n\t\t\t\t\tingest(core_->step(current_time)); ingest(core_->step(Persisted{token})); ++foreground_; return TurnResult::Completed;\n\t\t\t\t}\n\t\t\t\tif (!io_job_->done()) {\n\t\t\t\t\tif (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }\n",
+    "ack-before-turn-barrier": ("worker_turn.h",
+        "\t\t\tif (!io_job_->done()) {\n\t\t\t\tif (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }\n",
+        "\t\t\tif (!io_job_->done() && io_persist_token_ && store_.shared()) {\n\t\t\t\tauto token = *io_persist_token_; io_persist_token_.reset();\n\t\t\t\tingest(core_->step(current_time)); ingest(core_->step(Persisted{token})); ++foreground_; return TurnResult::Completed;\n\t\t\t}\n\t\t\tif (!io_job_->done()) {\n\t\t\t\tif (io_persist_token_ && core_->busy()) { ingest(core_->step(current_time)); }\n",
     ),
     # A repair below base_index passes the Core's check (tools/mutants.sh's), which the Driver
     # simulation's repairs below a checkpoint reach.
@@ -225,7 +225,7 @@ MUTANTS = {
         "\tif (true) {\n\t\tif (auto next = removal())",
     ),
     # A leader's Tick is admitted with no reservation though its removal is due (driver_replace_test).
-    "removal-tick-unplanned": ("worker.h",
+    "removal-tick-unplanned": ("worker_submit.h",
         "plan = removal ? plan_event(ChangeMembership{0, std::move(*removal)}, false, limits_, scheduling_.retained) : EventAdmissionPlan{};",
         "plan = EventAdmissionPlan{}; (void)removal;",
     ),
@@ -233,7 +233,7 @@ MUTANTS = {
     # (driver_replace_test's seed 26 has its shape).
     "removal-unreserved": [
         ("core_drive.h", "\tif (tick) {\n\t\tif (auto next = removal())", "\tif (true) {\n\t\tif (auto next = removal())"),
-        ("worker.h", "plan = removal ? plan_event(ChangeMembership{0, std::move(*removal)}, false, limits_, scheduling_.retained) : EventAdmissionPlan{};",
+        ("worker_submit.h", "plan = removal ? plan_event(ChangeMembership{0, std::move(*removal)}, false, limits_, scheduling_.retained) : EventAdmissionPlan{};",
             "plan = EventAdmissionPlan{}; (void)removal;"),
     ],
     # Quiescence (quiescence_test): a leader takes a woken follower's unprompted acknowledgement
@@ -271,9 +271,9 @@ MUTANTS = {
     # create_from_capture takes its group with create, whose first records (an empty checkpoint,
     # then the founding batch) are durable before the capture's artifacts: a cut between them
     # reopens a fresh group at base 0, term 0 (driver_found_test cut).
-    "found-by-create": ("worker.h",
-        "\t\t\tstore_.found(identity, capture_sequence); store_.inventory_step(scheduling_.scan_entries);\n",
-        "\t\t\tstore_.create(identity); initialization_ = initial_record(); store_.inventory_step(scheduling_.scan_entries);\n",
+    "found-by-create": ("worker_open.h",
+        "\t\tstore_.found(identity, capture_sequence); store_.inventory_step(scheduling_.scan_entries);\n",
+        "\t\tstore_.create(identity); initialization_ = initial_record(); store_.inventory_step(scheduling_.scan_entries);\n",
     ),
     # A witness incarnation may become a learner or voter (R16).
     "witness-becomes-data": ("core_membership.h",

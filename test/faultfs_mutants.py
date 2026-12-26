@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # Seeds one named fault into include/consensus/ of the checkout in the current directory:
 #   test/faultfs_mutants.py NAME      (NAME "list" prints the names)
-# Each mutant is (header, search, replace); the search must occur exactly `count` times.
+# Each mutant is (header, count, search, replace), or a list of those; each search must occur
+# exactly `count` times in its header.
 import pathlib
 import sys
 
 MUTANTS = {
     # A Worker no longer fences itself when its Store was fenced under it (wave_open cut).
-    "store-fence-unnamed": ("worker.h", 2,
-        '\t\tif (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }\n',
-        "",
-    ),
+    "store-fence-unnamed": [
+        ("worker_submit.h", 1, '\tif (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }\n', ""),
+        ("worker_turn.h", 1, '\tif (store_.fenced() && !failed_) { fail("storage fenced outside worker"); }\n', ""),
+    ],
     # A throw that ends the Driver's loop leaves its callers suspended (close_crash).
     "loop-throw-suspends": ("driver.h", 1,
         "} catch (...) { shutdown(); throw; }",
@@ -40,13 +41,14 @@ def main() -> None:
     if name == "list":
         print("\n".join(MUTANTS))
         return
-    header, count, search, replace = MUTANTS[name]
-    path = pathlib.Path("include/consensus") / header
-    text = path.read_text()
-    if text.count(search) != count:
-        sys.exit(f"mutation point of {name} found {text.count(search)} times, not {count}")
-    path.write_text(text.replace(search, replace))
-    print(f"mutant {name} applied to {path}")
+    edits = MUTANTS[name] if isinstance(MUTANTS[name], list) else [MUTANTS[name]]
+    for header, count, search, replace in edits:
+        path = pathlib.Path("include/consensus") / header
+        text = path.read_text()
+        if text.count(search) != count:
+            sys.exit(f"mutation point of {name} found {text.count(search)} times, not {count}")
+        path.write_text(text.replace(search, replace))
+        print(f"mutant {name} applied to {path}")
 
 
 main()

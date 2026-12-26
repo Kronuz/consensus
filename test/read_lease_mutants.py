@@ -100,17 +100,17 @@ CASES = {
     # A peer whose flight is out hears no keepalive.
     "flight-no-keepalive": ("append-overlap", ("include/consensus/core_drive.h", "\t\tif (heartbeat && !peer.flights.empty()) { lease_keepalive(id, peer, output); }\n", "")),
     # The Worker steps no lease part of a frame it refuses.
-    "worker-no-lease-step": ("worker:--lease-slot", (W, "if (receive && timing_.lease_drift && (waiting || holds(receive->authenticated_peer))) {", "if (receive && false) {")),
+    "worker-no-lease-step": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "if (receive && timing_.lease_drift && (waiting || holds(receive->authenticated_peer))) {", "if (receive && false) {")),
     # The Worker steps a frame's lease part only while its Core persists, not while it waits on its own storage.
-    "lease-step-busy-only": ("worker:--lease-slot", (W, "(waiting || holds(receive->authenticated_peer))", "(core_->busy() || holds(receive->authenticated_peer))")),
+    "lease-step-busy-only": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "(waiting || holds(receive->authenticated_peer))", "(core_->busy() || holds(receive->authenticated_peer))")),
     # A frame passes its link's held one: the link's order breaks.
-    "held-passed": ("worker:--lease-slot", (W, "(waiting || holds(receive->authenticated_peer))", "waiting")),
+    "held-passed": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "(waiting || holds(receive->authenticated_peer))", "waiting")),
     # A done frame takes its sender's slot instead of freeing its link.
-    "done-held": ("worker:--lease-slot", (W, "\t\t\t\tif (step.done) { return SubmitResult::Accepted; }\n", "")),
+    "done-held": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "\t\t\tif (step.done) { return SubmitResult::Accepted; }\n", "")),
     # A leased Worker holds no frame it cannot step whole: the frame holds its link.
-    "lease-hold-off": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\treturn false;\n")),
+    "lease-hold-off": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "\t\tif (!timing_.lease_drift) { return false; }\n", "\t\treturn false;\n")),
     # The slot holds only while the Core persists, not while the Worker waits on its own storage.
-    "hold-busy-only": ("worker:--lease-slot", (W, "\t\t\tif (!timing_.lease_drift) { return false; }\n", "\t\t\tif (!timing_.lease_drift || !core_->busy()) { return false; }\n")),
+    "hold-busy-only": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "\t\tif (!timing_.lease_drift) { return false; }\n", "\t\tif (!timing_.lease_drift || !core_->busy()) { return false; }\n")),
     # A held frame steps while the Worker waits (its output, its storage): it is held again, and the host spins.
     "held-while-waiting": ("worker:--lease-slot", (W, "return !held_.empty() && !waits(nullptr, false);", "return !held_.empty();")),
     # A D15 chain steps while the Worker waits: held again at once, each turn reports work and the loop spins (round 6's order).
@@ -119,17 +119,17 @@ CASES = {
     "application-waits-maintenance": ("worker:--lease-slot", (W, "bool steps_application() const noexcept { return application_ && timing_.lease_drift && maintenance_io_ && !maintenance_io_->done() && output_.empty(); }",
                                                               "bool steps_application() const noexcept { return false; }")),
     # The slot holds a frame of one kind only: a failure behind a held success waits with the host.
-    "held-same-kind": ("worker:--lease-slot", (W, "if (slot == held_.end()) { held_.push_back(std::move(receive)); } else { *slot = std::move(receive); }",
+    "held-same-kind": ("worker:--lease-slot", ("include/consensus/worker_submit.h", "if (slot == held_.end()) { held_.push_back(std::move(receive)); } else { *slot = std::move(receive); }",
         "if (slot == held_.end()) { held_.push_back(std::move(receive)); } else if (slot->message.index() == receive.message.index()) { *slot = std::move(receive); } else { return false; }")),
     # A held frame steps whole with no receipt: the vote guard runs from the turn's Tick (B3).
-    "held-unstamped": ("worker:--lease-install", (W, "\t\tEvent event = std::move(held_.front()); held_.erase(held_.begin());", "\t\theld_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
+    "held-unstamped": ("worker:--lease-install", ("include/consensus/worker_submit.h", "\tEvent event = std::move(held_.front()); held_.erase(held_.begin());", "\theld_.front().at = 0; Event event = std::move(held_.front()); held_.erase(held_.begin());")),
     # A leader owing its checkpoint's cutover sends nothing while a maintenance operation is out.
-    "cutover-no-heartbeat": ("worker:--lease-slot", (W, "if (cutover_debt_) { ingest(core_->lease_tick(current_time)); } else { submit(current_time, true); }", "if (!cutover_debt_) { submit(current_time, true); }")),
+    "cutover-no-heartbeat": ("worker:--lease-slot", ("include/consensus/worker_turn.h", "if (cutover_debt_) { ingest(core_->lease_tick(current_time)); } else { submit(current_time, true); }", "if (!cutover_debt_) { submit(current_time, true); }")),
     # B6: a held frame steps after the next checkpoint or source operation: it waits out a whole checkpoint preparation.
     "held-after-preparation": ("worker:--lease-slot", [
-        (W, "\t\t\t// A held frame steps before the next checkpoint or source operation, which it would wait out.\n\t\t\tif (steps_held()) { return submit_held(); }\n", ""),
-        (W, "\t\t\tauto result = try_submit(current_time);\n\t\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle",
-            "\t\t\tif (steps_held()) { return submit_held(); }\n\t\t\tauto result = try_submit(current_time);\n\t\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle"),
+        ("include/consensus/worker_turn.h", "\t\t// A held frame steps before the next checkpoint or source operation, which it would wait out.\n\t\tif (steps_held()) { return submit_held(); }\n", ""),
+        ("include/consensus/worker_turn.h", "\t\tauto result = try_submit(current_time);\n\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle",
+            "\t\tif (steps_held()) { return submit_held(); }\n\t\tauto result = try_submit(current_time);\n\t\treturn result == SubmitResult::Accepted ? TurnResult::Idle"),
     ]),
     # Read frames take the slot: a follower's read answer waits, and a leader's read request displaces a held answer.
     "reads-held": ("worker:--lease-slot", ("include/consensus/core_lease.h", "\tif (auto request = std::get_if<ReadIndexRequest>(&message)) { return request->term <= hard_.term; }\n\tif (auto response = std::get_if<ReadIndexResponse>(&message)) { return response->term <= hard_.term; }\n", "")),

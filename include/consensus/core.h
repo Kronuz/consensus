@@ -715,11 +715,11 @@ private:
 		output.emplace_back(Send{leader_, AppendResponse{hard_.term, token(), true, last_index(), last_index() + 1, 0}});
 	}
 	// A leader at rest has nothing to send: every replica acknowledged its whole log and its
-	// commit index, its term's entry is committed, the membership in force is committed and
-	// settled, and no read, transfer or snapshot is in progress.
+	// commit index, its term's entry is committed (a lazy leader holds none, lazy-noop.md), the
+	// membership in force is committed and settled, and no read, transfer or snapshot is in progress.
 	bool leader_at_rest() const {
 		if (!timing_.quiesce || !started_ || role_ != Role::Leader || busy() || !staged_.empty() || !reads_.empty() || transfer_ || peers_.empty() || witness_self()) { return false; }
-		if (durable_.commit_index != last_index() || log_term(last_index()) != hard_.term) { return false; }
+		if (durable_.commit_index != last_index() || (log_term(last_index()) != hard_.term && !noop_deferred_)) { return false; }
 		const auto& committed = committed_membership();
 		if (committed != membership() || committed.leaving || !votes_in(committed, configuration_.local) || peers_.size() != replicas().size()) { return false; }
 		for (const auto& [id, peer] : peers_) {

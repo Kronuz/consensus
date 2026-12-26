@@ -185,8 +185,8 @@ newest frame of each sender is the one stepped. What a drop costs, by the droppe
 | A read frame of a later term | the follower's forwarded read expires `election_max` after it left, refused NotLeader |
 
 Read frames, the ones a host sends most often, never drop anything: they are done at the lease
-step. A leader admits a read at its lease step and sends its probe at the next drive; while it
-persists it sends nothing else.
+step. A leader admits a read at its lease step; while it persists its probe rides the next
+keepalive, and the read completes there too (Reads while persisting).
 
 `D` is the durable log's last index this log shares. No answer acknowledges past it: an answer at
 arrival acknowledges `min(v, D)`, where `v` is what the frame verifies (its `previous` plus the
@@ -238,14 +238,14 @@ a credit anchors at the send of a frame the peer answered):
 
 | Frame | Idle | Own batch or commit persisting, maintenance, checkpoint |
 | --- | --- | --- |
-| A keepalive's answer | stepped: credited | credited (CheckQuorum's contact, `echo`, the anchor); done |
+| A keepalive's answer | stepped: credited | credited (CheckQuorum's contact, `echo`, the anchor, its probe); done |
 | An early answer (`matched != through`), or another probe's | stepped: credited | credited; done |
 | The answer completing a flight (`matched == through`) | stepped: credited, `matched`, the commit it allows, the next flight | credited; held, stepped whole after |
 | A failure for a flight in flight | stepped: credited, rewound, resent | credited; held |
 | A superseded success acking no probe and nothing new, a superseded failure, an answer from a peer it no longer replicates to | stepped | credited; done |
 | Another superseded success | stepped: acknowledged | credited; held |
 | A later answer from the held one's sender, a success or a failure | (nothing held) | credited; replaces it |
-| A pre-vote; a ReadIndexRequest of a term at or below its own | stepped | stepped whole: refused, or the read admitted, its probe sent at the next drive; done |
+| A pre-vote; a ReadIndexRequest of a term at or below its own | stepped | stepped whole: refused, or the read admitted, its probe on the next keepalive; done |
 | Any other: a vote, SnapshotResponse, InstallRequest, a frame of another term | stepped | no lease part; held, replacing the held one |
 
 What a leader sends while it waits. With its own batch or a commit persisting: a keepalive to every
@@ -314,6 +314,36 @@ anchored on those answers ends; its own lease state starts empty. A leader's kee
 durable commit and nothing it has not persisted; a leader that crashes loses only anchors in memory,
 and its restart waits `E - d` before a TimeoutNow, as for any reopen.
 
+## Reads while persisting
+
+A ReadIndex read (follower-read.md) needs no storage at any step: its admission, its probe, the
+answers that confirm it, its completion and its deadline. Each runs where the lease step runs, so
+under steady writes a persist delays none of them. The Core takes the `Read` itself only while
+nothing persists (`Reject Busy` otherwise), as before.
+
+| Path | Without this rule | The rule |
+|---|---|---|
+| Probe sent | a read admitted at a persisting leader's lease step sends its probe at the drive after the persist; a keepalive carries no probe | a keepalive carries the newest probe its peer has not answered |
+| Probe answered | `acknowledge_read` runs at the answer's full step: an answer completing a flight is held until the persist ends, a keepalive's answer is done and confirms nothing | `credit_answer`, the answer's lease part, confirms the probe: any success of the term, or any answer echoing this start (a compacted follower refuses a keepalive with its base) |
+| Completion | `ready_reads` returns while busy: a leader answers no confirmed forwarded read, a follower completes no answered read, an `Applied` while persisting completes none | it runs while persisting (not during an install): at a leader's lease step of an answer, at a read frame's, and at an `Applied` |
+| Read limit | one answer confirms the one read whose probe it echoes, oldest first: a read every 20 ms per follower against a frame per heartbeat fills `limits.reads`, and the leader refuses `Busy` | an answer to probe `p` confirms every read whose probe is at or below `p`; the probe sent is the newest |
+| Deadline | `expire_reads` runs only at a drive: a persisting follower refuses past `send + election_max` | a busy Core's Tick (`lease_tick`) expires reads, and `next_deadline()` reports the deadline while busy |
+
+Why each is safe. A read is admitted at the commit index and takes a fresh probe from the token
+counter, which only rises within a start. A frame carrying probe `p` left after `p` was taken, so
+after every read whose probe is at or below `p` was admitted. An answer confirms the leader's term
+at the answerer when it carries that term: a success answers a frame of the term, so of this
+leadership; any answer echoing this start answers a frame of this start, and a frame of an earlier
+term of the same start carries a probe below every read of this term, which confirms none. An
+answer echoing another start may answer a frame of another incarnation, whose tokens restart, so
+only its success counts. Completion reads only the applied index and the read's index, and sends a
+`ReadIndexResponse` or a `ReadReady`: nothing it releases depends on the persist outstanding.
+
+Under `test/append_overlap_test.cc`'s `reads` arms (each follower reads every 20 ms) every read
+the followers' Cores took completed, none refused; before, 4 of 7, 6 of 52, 2 of 138 and 5 of 159.
+What remains is the follower's apply: a read completes once its follower has applied the leader's
+commit at arrival, which at 300-600 ms persists can take two of the follower's persists.
+
 ## Wire cost
 
 No message is added. Every AppendRequest carries the leader's start and the grant, with
@@ -361,4 +391,10 @@ The control frame bound grows from 76 to 108 bytes.
   left after every grant, and every write taken applied everywhere once the writes stop. Its
   `checkpoint` arm has every node take two checkpoints in the window, the second from a compacted
   log, and measures 10 s past the followers'; its `reads` arm has each follower read every 20 ms.
+- `test/read_lease_test.cc` `read-answers`, `read-follower`, `read-overlap`: reads while persisting
+  by value. A persisting leader's keepalive carries a read's probe; a refusal of another start
+  confirms nothing, one of its own start and a success confirm, answered Ready at the lease step; a
+  persisting follower completes an answered read at an applied index, and at the Applied reaching
+  it, and refuses one unanswered at its deadline; three reads at once are confirmed by one probe
+  within a heartbeat and two round trips.
 - `test/read_lease_mutants.py`: each mutant drops one rule and names the case that catches it.

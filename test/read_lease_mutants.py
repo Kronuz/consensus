@@ -24,7 +24,7 @@ CASES = {
     # A follower records a duplicate append's later answer, which a grant may then match.
     "duplicate-recorded": ("grants", (C, "if (seen != lease.newest.end() && request.rpc <= seen->second) { return false; }", "")),
     # A snapshot keepalive anchors with commit 0: its lease covers state below writes it acknowledged.
-    "keepalive-commit-zero": ("simulation", (C, "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};", "peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording()};")),
+    "keepalive-commit-zero": ("simulation", (C, "peer.keepalive = Flight{rpc, 0, 0, probe, now_, true, recording(), 0, durable_.commit_index};", "peer.keepalive = Flight{rpc, 0, 0, probe, now_, true, recording()};")),
     # A deadline a frame's time passed waits for the next one: a transfer aborts late.
     "deadline-after-frame": ("abort", (C, "const auto driven = held_ ? driven_ : now_;", "const auto driven = now_;")),
     # A restarted voter's guard does not run from its Start.
@@ -140,6 +140,28 @@ CASES = {
     "prevote-held": ("worker:--lease-slot", (C, "\t\tif (std::holds_alternative<PreVoteRequest>(message)) { return true; }\n", "")),
     # A read admitted while the leader persists sends its probe at once: the drive runs while busy.
     "admit-probes-busy": ("leader-answers", (C, "if (!busy() && peer.flights.empty() && needed) { replicate(id, peer, output, needed); }", "if (peer.flights.empty() && needed) { replicate(id, peer, output, needed); }")),
+    # Reads while persisting (read-lease.md): a keepalive carries no probe, so a persisting leader
+    # confirms no read.
+    "keepalive-no-probe": ("read-answers", (C, "\t\tconst auto probe = needed_probe(id);\n\t\tauto rpc = token(); peer.keepalive", "\t\tconst Token probe = 0;\n\t\tauto rpc = token(); peer.keepalive")),
+    # A probe is acknowledged only at the answer's full step, which a persist holds.
+    "ack-at-full-step": ("read-answers", [
+        (C, "\t\tif (response.success || ours) { acknowledge_read(source, response.read_probe); }\n", ""),
+        (C, "\t\tauto& peer = peers_.find(source)->second;\n\t\tauto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });\n\t\tif (at == peer.flights.end()) {",
+         "\t\tauto& peer = peers_.find(source)->second;\n\t\tif (response.success) { acknowledge_read(source, response.read_probe); }\n\t\tauto at = std::find_if(peer.flights.begin(), peer.flights.end(), [&](const Flight& f) { return f.rpc == response.rpc; });\n\t\tif (at == peer.flights.end()) {")]),
+    # A refusal of the leader's own start (a compacted follower's keepalive answer) confirms nothing.
+    "refusal-unacked": ("read-answers", (C, "if (response.success || ours) { acknowledge_read", "if (response.success) { acknowledge_read")),
+    # Any refusal of the term confirms, one answering another start's frame too.
+    "refusal-any-start": ("read-answers", (C, "if (response.success || ours) { acknowledge_read", "if (true) { acknowledge_read")),
+    # Reads complete only while nothing persists.
+    "reads-wait-persist": ("read-follower", (C, "\t\tif (install_) { return; }\n\t\tif (role_ != Role::Leader) {", "\t\tif (busy()) { return; }\n\t\tif (role_ != Role::Leader) {")),
+    # An Applied while a persist is outstanding completes no read.
+    "applied-waits-persist": ("read-follower", (C, "\t\tif (!busy()) { deliver(output); }\n\t\tready_reads(output);", "\t\tif (!busy()) { deliver(output); ready_reads(output); }")),
+    # A persisting follower refuses no read at its deadline.
+    "deadline-waits-persist": ("read-follower", (C, "lease_heartbeat(output); expire_reads(output); }", "lease_heartbeat(output); }")),
+    # One answer confirms only the read whose probe it echoes, oldest first.
+    "probe-exact": ("read-overlap", [
+        (C, "read.probe <= probe && read.term", "read.probe == probe && read.term"),
+        (C, "is_voter(peer)) { newest = read.probe; }", "is_voter(peer)) { return read.probe; }")]),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

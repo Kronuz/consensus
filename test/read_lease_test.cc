@@ -228,6 +228,7 @@ struct Host {
 	std::optional<Persist> pending;
 	std::vector<std::pair<NodeId, Message>> retained;  // frames waiting for the persist, with their receipt
 	std::vector<std::uint64_t> received;
+	std::map<RequestId, double> ready;  // ReadReady by request, when
 };
 struct Frame { double at; std::uint64_t seq; NodeId from, to; Message message; std::uint64_t sent; };
 
@@ -328,6 +329,8 @@ struct Cluster {
 					if (e.kind == EntryKind::Command && h.core->role() == Role::Leader && acked_indices.insert(e.index).second) { acked.emplace_back(now, e.index); }
 				}
 				step(id, Applied{c->entries.back().index});
+			} else if (auto r = std::get_if<ReadReady>(&a)) {
+				check(h.core->applied() >= r->index && h.ready.emplace(r->request, now).second, "a read completes once, at an applied index");
 			} else if (auto f = std::get_if<Fenced>(&a)) {
 				check(false, "a replica fenced: " + f->reason);
 			}
@@ -1126,6 +1129,124 @@ void leader_answers() {
 	check(ready, "read: after the persist its probe goes and the read is answered Ready at the commit it arrived to (below x): " + d.state(1));
 }
 
+// Read confirmation needs no storage (read-lease.md, "Reads while persisting"). Leader, by value:
+// a read admitted while it persists rides the next keepalive's probe; an answer of its term that
+// echoes the probe confirms the read at the lease step, a success or a refusal of its own start,
+// never a refusal of another start; and the confirmed read is answered while it still persists.
+void read_answers() {
+	auto c = three();
+	auto& core = c.core(1);
+	c.isolated = {2, 3};  // 1's frames are recorded, not delivered
+	c.host(1).hold_disk = true;
+	c.propose(1, "x");
+	check(core.busy(), "1 persists x");
+	const auto term = core.term();
+	const auto admitted = [&](Token token) {
+		auto read = core.lease_step(Receive{2, ReadIndexRequest{term, 5, token}, {}, c.clock(1)});
+		check(read.done && read.actions.empty(), "read " + std::to_string(token) + ": admitted at the lease step, done");
+	};
+	// The keepalive to 2 sent after `from`, once 1's heartbeat falls due.
+	const auto keepalive = [&](std::size_t from) {
+		c.run_until(c.now + 120);
+		std::optional<AppendRequest> found;
+		for (std::size_t k = from; k < c.sent.size(); ++k) {
+			auto r = std::get_if<AppendRequest>(&c.sent[k].message);
+			if (c.sent[k].from == 1 && c.sent[k].to == 2 && r && r->previous == 0 && r->entries.empty() && !found) { found = *r; }
+		}
+		return found;
+	};
+	const auto ready = [&](const Actions& actions, Token token) {
+		auto r = find<ReadIndexResponse>(actions);
+		return r && r->token == token && r->start == 5 && r->result == ReadIndexReply::Ready && r->index > 0;
+	};
+	admitted(77);
+	auto first = keepalive(c.sent.size());
+	check(first && first->read_probe != 0, "a keepalive sent while 1 persists carries the read's probe: " + std::to_string(first ? first->read_probe : 0));
+	if (!first) { return; }
+	const auto at = c.clock(1);
+	auto foreign = core.lease_step(Receive{2, AppendResponse{term, first->rpc, false, 0, 1, first->read_probe, std::nullopt, first->start + 1}, {}, at});
+	check(foreign.done && sends<ReadIndexResponse>(foreign.actions) == 0, "a refusal echoing another start confirms nothing");
+	auto refusal = core.lease_step(Receive{2, AppendResponse{term, first->rpc, false, 0, 1, first->read_probe, std::nullopt, first->start}, {}, at});
+	check(refusal.done && ready(refusal.actions, 77), "a refusal of its own start (a compacted follower's) confirms the read, answered Ready at once");
+	admitted(78);
+	auto second = keepalive(c.sent.size());
+	check(second && second->read_probe > first->read_probe, "the next keepalive carries the later read's probe");
+	if (!second) { return; }
+	auto success = core.lease_step(Receive{2, AppendResponse{term, second->rpc, true, 0, 1, second->read_probe, std::nullopt, second->start}, {}, c.clock(1)});
+	check(success.done && ready(success.actions, 78), "its success confirms the later read at the lease step");
+	check(core.busy() && core.committed() < core.last_index(), "both while 1 still persists x: " + c.state(1));
+}
+
+// Follower, by value: a read answered Ready while its batch persists completes at once when its
+// index is applied, and on the Applied that reaches it, still persisting; one never answered is
+// refused at its deadline, a Tick still persisting, and next_deadline() reports it.
+void read_follower() {
+	Solo s;
+	s.step(Tick{0, 1500}); s.step(Start{11});
+	s.append(2, 1, 1, 50);
+	auto& core = *s.core;
+	const auto entry = [](Index i, const char* p) { return Entry{i, 1, EntryKind::Command, p}; };
+	s.receive(2, AppendRequest{1, 2, 0, 0, 0, 0, {entry(1, "a")}, 0, 22, {}}, 100);
+	s.receive(2, AppendRequest{1, 3, 1, 1, 1, 0, {}, 1, 22, {}}, 150);
+	check(core.committed() == 1 && core.applied() == 0, "1 commits, delivered, not yet applied");
+	std::vector<Token> tokens;
+	for (RequestId request : {900, 901, 902}) {
+		auto out = core.step(Read{request});
+		auto* r = find<ReadIndexRequest>(out);
+		check(r && r->start == 11, "read " + std::to_string(request) + " goes to 2");
+		tokens.push_back(r ? r->token : 0);
+	}
+	auto persisting = core.step(Receive{2, AppendRequest{1, 4, 1, 1, 1, 0, {entry(2, "b")}, 1, 22, {}}, {}, 200});
+	check(core.busy(), "entry 2 persists");
+	const auto completes = [](const Actions& actions, RequestId request) {
+		for (const auto& a : actions) { if (auto r = std::get_if<ReadReady>(&a); r && r->request == request && r->index == 1) { return true; } }
+		return false;
+	};
+	auto answered = core.lease_step(Receive{2, ReadIndexResponse{1, 11, tokens[0], ReadIndexReply::Ready, 1}, {}, 210});
+	check(answered.done && !completes(answered.actions, 900), "read 900 is answered at index 1, above its applied index: it waits");
+	auto applied = core.step(Applied{1});
+	check(core.busy() && completes(applied, 900), "the Applied of 1, while entry 2 persists, completes read 900");
+	auto late = core.lease_step(Receive{2, ReadIndexResponse{1, 11, tokens[1], ReadIndexReply::Ready, 1}, {}, 220});
+	check(core.busy() && late.done && completes(late.actions, 901), "read 901, answered at an applied index while entry 2 persists, completes at once");
+	const auto due = 150 + lease_timing.election_max;
+	check(core.next_deadline() == due, "read 902's deadline is the next while entry 2 persists: " + std::to_string(core.next_deadline()));
+	auto early = core.step(Tick{due - 1, 1500});
+	auto expired = core.step(Tick{due, 1500});
+	const auto refused = [](const Actions& actions) {
+		for (const auto& a : actions) { if (auto r = std::get_if<Reject>(&a); r && r->request == 902 && r->reason == RejectReason::NotLeader) { return true; } }
+		return false;
+	};
+	check(!refused(early) && core.busy() && refused(expired), "read 902 is refused NotLeader at its send plus election_max, still persisting");
+}
+
+// End to end: while the leader persists, a follower's reads complete within a heartbeat and two
+// round trips, three of them at once confirmed by one probe round.
+void read_overlap() {
+	auto c = three();
+	c.retain = true;
+	c.host(1).hold_disk = true;
+	c.propose(1, "held");
+	check(c.core(1).busy(), "1 persists");
+	const auto from = c.sent.size();
+	const double asked = c.now;
+	for (RequestId request : {900, 901, 902}) { c.step(2, Read{request}); }
+	c.run_until(c.now + 300);
+	const double bound = double(lease_timing.heartbeat) + 4 * c.latency;
+	for (RequestId request : {900, 901, 902}) {
+		auto it = c.host(2).ready.find(request);
+		check(it != c.host(2).ready.end() && it->second - asked <= bound,
+			"read " + std::to_string(request) + " completes within " + std::to_string(bound) + " ms: " + (it == c.host(2).ready.end() ? std::string("never") : std::to_string(it->second - asked)));
+	}
+	double last = 0;
+	for (const auto& [request, at] : c.host(2).ready) { last = std::max(last, at); }
+	std::set<Token> probes;  // those 1 sent before the last read completed
+	for (std::size_t k = from; k < c.sent.size(); ++k) {
+		auto r = std::get_if<AppendRequest>(&c.sent[k].message);
+		if (c.sent[k].from == 1 && r && r->read_probe && c.sent[k].at - c.latency <= last) { probes.insert(r->read_probe); }
+	}
+	check(c.core(1).busy() && probes.size() == 1, "one probe confirms the three while 1 persists: " + std::to_string(probes.size()) + " probes");
+}
+
 // The crash model (A3): 2's disk holds its batch while 3 is cut off; 2's answers acknowledge only
 // what it made durable, so 1 commits nothing on them. 2 crashes and restarts from its disk: every
 // acknowledged write is on a durable quorum, its guard runs from its Start, and the group writes.
@@ -1179,6 +1300,7 @@ int main(int argc, char** argv) {
 		{"identity", identity}, {"transfer-wait", transfer_wait}, {"lone-restart", lone_restart}, {"at-zero", at_zero},
 		{"overlap", overlap}, {"keepalive", keepalive}, {"overlap-leader", overlap_leader}, {"overlap-crash", overlap_crash},
 		{"overlap-answer", overlap_answer}, {"lease-table", lease_table}, {"leader-answers", leader_answers},
+		{"read-answers", read_answers}, {"read-follower", read_follower}, {"read-overlap", read_overlap},
 	};
 	bool ran = false;
 	for (const auto& [name, run] : cases) {

@@ -374,6 +374,7 @@ public:
 			if (auto request = std::get_if<AppendRequest>(&receive.message)) { result.done = lease_append(receive.authenticated_peer, *request, result.actions); }
 			else if (auto response = std::get_if<AppendResponse>(&receive.message); response && role_ == Role::Leader && response->term == hard_.term) {
 				result.done = credit_answer(receive.authenticated_peer, *response);
+				ready_reads(result.actions);
 			}
 			else if (!resting_ && storage_free(receive.message)) { step_storage_free(receive.authenticated_peer, receive.message, result.actions); result.done = true; }
 		}
@@ -381,8 +382,8 @@ public:
 		return result;
 	}
 	// Read leases: a Tick that drives nothing, a busy Core's Tick and the one the Worker steps while it
-	// owes the Core's next persistence to a checkpoint's capture: the clock, and a leased leader's
-	// keepalives once its heartbeat is due (lease_heartbeat).
+	// owes the Core's next persistence to a checkpoint's capture: the clock, a leased leader's
+	// keepalives once its heartbeat is due (lease_heartbeat), and forwarded reads' deadlines.
 	Actions lease_tick(Tick tick) {
 		Actions output;
 		if (retiring_ || role_ == Role::Fenced) { return output; }
@@ -423,14 +424,14 @@ public:
 	}
 	// The earliest Tick time (as Tick::now) at which a Tick changes Core's state beyond its clock
 	// (docs/mechanisms/deadlines.md); `maximum` when none would: before Start, while a persistence
-	// is outstanding (its Persisted is the next event; a leased leader's heartbeat still falls due,
-	// for its keepalives), fenced, retiring, at rest, or a member that never campaigns. A host that
+	// is outstanding (its Persisted is the next event; a leased leader's heartbeat and a forwarded
+	// read's deadline still fall due), fenced, retiring, at rest, or a member that never campaigns. A host that
 	// ticks by then delays nothing; an earlier Tick is harmless.
 	// Retirement, a D3 removal and a witness's hand-off are due at once; a follower's deadlines and
 	// a leader's heartbeat may be past; a leader's others count only while ahead of the clock.
 	std::uint64_t next_deadline() const {
 		if (!started_ || retiring_ || role_ == Role::Fenced) { return maximum; }
-		if (busy()) { return held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum; }
+		if (busy()) { return std::min(held_ && role_ == Role::Leader && !install_ && !peers_.empty() ? heartbeat_deadline_ : maximum, forwarded_deadline()); }
 		if (entries_.retired_entries() || !staged_.empty()) { return now_; }  // a step retires a slice of erased entries; a Tick persists staged proposals
 		if (resting_) { return maximum; }
 		if (role_ != Role::Leader) { return std::min({is_voter(configuration_.local) && hard_.term != maximum ? election_deadline_ : maximum, acknowledge_at_, install_deadline(), forwarded_deadline()}); }
@@ -763,11 +764,13 @@ private:
 		base_membership_ = membership_at(through);
 		configs_.erase(configs_.begin(), configs_.upper_bound(through));
 	}
+	// The newest probe `peer` has not answered: one answer confirms every read admitted before it.
 	Token needed_probe(NodeId peer) const {
+		Token newest = 0;
 		for (const auto& read : reads_) {
-			if (acknowledged(read) < quorum() && !read.acknowledgements.contains(peer) && is_voter(peer)) { return read.probe; }
+			if (acknowledged(read) < quorum() && !read.acknowledgements.contains(peer) && is_voter(peer)) { newest = read.probe; }
 		}
-		return 0;
+		return newest;
 	}
 	// A read counts acknowledgements only from voters of the membership in force (D4).
 	std::size_t acknowledged(const PendingRead& read) const {
@@ -888,7 +891,7 @@ private:
 		if ((!held_ && tick.now < now_) || tick.election_delay < timing_.election_min || tick.election_delay > timing_.election_max) { return false; }
 		now_ = std::max(now_, tick.now); election_delay_ = tick.election_delay; return true;
 	}
-	void lease_tick(const Tick& tick, Actions& output) { if (clock(tick)) { lease_heartbeat(output); } }
+	void lease_tick(const Tick& tick, Actions& output) { if (clock(tick)) { lease_heartbeat(output); expire_reads(output); } }
 	void handle(Tick tick, Actions& output) {
 		if (busy()) { lease_tick(tick, output); return; }
 		if (!clock(tick)) { return; }
@@ -1125,7 +1128,8 @@ private:
 			fence("invalid application completion", output); return;
 		}
 		applied_ = completion.through; delivered_through_ = 0;
-		if (!busy()) { deliver(output); ready_reads(output); }
+		if (!busy()) { deliver(output); }
+		ready_reads(output);
 	}
 	void handle(ChangeMembership change, Actions& output) {
 		auto reject = [&](RejectReason reason) { output.emplace_back(Reject{change.request, reason}); };
@@ -1761,6 +1765,8 @@ private:
 		// Read leases: an rpc of this start, answered in this term (docs/mechanisms/read-lease.md).
 		const bool ours = held_ && start_ && response.start == start_;
 		if (ours) { peer.echo = std::max(peer.echo, response.rpc); }
+		// A success of this term, or any answer of this start, answers a frame sent after its probe.
+		if (response.success || ours) { acknowledge_read(source, response.read_probe); }
 		// Preserve a keepalive's send time across replies so fixed-time callbacks cannot
 		// turn independent snapshot contact into an immediate request loop.
 		if (peer.keepalive && peer.keepalive->rpc == response.rpc) { if (ours) { credit(peer, *peer.keepalive); } return true; }
@@ -1780,13 +1786,11 @@ private:
 			// Quiescence: unprompted, it may be a woken follower's, whose timer now runs; the
 			// leader rests again only on its answer to a frame sent after this one arrived.
 			peer.told = 0; peer.woke = next_token_;
-			acknowledge_read(source, response.read_probe);
 			if (response.matched <= peer.matched) { return; }
 			acknowledge(source, peer, response.matched, output);
 		} else if (response.success) {
 			pace(peer, *at);
 			if (at->rpc > peer.woke) { peer.told = std::max(peer.told, at->commit); }
-			acknowledge_read(source, response.read_probe);
 			acknowledge(source, peer, response.matched, output);
 		} else {
 			auto flight = *at;
@@ -1825,9 +1829,10 @@ private:
 		if (!peer.blocked) { peer.retry_after = 0; }
 		if (transfer_ && transfer_->target == source) { timeout_now(output); }
 	}
+	// A frame carrying `probe` left after every read whose probe is at or below it was admitted.
 	void acknowledge_read(NodeId source, Token probe) {
 		if (!probe) { return; }
-		for (auto& read : reads_) { if (read.probe == probe && read.term == hard_.term) { read.acknowledgements.insert(source); } }
+		for (auto& read : reads_) { if (read.probe <= probe && read.term == hard_.term) { read.acknowledgements.insert(source); } }
 	}
 	void receive_message(NodeId source, SnapshotResponse response, StorageBatch&, Actions& output) {
 		if (role_ != Role::Leader || response.term != hard_.term || response.key.leader_term != durable_.term) { return; }
@@ -1991,8 +1996,9 @@ private:
 	}
 	void keepalive(NodeId id, Peer& peer, Actions& output) {
 		if (peer.keepalive && now_ - peer.keepalive->sent < timing_.heartbeat) { return; }
-		auto rpc = token(); peer.keepalive = Flight{rpc, 0, 0, 0, now_, true, recording(), 0, durable_.commit_index};
-		output.emplace_back(Send{id, AppendRequest{hard_.term, rpc, 0, 0, 0, 0, {}, 0, start_, grant(peer)}});
+		const auto probe = needed_probe(id);
+		auto rpc = token(); peer.keepalive = Flight{rpc, 0, 0, probe, now_, true, recording(), 0, durable_.commit_index};
+		output.emplace_back(Send{id, AppendRequest{hard_.term, rpc, 0, 0, 0, probe, {}, 0, start_, grant(peer)}});
 	}
 
 	void replicate(NodeId id, Peer& peer, Actions& output, Token probe) {
@@ -2075,9 +2081,10 @@ private:
 		output.emplace_back(Committed{applied_ + 1, std::move(batch)});
 	}
 	// A leader's read completes once confirmed and, if local, applied; a forwarded one is
-	// answered once confirmed. A follower's completes once its leader's index is applied.
+	// answered once confirmed. A follower's completes once its leader's index is applied. None
+	// needs storage, so a persist does not hold them (read-lease.md, "Reads while persisting").
 	void ready_reads(Actions& output) {
-		if (busy()) { return; }
+		if (install_) { return; }
 		if (role_ != Role::Leader) {
 			std::erase_if(forwarded_, [&](const ForwardedRead& read) {
 				if (!read.index || applied_ < read.index) { return false; }

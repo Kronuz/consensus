@@ -2,9 +2,9 @@
 """Writes a read-lease mutant (docs/mechanisms/read-lease.md): a commit on top of REF whose only
 change drops one rule. The plain test at it, `build/consensus_read_lease_test CASE` with the case
 named below, `build/consensus_simulation_test` for "simulation", `build/consensus_driver_test CASE` for
-"driver:CASE", `build/consensus_worker_test MODE` for "worker:MODE", or
-`build/consensus_append_overlap_test` for "append-overlap" (`campaign job submit
---fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
+"driver:CASE", `build/consensus_worker_test MODE` for "worker:MODE",
+`build/consensus_append_overlap_test` for "append-overlap", or `build/consensus_consensus_test`
+for "consensus" (`campaign job submit --fails-without --commit SHA`), proves the case catches it: a failure prints a line starting FAIL.
 
     test/read_lease_mutants.py REF NAME       prints the mutant commit's sha
     test/read_lease_mutants.py --list         names every mutant and its case"""
@@ -162,6 +162,8 @@ CASES = {
     "probe-exact": ("read-overlap", [
         (C, "read.probe <= probe && read.term", "read.probe == probe && read.term"),
         (C, "is_voter(peer)) { newest = read.probe; }", "is_voter(peer)) { return read.probe; }")]),
+    # A read counts a learner's acknowledgement toward its quorum (D4).
+    "read-counts-non-voters": ("consensus", (C, "return std::size_t(std::count_if(read.acknowledgements.begin(), read.acknowledgements.end(), [&](NodeId id) { return is_voter(id); }));", "return read.acknowledgements.size();")),
     # The Driver opens a leased group on its Scheduler's clock, which stops in suspend.
     "driver-serves-leases": ("driver:lease_refused", (D, "\t\tif (options.timing.lease_drift) { throw", "\t\tif (false) { throw")),
 }

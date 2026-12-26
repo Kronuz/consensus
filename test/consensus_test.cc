@@ -1581,11 +1581,14 @@ void snapshot_timeout_retries() {
 }
 
 struct SnapshotSenderFixture {
-	static RecoveredState state() {
-		auto result = empty(1); result.hard = {1, 1, 2}; result.base_index = result.applied_index = 2; result.base_term = 1; result.entries = {{3, 1, EntryKind::Command, "tail"}}; return result;
+	// With `learner`, node 4 joins voters 1-3 as a learner at the base.
+	static RecoveredState state(bool learner) {
+		auto result = empty(1); result.hard = {1, 1, 2}; result.base_index = result.applied_index = 2; result.base_term = 1; result.entries = {{3, 1, EntryKind::Command, "tail"}};
+		if (learner) { result.membership = Membership{{{1, 1}, {2, 2}, {3, 3}, {4, 4, MemberRole::Learner}}, 5}; }
+		return result;
 	}
 	TestCore core; SnapshotKey key{}; Actions requested, election;
-	explicit SnapshotSenderFixture(Timing timing = patient()) : core(config(1), state(), {}, timing) {
+	explicit SnapshotSenderFixture(Timing timing = patient(), bool learner = false) : core(config(1), state(learner), {}, timing) {
 		election = elect_checkpoint_fixture(core); auto first = append_to(election, 2); if (!first) { throw std::runtime_error("sender fixture initial data flight"); }
 		requested = core.step(Receive{2, AppendResponse{2, first->rpc, false, 0, 1, 0}}); auto needed = find<SnapshotNeeded>(requested); if (!needed) { throw std::runtime_error("sender fixture snapshot request"); } key = needed->key;
 	}
@@ -1623,7 +1626,7 @@ void snapshot_sender_correlation() {
 	if (probe) { auto through = probe->previous + probe->entries.size(); auto result = reader.step(Receive{2, AppendResponse{2, probe->rpc, true, through, through + 1, probe->read_probe}}); check(find<ReadReady>(result), "fresh ordinary prefix verification can complete the pending quorum read"); }
 }
 void snapshot_sender_keepalive_pacing() {
-	Timing timing = patient(); timing.rpc_timeout = 10; SnapshotSenderFixture fixture(timing); fixture.commit_healthy_peer(); auto& core = fixture.core; auto request = append_to(fixture.requested, 2);
+	Timing timing = patient(); timing.rpc_timeout = 10; SnapshotSenderFixture fixture(timing, true); fixture.commit_healthy_peer(); auto& core = fixture.core; auto request = append_to(fixture.requested, 2);
 	check(request && request->previous == 0 && request->previous_term == 0 && request->commit == 0 && request->read_probe == 0 && request->entries.empty(), "snapshot contact uses an empty independent genesis keepalive");
 	if (!request) { return; } auto rpc = request->rpc;
 	core.step(Receive{2, AppendResponse{2, rpc, true, 4, 5, 0}});
@@ -1634,8 +1637,13 @@ void snapshot_sender_keepalive_pacing() {
 	check(!append_to(core.step(Tick{110, 100}), 2), "shorter ordinary RPC timeout cannot bypass snapshot keepalive pacing");
 	auto later = core.step(Tick{120, 100}); auto refreshed = append_to(later, 2);
 	check(refreshed && refreshed->rpc != rpc && refreshed->previous == 0 && core.committed() == 4 && !find<ReadReady>(later), "periodic keepalive replacement is fresh and supplies neither replication nor read evidence");
-	fixture.ready();
-	for (std::uint64_t now = 140; now <= 400; now += 20) { auto actions = core.step(Tick{now, 100}); auto keepalive = append_to(actions, 2); check(keepalive && keepalive->previous == 0 && !keepalive->read_probe && !find<SnapshotNeeded>(actions), "source and transfer delays keep periodic contact even when replies are dropped"); }
+	fixture.ready(); const Token probe = refreshed ? refreshed->read_probe : 0;
+	check(probe != 0, "a snapshot peer's keepalive carries the pending reads' newest probe");
+	for (std::uint64_t now = 140; now <= 400; now += 20) { auto actions = core.step(Tick{now, 100}); auto keepalive = append_to(actions, 2); check(keepalive && keepalive->previous == 0 && keepalive->read_probe == probe && !find<SnapshotNeeded>(actions), "source and transfer delays keep periodic contact even when replies are dropped"); if (keepalive) { rpc = keepalive->rpc; } }
+	const auto ready = [](const Actions& actions) { return std::ranges::count_if(actions, [](const Action& action) { return std::holds_alternative<ReadReady>(action); }); };
+	auto learner = append_to(fixture.election, 4);
+	check(learner && ready(core.step(Receive{4, AppendResponse{2, learner->rpc, true, learner->previous + learner->entries.size(), learner->previous + learner->entries.size() + 1, probe}})) == 0, "a learner's answer echoing the probe confirms no read (D4)");
+	check(ready(core.step(Receive{2, AppendResponse{2, rpc, true, 4, 5, probe}})) == 10, "a snapshot peer's keepalive answer confirms every read admitted before it");
 }
 void snapshot_sender_retries_and_retention() {
 	Timing timing = patient(); timing.snapshot_timeout = 300;

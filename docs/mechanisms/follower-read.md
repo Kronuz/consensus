@@ -146,3 +146,8 @@ each mutant as a commit on REF; the plain test of its case fails there.
 
 The Driver simulation (`consensus_simulation`, through `test/driver_simulation.cc`) issues reads
 at followers too, so its read oracle now covers forwarded reads.
+
+A read needs no storage at any step, so a persist delays none (read-lease.md, "Reads while
+persisting"). `test/append_overlap_test.cc`'s `reads` arms check it under steady writes: at least
+95% of the reads the followers take are ready within `election_max`, their deadline, at 100-200 and
+300-600 ms persists, with and without checkpoints; `seed:N` draws other latencies.

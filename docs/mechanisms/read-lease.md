@@ -342,7 +342,10 @@ only its success counts. Completion reads only the applied index and the read's 
 Under `test/append_overlap_test.cc`'s `reads` arms (each follower reads every 20 ms) every read
 the followers' Cores took completed, none refused; before, 4 of 7, 6 of 52, 2 of 138 and 5 of 159.
 What remains is the follower's apply: a read completes once its follower has applied the leader's
-commit at arrival, which at 300-600 ms persists can take two of the follower's persists.
+commit at arrival, which at 300-600 ms persists can take two of the follower's persists. The arms
+fail unless at least 95% of the reads taken are ready within `election_max`, the read's deadline,
+and print the share within `l_L`: at seed 20261213 6 of 9 and 107 of 126 at 300-600 ms, all at
+100-200 ms.
 
 ## Wire cost
 

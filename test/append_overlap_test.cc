@@ -40,7 +40,9 @@
 // left, the frames a follower refused, the reads' outcomes and the persist count; with `trace`, the
 // first `trace` ms measured event by event (sends, refusals and when their frame is taken, storage
 // operations, applications, the leader's lapses).
-//   usage: append_overlap_test [min max [trace]] [checkpoint] [reads]   (ms; default 300 600, no trace)
+// `reads` also checks that at least 95% of the reads the followers take are ready within
+// election_max, and prints each read's delay from taken to ready; `seed:N` draws other latencies.
+//   usage: append_overlap_test [min max [trace]] [checkpoint] [reads] [seed:N]   (ms; default 300 600, no trace)
 #include "consensus/worker.h"
 #include "faultlab/faultfs.h"
 
@@ -92,7 +94,7 @@ struct Node {
 
 struct Cluster {
 	std::uint64_t now = 0, persist_min, persist_max;
-	std::mt19937_64 random{20261213};
+	std::mt19937_64 random;
 	std::map<NodeId, Node> nodes;
 	RequestId request = 1;
 	std::uint64_t persists = 0;
@@ -112,8 +114,10 @@ struct Cluster {
 	static constexpr RequestId first_read = 900000000;
 	std::uint64_t reads_asked = 0, reads_ready = 0;
 	std::map<RejectReason, std::uint64_t> reads_rejected;
+	std::map<RequestId, std::uint64_t> read_taken;  // when each was taken
+	std::vector<std::uint64_t> read_delays;  // taken to ready
 
-	Cluster(std::uint64_t min, std::uint64_t max) : persist_min(min), persist_max(max) {
+	Cluster(std::uint64_t min, std::uint64_t max, std::uint64_t seed) : persist_min(min), persist_max(max), random(seed) {
 		for (NodeId id = 1; id <= 3; ++id) {
 			auto& n = nodes[id]; n.id = id;
 			n.disk.make_directory("group");
@@ -145,7 +149,7 @@ struct Cluster {
 			} else if (auto range = std::get_if<Committed>(&action)) {
 				if (tracing) { trace_line("%llu applies %llu through %llu\n", now, n.id, range->entries.back().index); }
 				n.worker->applied({range->entries.back().index});
-			} else if (auto ready = std::get_if<ReadReady>(&action); ready && ready->request >= first_read) { ++reads_ready;
+			} else if (auto ready = std::get_if<ReadReady>(&action); ready && ready->request >= first_read) { ++reads_ready; read_delays.push_back(now - read_taken[ready->request]);
 			} else if (auto reject = std::get_if<Reject>(&action); reject && reject->request >= first_read) { ++reads_rejected[reject->reason];
 			} else if (auto fenced = std::get_if<Fenced>(&action)) {
 				check(false, "node " + std::to_string(n.id) + " fenced: " + fenced->reason);
@@ -243,13 +247,15 @@ template <class T> T percentile(std::vector<T> values, double p) {
 
 int main(int argc, char** argv) {
 	bool checkpointing = false, reading = false;
+	std::uint64_t seed = 20261213;  // the persist latencies' draw
 	for (; argc > 1; --argc) {
 		const std::string_view last = argv[argc - 1];
-		if (last == "checkpoint") { checkpointing = true; } else if (last == "reads") { reading = true; } else { break; }
+		if (last == "checkpoint") { checkpointing = true; } else if (last == "reads") { reading = true; }
+		else if (last.starts_with("seed:")) { seed = std::strtoull(last.data() + 5, nullptr, 10); } else { break; }
 	}
 	const std::uint64_t persist_min = argc > 2 ? std::strtoull(argv[1], nullptr, 10) : 300, persist_max = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 600;
 	const std::uint64_t trace = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 0;
-	Cluster c(persist_min, persist_max);
+	Cluster c(persist_min, persist_max, seed);
 	// Open, start and elect node 1.
 	while (c.now < 30000) {
 		c.pass();
@@ -322,7 +328,7 @@ int main(int argc, char** argv) {
 		if (reading && c.measuring && c.now % 20 == 0) {
 			for (auto& [id, n] : c.nodes) {
 				if (id == elected || !n.worker->ready()) { continue; }
-				if (n.worker->try_submit(Read{Cluster::first_read + c.reads_asked}) == SubmitResult::Accepted) { ++c.reads_asked; }
+				if (n.worker->try_submit(Read{Cluster::first_read + c.reads_asked}) == SubmitResult::Accepted) { c.read_taken[Cluster::first_read + c.reads_asked] = c.now; ++c.reads_asked; }
 				c.drain(n);
 			}
 		}
@@ -359,6 +365,14 @@ int main(int argc, char** argv) {
 		std::printf("follower reads: %llu taken, %llu ready, rejected:", (unsigned long long)c.reads_asked, (unsigned long long)c.reads_ready);
 		for (const auto& [reason, count] : c.reads_rejected) { std::printf(" reason %d x %llu", int(reason), (unsigned long long)count); }
 		std::printf("\n");
+		const auto within = [&](std::uint64_t bound) { return std::size_t(std::count_if(c.read_delays.begin(), c.read_delays.end(), [&](auto delay) { return delay <= bound; })); };
+		std::printf("read delay: p50 %llu, p95 %llu, max %llu ms; within election_max %zu, within l_L %zu\n", (unsigned long long)percentile(c.read_delays, 0.5),
+			(unsigned long long)percentile(c.read_delays, 0.95), (unsigned long long)(c.read_delays.empty() ? 0 : *std::max_element(c.read_delays.begin(), c.read_delays.end())),
+			within(lease_timing.election_max), within(l_L));
+		// A read needs no storage at any step (read-lease.md, "Reads while persisting"): nearly
+		// every read a follower takes is ready before its deadline, election_max after it left.
+		check(c.reads_asked > 0 && 100 * within(lease_timing.election_max) >= 95 * c.reads_asked,
+			"at least 95% of the followers' reads are ready within election_max: " + std::to_string(within(lease_timing.election_max)) + " of " + std::to_string(c.reads_asked));
 	}
 	std::printf("frames a follower refused while measuring: %llu with entries, %llu with a commit to learn, %llu other\n",
 		(unsigned long long)c.refused_entries, (unsigned long long)c.refused_commit, (unsigned long long)c.refused_other);

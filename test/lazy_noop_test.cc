@@ -369,6 +369,16 @@ struct Cluster {
 	}
 	void reset() { wakes = frames = dropped = 0; woke.clear(); }
 	bool rest() { for (auto& n : nodes) { if (!n->core->resting() || n->core->next_deadline() != never) { return false; } } return true; }
+	bool unarmed() { for (auto& n : nodes) { if (n->core->next_deadline() != never) { return false; } } return true; }
+	// Each replica's rest and next deadline, for a failure's message.
+	std::string state() {
+		std::string out;
+		for (auto& n : nodes) {
+			const auto at = n->core->next_deadline();
+			out += " " + std::to_string(n->fixed.local) + (n->core->resting() ? ":rest" : ":awake") + "@" + (at == never ? "never" : std::to_string(at));
+		}
+		return out + " (now " + std::to_string(now) + ")";
+	}
 };
 
 // A lone voter 1 adds learner 2 (the NoOp at 1, the change at 2) and both settle; then a new
@@ -444,7 +454,9 @@ void new_learner() {
 	c.run(10 * resting.election_max);
 	check(third.core->last_index() == 4 && third.core->committed() == 4 && third.core->leader() == 1, "the new learner matches 4 and commits it");
 	check(learner.core->last_index() == 4 && learner.core->committed() == 4, "the first learner matches 4 too");
-	check(c.rest(), "all three rest again at 4");
+	// A learner whose last frame committed the change stays awake, with no timer: its rest needs
+	// that membership durably committed (quiescence.md), and no frame follows the leader's rest.
+	check(leader.core->resting() && c.unarmed(), "the leader rests again at 4 and no replica arms a timer:" + c.state());
 	c.reset();
 	c.run(100 * resting.election_max);
 	check(c.wakes == 0 && c.frames == 0, "new_learner: " + std::to_string(c.wakes) + " wakes at rest after the change, none expected");

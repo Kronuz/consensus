@@ -33,12 +33,15 @@ is durable, with no NoOp batch after it.
 | candidate, ballot durable | elected otherwise | leader; the NoOp in its own batch, RoleChanged once durable | `lazy_noop_test several_voters`, `crash_commit_below_last`; `membership_test` (D4) |
 | candidate, ballot durable | elected, (1) but `batch_entries` 1 | leader; the NoOp in its own batch; the first write places at base + 2 | `lazy_noop_test batch_one`, `driver_close_test lazy_batch_one` |
 | deferred | Read, local or forwarded | admitted at the commit index, which is the last index (`reads_at_commit`); stays deferred | `lazy_noop_test election`, `learner_read` |
+| deferred, with learners | every learner acknowledged the last index and an append carrying the commit index | at rest ([quiescence](quiescence.md)): no heartbeat, no timer; stays deferred | `lazy_noop_test learner_rest` |
+| deferred, at rest | Propose | wakes; the NoOp and the command go to every learner, resent while one is behind; rests again once each acknowledged both | `lazy_noop_test learner_behind` |
+| deferred, at rest | ChangeMembership adding a learner | wakes; the NoOp first (NotReady), then the change; rests again once every learner, the new one too, acknowledged both | `lazy_noop_test new_learner` |
 | deferred | Propose (the staged batch's flush) | the NoOp goes ahead of the first accepted command in the same batch; not deferred | `lazy_noop_test first_write` |
 | deferred | ChangeMembership | the NoOp in its own batch; the change answers NotReady (D3(a)) and passes once the NoOp commits | `lazy_noop_test change_membership` |
 | deferred | `Driver::change_membership` admitted | AppendNoOp first, once per waiter and term; the change waits while the Core is busy with the NoOp and its commit, then the Core places it | `driver_test rows` (membership) |
 | deferred, a change waiting | a higher term before the change reaches the Core | follower; the change reaches the Core, which rejects it NotLeader, as a leader whose NoOp committed at election would | `driver_test lazy_change_lost` |
 | deferred | AppendNoOp refused (no room for the NoOp) | still deferred; the change goes to the Core, which answers LogFull | none: a lazy leader is elected with room for its NoOp, and only a write or the NoOp grows its log |
-| deferred | AppendNoOp (`Driver::append_noop`) | the NoOp in its own batch, placed like a proposal | `lazy_noop_test host_request`, `driver_close_test lazy_append_noop` |
+| deferred | AppendNoOp (`Driver::append_noop`) | the NoOp in its own batch, placed like a proposal; a leader at rest wakes, so the NoOp reaches its learners | `lazy_noop_test host_request`, `noop_at_rest`, `driver_close_test lazy_append_noop` |
 | not deferred, leader | AppendNoOp | Reject Current | same |
 | deferred | a higher term (follower()) | not deferred | `lazy_noop_test several_voters` |
 | closed record of a deferred leader | reopen, then Start | leader in the closed term, deferred | `lazy_noop_test reopen`, `driver_close_test lazy_close` |
@@ -59,9 +62,13 @@ two barriers: the batch, and the commit index after it. The NoOp takes a slot in
 staged batch's entry cap, the Worker's staged permit, the log caps and the index bound count it;
 none of them refuses the first write for it: the batch holds two entries under (1), and the log
 caps and index bound refuse a write only where an elected NoOp would have left it no room. The
-pipeline's depth and the uncommitted-entries bound do not count it, as an elected NoOp never was. `leader_at_rest` needs an entry of the term, so a lazy leader with
-learners rests only after its first write. A Tick's admission plan still reserves ballot, NoOp and
-commit, for the elections that append it.
+pipeline's depth and the uncommitted-entries bound do not count it, as an elected NoOp never was.
+A Tick's admission plan still reserves ballot, NoOp and commit, for the elections that append it.
+
+A lazy leader with learners rests with no entry of its term (`leader_at_rest`): its commit index
+is its last index, which every learner acknowledged with that commit, so it has nothing to send,
+and a read needs no learner. Every event that grows its log wakes it first (a write, a
+membership change, the host's AppendNoOp), since a leader at rest replicates nothing.
 
 ## The close over the ballot
 

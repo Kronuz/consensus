@@ -1443,7 +1443,8 @@ private:
 		if (!started_ || role_ != Role::Leader || witness_self()) { reject(RejectReason::NotLeader); return; }
 		if (!noop_deferred_) { reject(RejectReason::Current); return; }
 		Actions deferred; deferred.emplace_back(ProposalPlaced{request.request, hard_.term, last_index() + 1});
-		if (!append_noop(std::move(deferred), output)) { reject(RejectReason::LogFull); }
+		if (!append_noop(std::move(deferred), output)) { reject(RejectReason::LogFull); return; }
+		if (resting_) { wake(output); }  // at rest it replicates nothing: its learners need the NoOp
 	}
 	// A follower's read goes to its leader (docs/mechanisms/follower-read.md); a host that
 	// gave no start nonce keeps the follower's reads refused.

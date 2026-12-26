@@ -6,6 +6,12 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#consensus) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-26
+
+### Fixed
+
+- A lazy lone voter with learners rests ([quiescence](docs/mechanisms/quiescence.md)) once every learner acknowledged its last index and an append carrying its commit index, with no entry of its term: a read-only group with learners no longer heartbeats them forever (`lazy_noop_test learner_rest`). The host's `AppendNoOp` wakes a leader at rest, so the NoOp reaches its learners (`noop_at_rest`); a write and a membership change already woke it (`learner_behind`, `new_learner`) ([docs/mechanisms/lazy-noop.md](docs/mechanisms/lazy-noop.md)).
+
 ## 2026-12-23
 
 ### Added

@@ -18,7 +18,7 @@ MUTANTS = {
     ),
     # Messages and deliveries deferred behind a persistence go out before it is durable
     # (tools/mutants.sh's "sends before durability").
-    "sends-before-durability": ("core.h", 1,
+    "sends-before-durability": ("core_receive.h", 1,
         "if (batch.hard || batch.log) { persist(std::move(batch), std::move(deferred), output); }",
         "if (batch.hard || batch.log) { for (auto& a : deferred) { output.push_back(a); } persist(std::move(batch), {}, output); }",
     ),
@@ -28,7 +28,7 @@ MUTANTS = {
         "\t\tif (capture_mode_) { captured_ = FrozenCheckpoint(*this, id, state, 0); }\n",
     ),
     # A repair below base_index passes the Core's check (tools/mutants.sh).
-    "repair-below-base": ("core.h", 1,
+    "repair-below-base": ("core_snapshot.h", 1,
         "if (b.index < base_index_ || b.index > durable_.commit_index ||",
         "if (b.index > durable_.commit_index ||",
     ),

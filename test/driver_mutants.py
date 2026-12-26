@@ -22,7 +22,7 @@ MUTANTS = {
     ),
     # A snapshot install that retains no suffix and names no membership (the fixed voters) keeps
     # the node's old base membership (membership_test install_back_to_founding).
-    "install-keeps-base": ("core.h",
+    "install-keeps-base": ("core_log.h",
         "base_membership_ = operation.membership ? *operation.membership : fixed_membership(configuration_);",
         "if (operation.membership) { base_membership_ = *operation.membership; }",
     ),
@@ -127,8 +127,8 @@ MUTANTS = {
         "if (std::holds_alternative<ChangeMembership>(*x->event) && w.noop_deferred() && x->noop != w.term()) {",
         "if (false) {",
     ),
-    "change-skips-noop": ("core.h",
-        "\t\t\tif (noop_deferred_ && !append_noop({}, output)) { reject(RejectReason::LogFull); return; }\n",
+    "change-skips-noop": ("core_membership.h",
+        "\t\tif (noop_deferred_ && !append_noop({}, output)) { reject(RejectReason::LogFull); return; }\n",
         "",
     ),
     # The continuation pack at the manifest bound before journal-clean-close (332, not 336):
@@ -139,20 +139,20 @@ MUTANTS = {
     ),
     # A lazy leader's index bound forgets the deferred NoOp: a proposal near exhaustion lands at
     # maximum - 1 behind it (consensus_test compacted_index_exhaustion).
-    "lazy-index-ignores-noop": ("core.h",
+    "lazy-index-ignores-noop": ("core_log.h",
         "if (last_index() + entries + noop_deferred_ >= maximum - 1 ||",
         "if (last_index() + entries >= maximum - 1 ||",
     ),
     # The staged flush counts the lazy NoOp as a proposal: a depth-1 pipeline holds two
     # (driver_pipeline_test lone).
-    "staged-counts-noop": ("core.h",
-        "\t\treturn count - noops;\n",
-        "\t\treturn count;\n",
+    "staged-counts-noop": ("core_log.h",
+        "\treturn count - noops;\n",
+        "\treturn count;\n",
     ),
     # A lazy leader refuses reads until its first write (lazy_noop_test election).
-    "lazy-refuses-reads": ("core.h",
-        "\t\treturn noop_deferred_ && commit == last_index();\n",
-        "\t\treturn false;\n",
+    "lazy-refuses-reads": ("core_reads.h",
+        "\treturn noop_deferred_ && commit == last_index();\n",
+        "\treturn false;\n",
     ),
     # GroupState::last reports the commit index instead of the log end.
     "group-last-committed": ("driver.h",
@@ -202,9 +202,9 @@ MUTANTS = {
         "",
     ),
     # A local checkpoint captures none of the retained log above its boundary (msg-1).
-    "checkpoint-drops-suffix": ("core.h",
-        "\t\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, entries_.size() - first)); }\n",
-        "\t\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, 0)); }\n",
+    "checkpoint-drops-suffix": ("core_snapshot.h",
+        "\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, entries_.size() - first)); }\n",
+        "\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, 0)); }\n",
     ),
     # A shared append acknowledges its record (Persisted) once staged, before its loop's turn
     # barrier makes it durable; the Driver simulation's power cuts catch it.
@@ -214,15 +214,15 @@ MUTANTS = {
     ),
     # A repair below base_index passes the Core's check (tools/mutants.sh's), which the Driver
     # simulation's repairs below a checkpoint reach.
-    "repair-below-base": ("core.h",
+    "repair-below-base": ("core_snapshot.h",
         "if (b.index < base_index_ || b.index > durable_.commit_index ||",
         "if (b.index > durable_.commit_index ||",
     ),
     # D3's removal is proposed from any drive, not only an admitted Tick: the Persisted after
     # the promotion's commit then persists with no reservation (driver_replace_test).
-    "removal-from-any-drive": ("core.h",
-        "\t\tif (tick) {\n\t\t\tif (auto next = removal())",
-        "\t\tif (true) {\n\t\t\tif (auto next = removal())",
+    "removal-from-any-drive": ("core_drive.h",
+        "\tif (tick) {\n\t\tif (auto next = removal())",
+        "\tif (true) {\n\t\tif (auto next = removal())",
     ),
     # A leader's Tick is admitted with no reservation though its removal is due (driver_replace_test).
     "removal-tick-unplanned": ("worker.h",
@@ -232,35 +232,35 @@ MUTANTS = {
     # Both: the code before D3's funded removal, where Xapiand's placement repair fenced
     # (driver_replace_test's seed 26 has its shape).
     "removal-unreserved": [
-        ("core.h", "\t\tif (tick) {\n\t\t\tif (auto next = removal())", "\t\tif (true) {\n\t\t\tif (auto next = removal())"),
+        ("core_drive.h", "\tif (tick) {\n\t\tif (auto next = removal())", "\tif (true) {\n\t\tif (auto next = removal())"),
         ("worker.h", "plan = removal ? plan_event(ChangeMembership{0, std::move(*removal)}, false, limits_, scheduling_.retained) : EventAdmissionPlan{};",
             "plan = EventAdmissionPlan{}; (void)removal;"),
     ],
     # Quiescence (quiescence_test): a leader takes a woken follower's unprompted acknowledgement
     # as nothing new and rests with that follower's timer running (s1, s6; driver_replace_test 1 1080 quiesce).
-    "wake-ack-unanswered": ("core.h",
-        "\t\t\tpeer.told = 0; peer.woke = next_token_;\n",
+    "wake-ack-unanswered": ("core_replication.h",
+        "\t\tpeer.told = 0; peer.woke = next_token_;\n",
         "",
     ),
     # ... or counts an answer the acknowledgement overtook (s4).
-    "wake-ack-overtaken": ("core.h",
-        "\t\t\tif (at->rpc > peer.woke) { peer.told = std::max(peer.told, at->commit); }\n",
-        "\t\t\tpeer.told = std::max(peer.told, at->commit);\n",
+    "wake-ack-overtaken": ("core_replication.h",
+        "\t\tif (at->rpc > peer.woke) { peer.told = std::max(peer.told, at->commit); }\n",
+        "\t\tpeer.told = std::max(peer.told, at->commit);\n",
     ),
     # A woken follower acknowledges once, not every heartbeat until it rests (s5).
-    "wake-ack-once": ("core.h",
-        "\t\tacknowledge_at_ = deadline(timing_.heartbeat);\n\t\toutput.emplace_back(Send{leader_, AppendResponse{",
-        "\t\tacknowledge_at_ = maximum - 1;\n\t\toutput.emplace_back(Send{leader_, AppendResponse{",
+    "wake-ack-once": ("core_drive.h",
+        "\tacknowledge_at_ = deadline(timing_.heartbeat);\n\toutput.emplace_back(Send{leader_, AppendResponse{",
+        "\tacknowledge_at_ = maximum - 1;\n\toutput.emplace_back(Send{leader_, AppendResponse{",
     ),
     # A stale frame that ends a follower's rest leaves it owing nothing (s7).
-    "stale-frame-silent": ("core.h",
-        "\t\tif (stale && acknowledge_at_ == maximum) { acknowledge_at_ = deadline(timing_.heartbeat); }  // its answer went with it\n",
+    "stale-frame-silent": ("core_drive.h",
+        "\tif (stale && acknowledge_at_ == maximum) { acknowledge_at_ = deadline(timing_.heartbeat); }  // its answer went with it\n",
         "",
     ),
     # A follower woken while it persists drops its acknowledgement (s2).
-    "wake-ack-dropped-busy": ("core.h",
-        "\t\tif (now_ < acknowledge_at_ || busy()) { return; }\n",
-        "\t\tif (busy() && now_ >= acknowledge_at_) { acknowledge_at_ = deadline(timing_.heartbeat); }\n\t\tif (now_ < acknowledge_at_ || busy()) { return; }\n",
+    "wake-ack-dropped-busy": ("core_drive.h",
+        "\tif (now_ < acknowledge_at_ || busy()) { return; }\n",
+        "\tif (busy() && now_ >= acknowledge_at_) { acknowledge_at_ = deadline(timing_.heartbeat); }\n\tif (now_ < acknowledge_at_ || busy()) { return; }\n",
     ),
     # recover's gate runs after Start, once the open completes (consensus:recover-gate): a refused
     # lone voter has already campaigned and a refused follower voted (driver_test recover_gate_*).
@@ -276,8 +276,8 @@ MUTANTS = {
         "\t\t\tstore_.create(identity); initialization_ = initial_record(); store_.inventory_step(scheduling_.scan_entries);\n",
     ),
     # A witness incarnation may become a learner or voter (R16).
-    "witness-becomes-data": ("core.h",
-        "\t\t\tif (old && old->role == MemberRole::Witness && x.role != MemberRole::Witness) { reject(RejectReason::InvalidMembership); return; }\n",
+    "witness-becomes-data": ("core_membership.h",
+        "\t\tif (old && old->role == MemberRole::Witness && x.role != MemberRole::Witness) { reject(RejectReason::InvalidMembership); return; }\n",
         "",
     ),
 }

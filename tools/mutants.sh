@@ -24,7 +24,8 @@ if [[ ${1:-} != --list && ${1:-} != --check ]]; then
 	compile_unit=$(ninja -C "$build" -t commands consensus_consensus_test | grep -- '-c .*consensus_test.cc' | sed 's/ -MD .*//')
 	compile_membership=$(ninja -C "$build" -t commands consensus_membership_test | grep -- '-c .*membership_test.cc' | sed 's/ -MD .*//')
 fi
-# name, search, replace (tab-separated), applied to include/consensus/core.h. An unclamped
+# name, search, replace (tab-separated), applied to Core's headers (include/consensus/core.h and
+# its core_*.h pieces): the one holding the search. An unclamped
 # follower commit is not among them: every append that reaches a divergent suffix replaces
 # it in the same RPC, so the fault cannot be observed until coalesced heartbeats (Track C,
 # D12) carry a commit without entries; it joins this list with them.
@@ -47,14 +48,16 @@ mutants=(
 	$'a follower ignores LeaderGone\t\tfollower(0, output); leader_contact_ = 0;\t\t(void)output;'
 	$'a read counts every acknowledgement\treturn std::size_t(std::count_if(read.acknowledgements.begin(), read.acknowledgements.end(), [&](NodeId id) { return is_voter(id); }));\treturn read.acknowledgements.size();'
 )
-# Applies one mutant to core.h of the include copy in $1: the search must match exactly once.
+# Applies one mutant to Core's headers of the include copy in $1: the search must match exactly
+# once among them.
 apply_mutant() {
-	python3 - "$1/include/consensus/core.h" "$2" "$3" <<'PY'
-import sys
-p, search, replace = sys.argv[1], sys.argv[2], sys.argv[3]
-s = open(p).read()
-if s.count(search) != 1: sys.exit("mutation point not found once: " + search)
-open(p, "w").write(s.replace(search, replace, 1))
+	python3 - "$1/include/consensus" "$2" "$3" <<'PY'
+import pathlib, sys
+d, search, replace = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+texts = {p: p.read_text() for p in [d / "core.h", *sorted(d.glob("core_*.h"))]}
+found = [p for p, s in texts.items() if search in s]
+if len(found) != 1 or texts[found[0]].count(search) != 1: sys.exit("mutation point not found once: " + search)
+found[0].write_text(texts[found[0]].replace(search, replace, 1))
 PY
 }
 # Runs a suite for at most $1 seconds; a mutant that hangs a suite fails it.

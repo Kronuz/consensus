@@ -1,0 +1,23 @@
+# DIAG (hunt-peers-late-append-tsan, removed before landing): refused-dials under TSan on Linux.
+name: diag
+on:
+  push:
+    branches: ['quest/detent/hunt-peers-late-append-tsan']
+jobs:
+  refused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - name: Build
+        env: { CC: clang, CXX: clang++ }
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fsanitize=thread -fno-omit-frame-pointer" "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
+          cmake --build build --parallel 4 --target consensus_transport_peers_test
+      - name: Run
+        env: { TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1" }
+        run: |
+          fail=0
+          for i in 1 2 3 4 5; do build/consensus_transport_peers_test refused-dials > out.txt 2>&1 || { fail=$((fail+1)); grep -a FAIL out.txt; }; done
+          echo "refused-dials x5: failed $fail"

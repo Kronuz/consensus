@@ -283,7 +283,7 @@ class Connection {
 		} catch (...) {
 			if (stuck.state() != late_deadline::outcome::expired || end_ != ConnectionEnd::open)
 				throw;
-			if (!drained(before)) {
+			if (false) {
 				stuck_ = true;
 				throw;
 			}

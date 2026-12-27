@@ -56,6 +56,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_${t} COMMAND consensus_${t}_test)
 		set_tests_properties(consensus_${t} PROPERTIES TIMEOUT 30)
 	endforeach()
+	# The consensus suite's pieces (docs/dev/splits.md); its main is test/consensus_test.cc.
+	target_sources(consensus_consensus_test PRIVATE test/consensus_test_protocol.cc test/consensus_test_membership.cc test/consensus_test_checkpoint.cc test/consensus_test_snapshot.cc test/consensus_test_recovery.cc)
 	# Every node takes checkpoints, and the followers read, while the writes flow (read-lease.md, "The lease step").
 	add_test(NAME consensus_append_overlap_checkpoint COMMAND consensus_append_overlap_test 300 600 checkpoint)
 	set_tests_properties(consensus_append_overlap_checkpoint PROPERTIES TIMEOUT 120)

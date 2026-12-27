@@ -53,12 +53,25 @@ void check(const char *which, bool value, const char *what) {
 	std::printf("%s: %s: %s\n", which, what, value ? "ok" : "FAILED");
 	ok &= value;
 }
+// The generator walks every byte of a 64 MiB stream into a private buffer, so TSan skips it; the
+// transport's own bytes are compared with memcmp, which TSan checks as one range.
+#define PLAIN __attribute__((noinline, no_sanitize("thread")))
 char byte_at(std::uint64_t offset) { return char((offset * 2654435761u) >> 13); }
-std::string bytes_at(std::uint64_t offset, std::size_t n) {
+PLAIN std::string bytes_at(std::uint64_t offset, std::size_t n) {
 	std::string s(n, '\0');
 	for (std::size_t i = 0; i != n; ++i)
 		s[i] = byte_at(offset + i);
 	return s;
+}
+// How many of `bytes` differ from the generator's from `offset`.
+std::uint64_t wrong_bytes(std::string_view bytes, std::uint64_t offset) {
+	const auto expected = bytes_at(offset, bytes.size());
+	if (!std::memcmp(bytes.data(), expected.data(), bytes.size()))
+		return 0;
+	std::uint64_t wrong = 0;
+	for (std::size_t i = 0; i != bytes.size(); ++i)
+		wrong += bytes[i] != expected[i];
+	return wrong;
 }
 
 // One call as its caller sees it.
@@ -250,8 +263,7 @@ struct Stream {
 	static rpc::Events events(HostTransport &t, const std::shared_ptr<Stream> &self, std::function<void(bool)> on_end = {}) {
 		rpc::Events e;
 		e.body = [&t, self, on_end](std::string_view bytes, bool end) {
-			for (std::size_t i = 0; i != bytes.size(); ++i)
-				self->mismatched += bytes[i] != byte_at(self->received + i);
+			self->mismatched += wrong_bytes(bytes, self->received.load());
 			self->received += bytes.size();
 			t.consume(*self->call, bytes.size());
 			if (on_end)

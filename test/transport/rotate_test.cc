@@ -529,9 +529,13 @@ void held_stream(const char *c, NodeId rotating) {
 	from_one.start(one, 2);
 	from_two.start(two, 1);
 	std::this_thread::sleep_for(1s);
+	const auto outside_from = steady::now();
 	auto outside = streaming(total);
 	check(c, until([&] { return outside->done.load(); }, by) && outside->status.outcome == rpc::Outcome::ok, "a 64 MiB stream outside the rotation ends ok");
 	const auto outside_at = steady::now();
+	std::printf("%s: the outside stream took %lld ms, answered %llu of %llu\n", c,
+				(long long)std::chrono::duration_cast<std::chrono::milliseconds>(outside_at - outside_from).count(),
+				(unsigned long long)outside->received.load(), (unsigned long long)total);
 	// Across it: one held at 2 MiB, the rotation, a second idle, then the rest at full speed.
 	auto s = streaming(held_at);
 	check(c, until([&] { return read_to() == held_at; }, 10s), "host 2 reads the next stream's first 2 MiB; it is held there");

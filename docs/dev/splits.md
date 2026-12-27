@@ -86,7 +86,7 @@ so the A/A band is that wide. The head is inside the band on every row except tw
 smaller than the band: the 1 KiB commands (1,532, 1.5% under A2's 1,555) and its commit p50
 (6,480 us, 0.8% over A2's 6,428 us); both sit inside the base rounds' own ranges. The head is no
 slower than the base beyond the run-to-run difference of the base itself.
- 
+
 ### Core
 
 | Header | Lines | Mechanism |

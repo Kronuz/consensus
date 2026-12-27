@@ -235,8 +235,7 @@ inline void HostTransport::start_drain(std::uint32_t k, kronuz::consensus::NodeI
 	t->drain_by = rpc::Clock::now() + by;
 	auto *lane = t->lane.get();
 	retire(k, node, link);
-	lane->drain();
-	rpc_ready(k, node);
+	link.connection->close();
 	if (!here.draining && (rotating || waiting(k, node)))  // a rotation dials its replacement at once
 		pump(k, node, LinkLane::Bulk);
 	arm(k, node);

@@ -312,16 +312,18 @@ struct Events {
 	std::function<void()> credit;
 	std::function<void(const Status &)> done;
 };
+using Clock = std::chrono::steady_clock;
 struct Incoming {
 	Handle handle;
 	std::uint64_t id;
 	MethodId method;
 	std::uint64_t total;
+	// The call's deadline: its timeout_ms capped by max_call_deadline, from receipt, before any `late` extension.
+	Clock::time_point deadline;
 };
 struct Pools {
 	ByteBudget &serving, &calling, &outgoing;
 };
-using Clock = std::chrono::steady_clock;
 struct LaneOptions {
 	std::size_t window = 4 << 20; // a served request's credit window
 	std::size_t serving = 256;    // served calls live at once
@@ -832,9 +834,11 @@ class Lane {
 		if (serving_ >= options_.serving || (want && !(held = pools_.serving.try_acquire(std::min(want, chunk_bytes), want))))
 			return small({.kind = Kind::error, .word = std::uint32_t(Code::overloaded), .call = f.call}, nullptr, true);
 		const Handle h = ++handles_;
+		const std::chrono::milliseconds timeout(std::min<std::uint64_t>(f.timeout_ms, options_.max_call_deadline.count()));
+		const auto deadline = now_() + timeout;
 		std::optional<Events> events;
 		try {
-			events = accept_ ? accept_({h, f.call, f.word, f.total}) : std::nullopt;
+			events = accept_ ? accept_({h, f.call, f.word, f.total, deadline}) : std::nullopt;
 		} catch (...) {
 			++failed_;
 			pools_.serving.release(held);
@@ -849,9 +853,8 @@ class Lane {
 		c.serving = c.called = true;
 		c.method = f.word;
 		c.events = std::make_shared<Events>(std::move(*events));
-		const auto ms = std::min<std::uint64_t>(f.timeout_ms, options_.max_call_deadline.count());
-		c.timeout = std::chrono::milliseconds(ms);
-		c.deadline = now_() + c.timeout;
+		c.timeout = timeout;
+		c.deadline = deadline;
 		c.in = {.pool = &pools_.serving, .window = options_.window, .held = held, .base = base, .limit = base + held,
 				.received = base, .total = f.total, .known = true, .ended = f.end};
 		c.out.limit = f.window;

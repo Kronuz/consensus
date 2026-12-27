@@ -122,11 +122,19 @@ Two nodes may dial each other at once. The hellos settle it before any frame:
    for first, within the hello's deadline: a rotating peer's Drain may still be on its way on it
    (rpc-lane.md, D3). A link that no longer counts never refuses: the frames its replacement
    reads wait for its end (host-transport.md, A lane's links).
-3. When its own dial's hello is out, the dial of the lower node wins: the higher node accepts
-   the lower one's dial, and the lower node refuses the higher one's. Both ends reach the same
-   answer from the same two facts. A lower node's dial that links at the higher one and moves
-   at once there (rpc-lane.md, Rotation) counts for nothing: the higher node's own dial stays
-   out, and the lower node's answer to it decides it, as for a dial that crossed nothing.
+3. A crossing: when its own dial's hello is out, the lower node refuses the higher one's dial.
+   The higher node answers the lower one's dial once its own dial has its answer (at its
+   deadline it refuses), unless that link would move at once (rpc-lane.md, Rotation), which it
+   answers at once while its own dial stays out. Each connection is decided by its acceptor's
+   answer alone: a dialer never aborts a connection its acceptor accepted, unless its own
+   `reserve` fails (the peer was removed, or this host stops), or a link already counts here
+   when it reads the accepting reply (the offer refuses it: a newcomer of another boot took the
+   lane while the dial's hello was out, the boot table's "the dial gives up" row). A link that
+   moves at once is one whose handshake began before a rotating reload of the `Links` that
+   decides: a link is moved only when its rotation is lower than that `Links`'s, as
+   `HostTransport` reads it. The crossing settles to at most
+   one link, the same at both ends, in every order of dial, accept, rotation and loss
+   ([crossing-dials.md](../design/crossing-dials.md), its table and model).
 4. The refusal is the acceptor's hello with `refused` set. Frames flow only after the dialer
    reads an accepting hello, and after the acceptor sends one.
 
@@ -147,9 +155,9 @@ last call names the boot that links (hello.md, The boot check):
 | link, other boot | admitted | admits it | none | refused (`reason` 0); the held link stays |
 | link, other boot | admitted | refuses it | admits the newcomer | the held link is aborted; the newcomer links |
 | link, other boot | admitted | refuses it | refuses the newcomer | the held link is aborted; the newcomer is refused with `reason` |
-| offered dial, hello unread | admitted | none | none | the dial of the lower node wins, as above |
-| offered dial, same boot | admitted | none | none | the dial of the lower node wins, as above |
-| offered dial, other boot | admitted | admits it | none | the dial of the lower node wins, as above |
+| offered dial, hello unread | admitted | none | none | the crossing settles by rule 3, as above |
+| offered dial, same boot | admitted | none | none | the crossing settles by rule 3, as above |
+| offered dial, other boot | admitted | admits it | none | the crossing settles by rule 3, as above |
 | offered dial, other boot | admitted | refuses it | admits the newcomer | the newcomer wins; the dial gives up when its own check returns |
 | offered dial, other boot | admitted | refuses it | refuses the newcomer | refused with `reason`; the dial's own check decides it |
 
@@ -215,7 +223,8 @@ belongs to the network (an allowlist of the cluster's addresses).
 | A send queue draining during the wait keeps it, sampled after this end's writes | `connection_test` `coarse_writer` (the writer wakes only at an empty 1.5 MiB queue, 3 s or more against a 2 s `dead_after`; where the low-water mark takes, a drained expiry must occur; a failed run whose queue the host held half of `dead_after` runs again, at most twice); mutants `stuck-ignores-drain`, `stuck-samples-before-flush` |
 | A peer's send held as long as `dead_after` ends the link `dead`; a longer `dead_after` keeps it | `rpc_host_test stalled-peer` (host 1's send held 6 s once host 2 resumes, against a 15 s `dead_after`: the calls end ok); control `stalled-peer-default-dead` (5 s: host 2 ends the link dead, the calls `connection_aborted`) |
 | A peer that never reads ends the writer `failed` | `connection_test` `nonreader` (a relay stops forwarding to the peer, which keeps sending keepalives); mutants `stuck-never-fails`, `stuck-equal-drains` |
-| Dial, tie-break, draining, lookup, two loops | `links_test` (`crossed_rotation`: a crossing dial that moves at once at the higher node leaves its own dial out); mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
+| Dial, tie-break, draining, lookup, two loops | `links_test` (`crossed_rotation`: a crossing dial that moves at once at the higher node leaves its own dial out, one that counts waits for its answer); mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
+| A crossing settles to one link at both ends, none aborted (rule 3) | `links_test` `crossed_after_adopt`, `crossed_lower_moved`, `crossed_lost_dial`, `replaced_crossing` (crossing-dials.md rows 6, 7, 10, 13; each fails with links.h before D1), `crossed_split_links` (row 7 on a node of two loops, the reload at the accepting loop only; fails when a link of a higher rotation reads as moved); `crossing_dials_model.py` (every order; its mutants `clears-offered` and `equal-counts` fail) |
 | A held link of another boot, each row of its table, and the order of `check_boot` calls (the last names the linked boot) | `links_test` `boot_lapsed`, `boot_kept`, `boot_crossed`, `boot_both_refused`; `rpc_host_test boot-replaced` (in `bulk-loops`: the call on the replaced Bulk link); mutant `skip-boot-recheck` |
 | A given-up dial released; the pre-authentication bounds | `links_test` `abandoned_dial`, `flood`; mutants `abandon-keeps-dial`, `refuse-newest`, `no-source-cap` |
 

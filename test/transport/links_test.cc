@@ -2,8 +2,8 @@
 // to one connection before any frame (T6), a draining link that does not count, a name's lookup
 // through the late deadline, two hosts on two loops (run under TSan), a given-up dial released,
 // and a flood of idle connections that cannot lock a real dialer out (security review S2, N1),
-// nor, from an address no route names, evict a peer's handshake (round 2, N9); crossed dials at a
-// rotation settle to the same link at both ends.
+// nor, from an address no route names, evict a peer's handshake (round 2, N9); crossed dials
+// settle to one link at both ends, with none aborted, in every row of crossing-dials.md.
 //   consensus_transport_links_test <fixture dir> [case]
 #include "consensus/transport/links.h"
 #include <asio/io_context.hpp>
@@ -651,18 +651,22 @@ void boot_kept() {
 
 // Crossed dials: node 1 (the higher node's dial loses to it only when node 1's own dial is out)
 // dials node 2 and reaches C while B dials node 1. With C's hello read and node 1's check of it
-// held: a refused c loses to B (checked again), an admitted c wins as before. With C's reply not
-// yet sent (C's check of node 1 held), node 1's dial wins as before, with no second check.
+// held: a refused c loses to B (checked again), an admitted c wins as before. A c refused at B's
+// accept and admitted again by the time node 1's own check of it returns still loses: node 1's
+// dial gives up, since B's link counts. With C's reply not yet sent (C's check of node 1 held),
+// node 1's dial wins as before, with no second check.
 void boot_crossed() {
 	struct Row {
 		const char *name;
 		bool read;
 		const char *refused, *log;
-		bool b_links;
+		bool b_links, readmit;
+		std::uint64_t refusals, boot_refusals;
 	};
-	const Row rows[] = {{"c's hello read, c refused now", true, "c", "cbcb", true},
-						{"c's hello read, c admitted", true, "", "cbc", false},
-						{"c's hello unread", false, "", "bc", false}};
+	const Row rows[] = {{"c's hello read, c refused now", true, "c", "cbcb", true, false, 0, 1},
+						{"c's hello read, c refused, then admitted", true, "c", "cbcb", true, true, 1, 0},
+						{"c's hello read, c admitted", true, "", "cbc", false, false, 1, 0},
+						{"c's hello unread", false, "", "bc", false, false, 1, 0}};
 	for (const auto &row : rows) {
 		Copies k;
 		auto &c = k.copy('c');
@@ -675,6 +679,8 @@ void boot_crossed() {
 		dialed.spawn(k.loop, k.one.links->dial(2, LinkLane::Control));
 		assert(k.loop.until([&] { return holds.holding; }));
 		const bool linked = k.dial(b);
+		if (row.readmit)
+			k.check.refused = "";  // node 1's own check of c returns admitted
 		holds.released = true;
 		assert(k.loop.until([&] { return dialed.value.has_value(); }));
 		const auto &s = k.one.links->stats();
@@ -684,7 +690,7 @@ void boot_crossed() {
 		assert(linked == row.b_links && *dialed.value == !row.b_links && k.check.log == row.log);
 		assert(k.held() == (row.b_links ? 'b' : 'c') && s.established == 1 && k.last_names_held());
 		// The refused c is refused by node 1's own check of it too; an admitted c wins over b.
-		assert(s.boot_refused == (row.b_links ? 1 : 0) && s.refused == (row.b_links ? 0 : 1));
+		assert(s.boot_refused == row.boot_refusals && s.refused == row.refusals);
 		if (row.b_links)  // c accepted node 1's dial and started its link: it ends
 			assert(k.loop.until([&] { return !c.links->find(1, LinkLane::Control); }) && c.links->stats().established == 1);
 		k.stop();
@@ -740,53 +746,229 @@ void version_floor() {
 				rpc_floor + 1, wire_version + 1, wire_min, rpc_min, wire_max);
 	assert(wire_min && rpc_min && wire_max && !one.links);  // every other case opens at the defaults
 }
-// Crossed dials at a rotation (rpc-lane.md, Rotation): node 2's dial offers its hello, node 1's
-// crosses it and links at node 2 first, and node 1 answers node 2's hello last, once its own link
-// settled. A link that moves at once at node 2 (its accept began before node 2's rotating reload)
-// counts for nothing there, so node 2's dial stays out and links at both ends, and no link fails.
-// One that counts at node 2 wins the tie-break there, and node 1 refuses node 2's dial.
-void crossed_rotation() {
-	for (const bool moved : {true, false}) {
-		Loop loop;
-		BootCheck check1, check2;
-		check1.hold = 'b';  // node 1's first check of node 2's boot: its accept of node 2's dial
-		Host one(1, loop), two(2, loop);
+// Two hosts whose Bulk dials cross (crossing-dials.md): node 1's boot is 'a', node 2's 'b'. Each
+// end counts its links that fail, and closes a link that moves at once at its establishment (its
+// handshake began before a rotating reload), as HostTransport moves it.
+struct Crossing {
+	struct Counts {
+		std::uint64_t established1, established2, refused1, refused2;
+	};
+	Loop loop;
+	BootCheck check1, check2;
+	Host one{1, loop}, two{2, loop};
+	std::size_t failed1 = 0, failed2 = 0;
+	Crossing() {
 		one.open(to(two), check1.options('a'));
 		two.open(to(one), check2.options('b'));
-		std::size_t failed = 0;
-		one.links->on_ended = [&](const Link &l) { failed += l.connection->end() == ConnectionEnd::failed; };
-		two.links->on_established = [&](const Link &l) {
-			if (l.rotation < two.links->rotation())
-				l.connection->close();  // as HostTransport moves it: it stops counting at once
-		};
-		Result<std::shared_ptr<Connection>> c1, c2;
-		c1.spawn(loop, one.links->connect(2, LinkLane::Bulk));
-		assert(loop.until([&] { return c1.value.has_value(); }) && *c1.value);
-		if (moved)
-			loop.call([&] { two.links->reload(context("two"), true); });
-		c2.spawn(loop, two.links->connect(1, LinkLane::Bulk));
-		assert(loop.until([&] { return c2.value.has_value(); }) && *c2.value);
-		Result<bool> o1, o2;
-		o2.spawn(loop, two.links->offer(1, LinkLane::Bulk, *c2.value));
-		assert(loop.until([&] { return check1.holding; }));
-		o1.spawn(loop, one.links->offer(2, LinkLane::Bulk, *c1.value));
-		assert(loop.until([&] { return o1.value.has_value(); }));
-		if (moved)  // node 2 closed node 1's link: node 1 holds none that counts
-			assert(loop.until([&] { return !one.links->find(2, LinkLane::Bulk); }));
-		check1.released = true;
-		assert(loop.until([&] { return o2.value.has_value(); }));
-		loop.until([&] { return failed || (one.links->find(2, LinkLane::Bulk) && two.links->find(1, LinkLane::Bulk)); }, 1s);
-		const auto &s1 = one.links->stats(), &s2 = two.links->stats();
-		std::printf("crossed_rotation: %s: node 1's dial %s, node 2's %s; established %llu and %llu, refused %llu and %llu, "
-					"node 1's links failed %zu\n",
-					moved ? "moved at node 2" : "counts at node 2", *o1.value ? "linked" : "lost", *o2.value ? "linked" : "lost",
-					(unsigned long long)s1.established, (unsigned long long)s2.established, (unsigned long long)s1.refused,
-					(unsigned long long)s2.refused, failed);
-		assert(*o1.value && *o2.value == moved && failed == 0);
-		assert(s1.established == (moved ? 2 : 1) && s2.established == s1.established);
-		same_link(one, two, LinkLane::Bulk, moved ? 2 : 1);
+		one.links->on_ended = [this](const Link &l) { failed1 += l.connection->end() == ConnectionEnd::failed; };
+		two.links->on_ended = [this](const Link &l) { failed2 += l.connection->end() == ConnectionEnd::failed; };
+		for (auto *h : {&one, &two})
+			h->links->on_established = [links = h->links.get()](const Link &l) {
+				if (l.rotation < links->rotation())
+					l.connection->close();
+			};
+	}
+	~Crossing() {
 		one.stop();
 		two.stop();
+	}
+	std::shared_ptr<Connection> connect(Host &from, NodeId peer) {
+		Result<std::shared_ptr<Connection>> c;
+		c.spawn(loop, from.links->connect(peer, LinkLane::Bulk));
+		assert(loop.until([&] { return c.value.has_value(); }) && *c.value);
+		return *c.value;
+	}
+	// A rotating reload at `h` that moves the link it holds, as HostTransport::rotate_links does.
+	void rotate(Host &h, NodeId peer) {
+		loop.call([&] {
+			h.links->reload(context(names[h.node]), true);
+			if (const auto *l = h.links->find(peer, LinkLane::Bulk); l && l->rotation < h.links->rotation())
+				l->connection->close();
+		});
+	}
+	// Once both dials ended and every close arrived: each dial's outcome, both ends' counts, and
+	// the link that counts at both ends, dialed by `remains` (none when 0).
+	void expect(const char *name, const Result<bool> &o1, const Result<bool> &o2, bool linked1, bool linked2, Counts want,
+				NodeId remains) {
+		assert(loop.until([&] { return o1.value && o2.value; }));
+		loop.until([] { return false; }, 300ms);
+		const auto &s1 = one.links->stats(), &s2 = two.links->stats();
+		std::printf("%s: node 1's dial %s, node 2's %s; established %llu and %llu, refused %llu and %llu, failed %zu and %zu\n",
+					name, *o1.value ? "linked" : "lost", *o2.value ? "linked" : "lost", (unsigned long long)s1.established,
+					(unsigned long long)s2.established, (unsigned long long)s1.refused, (unsigned long long)s2.refused, failed1,
+					failed2);
+		assert(failed1 == 0 && failed2 == 0);  // no end aborted a link the other started
+		assert(*o1.value == linked1 && *o2.value == linked2);
+		assert(s1.established == want.established1 && s2.established == want.established2);
+		assert(s1.refused == want.refused1 && s2.refused == want.refused2);
+		if (remains)
+			same_link(one, two, LinkLane::Bulk, remains);
+		else
+			assert(!one.links->find(2, LinkLane::Bulk) && !two.links->find(1, LinkLane::Bulk));
+	}
+};
+// Crossed dials at a rotation (rpc-lane.md, Rotation): node 2's dial offers its hello, node 1
+// holds its answer to it (its boot check), and node 1's dial crosses it. One that moves at once at
+// node 2 (its accept began before node 2's rotating reload) is answered at once and counts for
+// nothing there: node 2's own dial stays out and links at both ends. One that counts at node 2 is
+// answered only once node 2's own dial has its answer: node 1 refuses that dial, and node 1's links.
+void crossed_rotation() {
+	for (const bool moved : {true, false}) {
+		Crossing k;
+		k.check1.hold = 'b';  // node 1's first check of node 2's boot: its accept of node 2's dial
+		const auto c1 = k.connect(k.one, 2);
+		if (moved)
+			k.loop.call([&] { k.two.links->reload(context("two"), true); });
+		const auto c2 = k.connect(k.two, 1);
+		Result<bool> o1, o2;
+		o2.spawn(k.loop, k.two.links->offer(1, LinkLane::Bulk, c2));
+		assert(k.loop.until([&] { return k.check1.holding; }));
+		o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+		const bool answered = k.loop.until([&] { return o1.value.has_value(); }, moved ? 10s : 300ms);
+		if (moved)  // node 2 closed node 1's link: node 1 holds none that counts
+			assert(k.loop.until([&] { return !k.one.links->find(2, LinkLane::Bulk); }));
+		k.check1.released = true;
+		if (moved)
+			k.expect("crossed_rotation: moved at node 2", o1, o2, true, true, {2, 2, 0, 0}, 2);
+		else
+			k.expect("crossed_rotation: counts at node 2", o1, o2, true, false, {1, 1, 1, 1}, 1);
+		assert(answered == moved);  // node 2 answered node 1's dial while node 1's check held
+	}
+}
+// Row 6 (F1): crossed as in crossed_rotation's counts row, and node 2 rotates while it holds its
+// answer to node 1's dial. That dial now moves at once at node 2, so it is answered at once and
+// node 2's own dial stays out; node 1 learns its link closed, then accepts node 2's dial, which
+// links at both ends and moves at once at node 2. No link counts and none failed.
+void crossed_after_adopt() {
+	Crossing k;
+	k.check1.hold = 'b';
+	const auto c1 = k.connect(k.one, 2), c2 = k.connect(k.two, 1);
+	Result<bool> o1, o2;
+	o2.spawn(k.loop, k.two.links->offer(1, LinkLane::Bulk, c2));
+	assert(k.loop.until([&] { return k.check1.holding; }));
+	o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+	const bool answered = k.loop.until([&] { return o1.value.has_value(); }, 300ms);
+	k.rotate(k.two, 1);
+	assert(k.loop.until([&] { return o1.value.has_value(); }));
+	assert(k.loop.until([&] { return !k.one.links->find(2, LinkLane::Bulk) && !k.two.links->find(1, LinkLane::Bulk); }));
+	k.check1.released = true;
+	k.expect("crossed_after_adopt", o1, o2, true, true, {2, 2, 0, 0}, 0);
+	assert(!answered);
+}
+// Row 7 (F2): node 1's dial began before node 1's rotating reload, so it moves at once at node 1
+// and counts at node 2. Node 2 holds its answer until node 1 refuses node 2's dial (node 1's own
+// is out), then accepts node 1's, which links at both ends and moves at once at node 1.
+void crossed_lower_moved() {
+	Crossing k;
+	k.check1.hold = 'b';
+	const auto c1 = k.connect(k.one, 2);
+	k.loop.call([&] { k.one.links->reload(context("one"), true); });
+	const auto c2 = k.connect(k.two, 1);
+	Result<bool> o1, o2;
+	o2.spawn(k.loop, k.two.links->offer(1, LinkLane::Bulk, c2));
+	assert(k.loop.until([&] { return k.check1.holding; }));
+	o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+	const bool answered = k.loop.until([&] { return o1.value.has_value(); }, 300ms);
+	assert(k.loop.until([&] { return !k.one.links->find(2, LinkLane::Bulk); }));
+	k.check1.released = true;
+	k.expect("crossed_lower_moved", o1, o2, true, false, {1, 1, 1, 1}, 0);
+	assert(!answered);
+}
+// Row 10: node 1's dial is lost (its connection aborted) while node 2's check of it holds, before
+// node 1 answers node 2's dial. Node 1, with nothing out, accepts node 2's dial, which links at
+// both ends, and node 2 then refuses node 1's lost dial.
+void crossed_lost_dial() {
+	Crossing k;
+	k.check1.hold = 'b';  // node 1's accept of node 2's dial
+	k.check2.hold = 'a';  // node 2's accept of node 1's dial
+	const auto c1 = k.connect(k.one, 2), c2 = k.connect(k.two, 1);
+	Result<bool> o1, o2;
+	o2.spawn(k.loop, k.two.links->offer(1, LinkLane::Bulk, c2));
+	assert(k.loop.until([&] { return k.check1.holding; }));
+	o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+	assert(k.loop.until([&] { return k.check2.holding; }));
+	k.loop.call([&] { c1->abort(); });
+	assert(k.loop.until([&] { return o1.value.has_value(); }));
+	k.check2.released = true;
+	k.loop.until([] { return false; }, 300ms);  // node 2 answers node 1's dial, or holds that answer
+	k.check1.released = true;
+	k.expect("crossed_lost_dial", o1, o2, false, true, {1, 1, 0, 1}, 2);
+}
+// Row 13: node 1 accepts node 2's dial and, before node 2 reads that accept (node 2's check of it
+// holds), rotates: the link stops counting at node 1 (supersede, its close not yet sent) and node
+// 1 dials again. Node 2 holds its answer until its own dial has its answer, takes that link, and
+// refuses node 1's new dial, which crossed it. Node 1 then closes the old link.
+void replaced_crossing() {
+	Crossing k;
+	k.check2.hold = 'a';  // node 2's first check of node 1's boot: of node 1's reply to node 2's dial
+	Result<bool> o1, o2;
+	o2.spawn(k.loop, k.two.links->dial(1, LinkLane::Bulk));
+	assert(k.loop.until([&] { return k.check2.holding && k.one.links->find(2, LinkLane::Bulk); }));
+	std::shared_ptr<Connection> old;
+	k.loop.call([&] {
+		k.one.links->reload(context("one"), true);
+		const auto *l = k.one.links->find(2, LinkLane::Bulk);
+		old = l->connection;
+		k.one.links->supersede(*l);
+	});
+	o1.spawn(k.loop, k.one.links->dial(2, LinkLane::Bulk));
+	const bool answered = k.loop.until([&] { return o1.value.has_value(); }, 300ms);
+	k.check2.released = true;
+	assert(k.loop.until([&] { return o1.value && o2.value; }));
+	k.loop.call([&] { old->close(); });
+	k.expect("replaced_crossing", o1, o2, false, true, {1, 1, 1, 1}, 0);
+	assert(!answered);
+}
+// Row 7 on a node of two loops (R1): node 2's `Links` A serves and hands Bulk to its owner B, as
+// HostTransport runs one per loop, and a rotating reload reaches A (and, in the control row, B) before
+// node 1's dial is answered. B lacks A's rotation in the skew row, so node 1's dial counts at
+// B as at A: B answers it only once its own dial has its answer, and no end aborts a link.
+void crossed_split_links() {
+	for (const bool skew : {false, true}) {
+		Crossing k;
+		k.check1.hold = 'b';
+		auto b = std::make_unique<Links>(k.loop.io.get_executor(), k.loop.ref(), context("two"), k.two.links->pins(), cluster(),
+										 to(k.one), k.check2.options('b'));
+		k.two.links->owner = [&](NodeId, LinkLane lane) { return lane == LinkLane::Bulk ? b.get() : k.two.links.get(); };
+		std::size_t failed2 = 0;
+		b->on_ended = [&](const Link &l) { failed2 += l.connection->end() == ConnectionEnd::failed; };
+		b->on_established = [&](const Link &l) {
+			if (l.rotation < b->rotation())
+				l.connection->close();
+		};
+		k.loop.call([&] {
+			k.two.links->reload(context("two"), true);
+			if (!skew)
+				b->reload(context("two"), true);
+		});
+		const auto c1 = k.connect(k.one, 2);  // accepted at A after its reload
+		k.loop.call([&] { k.one.links->reload(context("one"), true); });  // node 1's dial moves at once at node 1
+		Result<std::shared_ptr<Connection>> c2;
+		c2.spawn(k.loop, b->connect(1, LinkLane::Bulk));
+		assert(k.loop.until([&] { return c2.value.has_value(); }) && *c2.value);
+		Result<bool> o1, o2;
+		o2.spawn(k.loop, b->offer(1, LinkLane::Bulk, *c2.value));
+		assert(k.loop.until([&] { return k.check1.holding; }));
+		o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+		const bool answered = k.loop.until([&] { return o1.value.has_value(); }, 300ms);
+		assert(k.loop.until([&] { return !k.one.links->find(2, LinkLane::Bulk); }));
+		k.check1.released = true;
+		assert(k.loop.until([&] { return o1.value && o2.value; }));
+		k.loop.until([] { return false; }, 300ms);
+		const auto &s1 = k.one.links->stats(), &s2 = b->stats();
+		std::printf("crossed_split_links: rotation at %s: node 1's dial %s, node 2's %s; established %llu and %llu, refused %llu "
+					"and %llu, failed %zu and %zu\n",
+					skew ? "A only" : "A and B", *o1.value ? "linked" : "lost", *o2.value ? "linked" : "lost",
+					(unsigned long long)s1.established, (unsigned long long)s2.established, (unsigned long long)s1.refused,
+					(unsigned long long)s2.refused, k.failed1, failed2);
+		assert(k.failed1 == 0 && failed2 == 0);  // no end aborted a link the other started
+		assert(*o1.value && !*o2.value);
+		assert(s1.established == 1 && s2.established == 1 && s1.refused == 1 && s2.refused == 1);
+		assert(!k.one.links->find(2, LinkLane::Bulk) && !b->find(1, LinkLane::Bulk));
+		assert(!answered);  // node 2 answered node 1's dial only after its own dial's answer
+		k.loop.call([&] { b->stop(); });
+		assert(k.loop.until([&] { return b->drained(); }));
+		k.loop.call([&] { k.two.links->owner = nullptr; });
 	}
 }
 struct Case {
@@ -799,7 +981,10 @@ constexpr Case cases[] = {{"dial", dial},	  {"simultaneous", simultaneous},	  {"
 						  {"resolver_outlives", resolver_outlives}, {"boot_lapsed", boot_lapsed},
 						  {"boot_kept", boot_kept}, {"boot_crossed", boot_crossed},
 						  {"boot_both_refused", boot_both_refused}, {"version_floor", version_floor},
-						  {"crossed_rotation", crossed_rotation}};
+						  {"crossed_rotation", crossed_rotation},
+						  {"crossed_after_adopt", crossed_after_adopt}, {"crossed_lower_moved", crossed_lower_moved},
+						  {"crossed_lost_dial", crossed_lost_dial}, {"replaced_crossing", replaced_crossing},
+						  {"crossed_split_links", crossed_split_links}};
 } // namespace
 
 int main(int argc, char **argv) {

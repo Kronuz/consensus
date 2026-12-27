@@ -84,7 +84,7 @@ of all orders for each rule:
 
 `test/transport/crossing_dials_model.py` (ctest `consensus_transport_crossing_dials_model`)
 keeps E2, as `answer-second`, and one mutant, `clears-offered` (an accepting adopt clears
-`offered`): 52703 of 1067530 held-and-stops orders abort there. It also counts as an abort an
+`offered`), which aborts in every pass (row 5 is one such order). It also counts as an abort an
 accepting reply read while a link counts at the dialer (D1's guard), and checks each row's
 outcome under D1 against the table.
 

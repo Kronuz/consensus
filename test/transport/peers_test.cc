@@ -1631,6 +1631,103 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 	}
 }
 
+// A host whose channel serves until armed, then throws on every call: a Bulk lane's session
+// registers, and a channel that fails afterwards is what close() must survive.
+struct ArmedHost {
+	Node node;
+	bool armed = false;
+	std::size_t thrown = 0;
+	explicit ArmedHost(NodeId local) : node(local) {
+		Identity identity{};
+		identity[0] = 'c';
+		node.worker().create(identity);
+		for (unsigned turn = 0; turn != 100 && !node.worker().ready(); ++turn)
+			node.worker().run_one({0, 100});
+		CHECK(node.worker().ready());
+	}
+	Worker &worker() { return node.worker(); }
+	SnapshotChannel &channel() {
+		if (!armed)
+			return node.channel();
+		++thrown;
+		throw std::runtime_error("host channel unavailable");
+	}
+};
+
+// stop() closes an admitted Bulk lane itself, and its close survives a channel that throws (stop
+// is noexcept): by the time stop() returns the channel was called once and threw, the fetch
+// awaiting the peer is released with connection_aborted (completed afterwards, never within the
+// call), and no wake and no refusal came of it.
+asio::awaitable<void> close_stop(asio::io_context &io, const Certificates &certificates) {
+	Reasons reasons;
+	PeerOptions options;
+	options.tls = certificates.tls(2);
+	options.pins = certificates.pins;
+	options.deadline = 1h;
+	options.listen = {loopback, free_port(io, loopback)};
+	options.addresses = {{1, {"127.0.0.1", 1}}, {2, {"127.0.0.1", 1}}};
+	std::size_t woken = 0;
+	options.wake = [&] { ++woken; };
+	auto host = std::make_shared<ArmedHost>(3);
+	auto peers = std::make_shared<Peers<ArmedHost>>(io.get_executor(), host, lone_configuration(3), reasons.hook(options));
+	peers->start();
+	Raw raw(io, certificates, 1);
+	co_await send(raw, options.listen, hello_bytes(Lane::Bulk));
+	CHECK(co_await eventually(io, [&] { return peers->stats().admitted == 1; }));
+	std::optional<std::error_code> result;
+	peers->fetch(2, "history/seal", [&](std::error_code error, std::optional<std::string>) { result = error; });
+	CHECK(peers->occupancy().fetches == 1);
+	// The request is on the wire: the lane's writer is idle again when the peer reads it.
+	std::array<char, hello_size> hello{};
+	co_await asio::async_read(raw.stream, asio::buffer(hello), asio::use_awaitable);
+	char first = 0;
+	co_await raw.stream.async_read_some(asio::buffer(&first, 1), asio::use_awaitable);
+	CHECK(host->thrown == 0);
+	host->armed = true;
+	const auto wakes = woken;
+	peers->stop();
+	CHECK(host->thrown == 1);
+	CHECK(woken == wakes);
+	CHECK(peers->occupancy().fetches == 0);
+	CHECK(!result);
+	CHECK(co_await eventually(io, [&] { return result && peers->occupancy().connections == 0 && peers->drained(); }));
+	CHECK(*result == std::make_error_code(std::errc::connection_aborted));
+	CHECK(reasons.all.empty());
+	CHECK(peers->stats().rejected == 0 && peers->stats().version_refused == 0 && peers->stats().dropped == 0);
+}
+// admit() closes the lane of a frame offered to a fenced Worker (Control lanes hold frames, and
+// have no snapshot session, so this close never reaches close()'s catch): the peers at the other
+// end of the lane see it end (a drop for each), nothing more is accepted, and no refusal is reported.
+asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &certificates) {
+	Cluster cluster(io, certificates);
+	Reasons reasons;
+	serving(cluster, io);
+	reasons.hook(cluster.options[0]);
+	for (unsigned i = 0; i != 3; ++i)
+		cluster.start(i);
+	CHECK(co_await cluster.commit("before", {0, 1, 2}, 5s));
+	CHECK(co_await cluster.fully_connected(3s));
+	auto &fenced = *cluster.peers[0];
+	CHECK(fenced.stats().accepted > 0);
+	const auto others = [&] { return cluster.peers[1]->stats().dropped + cluster.peers[2]->stats().dropped; };
+	co_await cluster.idle(300ms);
+	const auto dropped = others();
+	const auto refusals = reasons.all.size();
+	const auto rejected = fenced.stats().rejected;
+	cluster.nodes[0]->worker().fence("fenced by the test");
+	const auto accepted = fenced.stats().accepted;
+	const bool ended = co_await cluster.until([&] { return others() > dropped; }, 3s);
+	if (!ended)
+		std::fprintf(stderr, "  others' drops %llu of %llu, accepted %llu of %llu, received %llu\n",
+					 static_cast<unsigned long long>(others()), static_cast<unsigned long long>(dropped),
+					 static_cast<unsigned long long>(fenced.stats().accepted), static_cast<unsigned long long>(accepted),
+					 static_cast<unsigned long long>(fenced.stats().received));
+	CHECK(ended);
+	CHECK(fenced.stats().accepted == accepted);
+	CHECK(fenced.stats().rejected == rejected && reasons.all.size() == refusals);
+	CHECK(co_await cluster.stop_all(5s));
+}
+
 // A scenario that throws with its voters connected ends its run with the failure (by name only;
 // ctest's consensus_transport_peers_throwing expects the report).
 asio::awaitable<void> throwing(asio::io_context &io, const Certificates &certificates) {
@@ -1672,6 +1769,7 @@ int main(int argc, char **argv) {
 		{"fetch-hung-peer", fetch_hung_peer},
 		{"late-append", late_append},         {"taken-ports", taken_ports},
 		{"refused-hellos", refused_hellos},   {"refused-dials", refused_dials},
+		{"close-stop", close_stop},           {"close-fenced", close_fenced},
 	};
 	if (only == "throwing")
 		return run("throwing", certificates, throwing) ? EXIT_SUCCESS : EXIT_FAILURE;

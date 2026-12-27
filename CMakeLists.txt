@@ -397,6 +397,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# A contender on every port the system could hand out; the voters' own ports stay free.
 	add_test(NAME consensus_transport_peers_taken_ports COMMAND consensus_transport_peers_test taken-ports)
 	set_tests_properties(consensus_transport_peers_taken_ports PROPERTIES TIMEOUT 20)
+	# Peers' close() from stop() and from admit()'s Fenced result, each a test of its own.
+	foreach(c close-stop close-fenced)
+		add_test(NAME consensus_transport_peers_${c} COMMAND consensus_transport_peers_test ${c})
+		set_tests_properties(consensus_transport_peers_${c} PROPERTIES TIMEOUT 30)
+	endforeach()
 	# PeerOptions::wake (docs/mechanisms/peers-wake.md), one ctest entry per case.
 	add_executable(consensus_transport_peers_wake_test test/peers_wake_test.cc)
 	target_link_libraries(consensus_transport_peers_wake_test PRIVATE consensus::transport faultlab::faultlab)

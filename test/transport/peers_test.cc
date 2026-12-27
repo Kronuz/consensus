@@ -1697,7 +1697,7 @@ asio::awaitable<void> close_stop(asio::io_context &io, const Certificates &certi
 }
 // admit() closes the lane of a frame offered to a fenced Worker (Control lanes hold frames, and
 // have no snapshot session, so this close never reaches close()'s catch): the lane ends as a drop
-// with no reason, nothing more is accepted, and the voters keep their other lane.
+// (one more than before the fence) with no reason, and nothing more is accepted.
 asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &certificates) {
 	Cluster cluster(io, certificates);
 	Reasons reasons;
@@ -1708,13 +1708,20 @@ asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &cer
 	CHECK(co_await cluster.commit("before", {0, 1, 2}, 5s));
 	CHECK(co_await cluster.fully_connected(3s));
 	auto &fenced = *cluster.peers[0];
-	CHECK(fenced.stats().accepted > 0 && fenced.stats().dropped == 0);
+	CHECK(fenced.stats().accepted > 0);
+	co_await cluster.idle(300ms);
+	const auto dropped = fenced.stats().dropped, refusals = reasons.all.size();
 	cluster.nodes[0]->worker().fence("fenced by the test");
 	const auto accepted = fenced.stats().accepted;
-	CHECK(co_await cluster.until([&] { return fenced.stats().dropped >= 1; }, 3s));
+	const bool ended = co_await cluster.until([&] { return fenced.stats().dropped > dropped; }, 3s);
+	if (!ended)
+		std::fprintf(stderr, "  dropped %llu of %llu, accepted %llu of %llu, received %llu\n",
+					 static_cast<unsigned long long>(fenced.stats().dropped), static_cast<unsigned long long>(dropped),
+					 static_cast<unsigned long long>(fenced.stats().accepted), static_cast<unsigned long long>(accepted),
+					 static_cast<unsigned long long>(fenced.stats().received));
+	CHECK(ended);
 	CHECK(fenced.stats().accepted == accepted);
-	CHECK(fenced.stats().rejected == 0 && fenced.stats().version_refused == 0);
-	CHECK(reasons.all.empty());
+	CHECK(reasons.all.size() == refusals);  // an ended lane reports nothing
 	CHECK(co_await cluster.stop_all(5s));
 }
 

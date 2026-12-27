@@ -124,7 +124,9 @@ Two nodes may dial each other at once. The hellos settle it before any frame:
    reads wait for its end (host-transport.md, A lane's links).
 3. When its own dial's hello is out, the dial of the lower node wins: the higher node accepts
    the lower one's dial, and the lower node refuses the higher one's. Both ends reach the same
-   answer from the same two facts.
+   answer from the same two facts. A lower node's dial that links at the higher one and moves
+   at once there (rpc-lane.md, Rotation) counts for nothing: the higher node's own dial stays
+   out, and the lower node's answer to it decides it, as for a dial that crossed nothing.
 4. The refusal is the acceptor's hello with `refused` set. Frames flow only after the dialer
    reads an accepting hello, and after the acceptor sends one.
 
@@ -213,7 +215,7 @@ belongs to the network (an allowlist of the cluster's addresses).
 | A send queue draining during the wait keeps it, sampled after this end's writes | `connection_test` `coarse_writer` (the writer wakes only at an empty 1.5 MiB queue, 3 s or more against a 2 s `dead_after`; where the low-water mark takes, a drained expiry must occur; a failed run whose queue the host held half of `dead_after` runs again, at most twice); mutants `stuck-ignores-drain`, `stuck-samples-before-flush` |
 | A peer's send held as long as `dead_after` ends the link `dead`; a longer `dead_after` keeps it | `rpc_host_test stalled-peer` (host 1's send held 6 s once host 2 resumes, against a 15 s `dead_after`: the calls end ok); control `stalled-peer-default-dead` (5 s: host 2 ends the link dead, the calls `connection_aborted`) |
 | A peer that never reads ends the writer `failed` | `connection_test` `nonreader` (a relay stops forwarding to the peer, which keeps sending keepalives); mutants `stuck-never-fails`, `stuck-equal-drains` |
-| Dial, tie-break, draining, lookup, two loops | `links_test`; mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
+| Dial, tie-break, draining, lookup, two loops | `links_test` (`crossed_rotation`: a crossing dial that moves at once at the higher node leaves its own dial out); mutants `refuse-when-offered`, `accept-when-offered`, `draining-counts`, `lookup-no-wake`; `threads` under TSan |
 | A held link of another boot, each row of its table, and the order of `check_boot` calls (the last names the linked boot) | `links_test` `boot_lapsed`, `boot_kept`, `boot_crossed`, `boot_both_refused`; `rpc_host_test boot-replaced` (in `bulk-loops`: the call on the replaced Bulk link); mutant `skip-boot-recheck` |
 | A given-up dial released; the pre-authentication bounds | `links_test` `abandoned_dial`, `flood`; mutants `abandon-keeps-dial`, `refuse-newest`, `no-source-cap` |
 

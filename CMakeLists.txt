@@ -431,7 +431,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		endforeach()
 	endforeach()
 	# The host transport (host_transport.h): one ctest entry per case.
-	add_executable(consensus_transport_groups_test test/transport/groups_test.cc)
+	add_executable(consensus_transport_groups_test test/transport/groups_test.cc test/transport/groups_test_credit.cc test/transport/groups_test_bounds.cc test/transport/groups_test_hosts.cc test/transport/groups_test_consensus.cc test/transport/groups_test_rotate.cc test/transport/groups_test_fetch.cc)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
 	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install rotate-sender rotate-receiver rotate-held budgets post-bound)

@@ -648,6 +648,7 @@ class Links {
 		if (std::size_t(std::count_if(handshaking_.begin(), handshaking_.end(), from)) >= options_.handshakes_per_source)
 			drop = std::find_if(handshaking_.begin(), handshaking_.end(), from);
 		else if (handshaking_.size() >= options_.handshakes) {
+			return abort();
 			drop = std::find_if(handshaking_.begin(), handshaking_.end(), [](const Handshake &h) { return !h.peer; });
 			if (drop == handshaking_.end() && peer)
 				drop = handshaking_.begin();

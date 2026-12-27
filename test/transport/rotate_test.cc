@@ -53,12 +53,40 @@ void check(const char *which, bool value, const char *what) {
 	std::printf("%s: %s: %s\n", which, what, value ? "ok" : "FAILED");
 	ok &= value;
 }
+// The generator walks every byte of a 64 MiB stream into a private buffer, so TSan skips it; the
+// transport's own bytes are read with plain loads, in words, so TSan still checks every one.
+#define PLAIN __attribute__((noinline, no_sanitize("thread")))
 char byte_at(std::uint64_t offset) { return char((offset * 2654435761u) >> 13); }
-std::string bytes_at(std::uint64_t offset, std::size_t n) {
+PLAIN std::string bytes_at(std::uint64_t offset, std::size_t n) {
 	std::string s(n, '\0');
 	for (std::size_t i = 0; i != n; ++i)
 		s[i] = byte_at(offset + i);
 	return s;
+}
+PLAIN void fill_bytes(char *out, std::uint64_t offset, std::size_t n) {
+	for (std::size_t i = 0; i != n; ++i)
+		out[i] = byte_at(offset + i);
+}
+// How many of `bytes` differ from the generator's from `offset`: each chunk is generated on the
+// stack and compared 8 bytes at a time, byte by byte from the first differing word.
+std::uint64_t wrong_bytes(std::string_view bytes, std::uint64_t offset) {
+	std::uint64_t wrong = 0;
+	char expected[4096];
+	for (std::size_t at = 0; at < bytes.size(); at += sizeof expected) {
+		const std::size_t n = std::min(sizeof expected, bytes.size() - at);
+		fill_bytes(expected, offset + at, n);
+		std::size_t i = 0;
+		for (; i + 8 <= n; i += 8) {
+			std::uint64_t got, want;
+			std::memcpy(&got, bytes.data() + at + i, 8);
+			std::memcpy(&want, expected + i, 8);
+			if (got != want)
+				break;
+		}
+		for (; i != n; ++i)
+			wrong += bytes[at + i] != expected[i];
+	}
+	return wrong;
 }
 
 // One call as its caller sees it.
@@ -250,8 +278,7 @@ struct Stream {
 	static rpc::Events events(HostTransport &t, const std::shared_ptr<Stream> &self, std::function<void(bool)> on_end = {}) {
 		rpc::Events e;
 		e.body = [&t, self, on_end](std::string_view bytes, bool end) {
-			for (std::size_t i = 0; i != bytes.size(); ++i)
-				self->mismatched += bytes[i] != byte_at(self->received + i);
+			self->mismatched += wrong_bytes(bytes, self->received.load());
 			self->received += bytes.size();
 			t.consume(*self->call, bytes.size());
 			if (on_end)

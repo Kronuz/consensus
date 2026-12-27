@@ -33,6 +33,8 @@ MUTANTS = {
     # connection.h (security review S1, N2)
     "fail-closes-fd": (T + "connection.h", "\t\t\t::shutdown(socket_.native_handle(), SHUT_RDWR);\n\t\t\tsocket_.cancel(ignored);",
                        "\t\t\tsocket_.close(ignored);"),
+    # connection_test writer_yields (hunt-rotate-held-tsan): the writer refills and writes again without a loop turn
+    "writer-no-yield": (T + "connection.h", "\t\t\t\t\tco_await task::yield();  // one write per loop turn", "\t\t\t\t\t(void)0;  // one write per loop turn"),
     # links.h (transport-admission N9): an unknown address evicts a peer's pending handshake
     "no-peer-priority": (T + "links.h", "const bool peer = routed(source);", "const bool peer = false;"),
     # connection_test fd_reuse_reader (round 2 N13): frames read with the one that ended it still reach the handler

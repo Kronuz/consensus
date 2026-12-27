@@ -133,8 +133,8 @@ def step(s, ev, rule, timeout=False):
             t["off"][n] = None
         if s["reply"][x] == "ref":
             return t
-        if s["off"][n] != x:
-            t["defect"] = "abort"  # an accepting reply to a dial this end no longer offers
+        if s["off"][n] != x or held(s, n):
+            t["defect"] = "abort"  # an accepting reply to a dial this end no longer offers, or one taken while a link counts
             c, at, _ = s["est"][(m, x)]
             t["est"][(m, x)] = (False, at, True)
             return t

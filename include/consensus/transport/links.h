@@ -243,8 +243,10 @@ class Links {
 				++stats_.boot_refused;
 				if (link->remote.reason && options_.boot_refused)
 					options_.boot_refused(peer, link->remote.reason);
-			} else if (link->remote.refused) {
-				++stats_.refused;  // the peer's dial won: its link arrives as an accept
+			} else if (link->remote.refused || find(peer, lane)) {
+				// The peer's dial won: its link arrives as an accept. Or a newcomer of another boot
+				// took the lane while this dial's hello was out (lapsed_boot): this dial gives up.
+				++stats_.refused;
 			} else {
 				now.offered = nullptr;
 				established = reserve(link);

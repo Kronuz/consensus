@@ -651,18 +651,22 @@ void boot_kept() {
 
 // Crossed dials: node 1 (the higher node's dial loses to it only when node 1's own dial is out)
 // dials node 2 and reaches C while B dials node 1. With C's hello read and node 1's check of it
-// held: a refused c loses to B (checked again), an admitted c wins as before. With C's reply not
-// yet sent (C's check of node 1 held), node 1's dial wins as before, with no second check.
+// held: a refused c loses to B (checked again), an admitted c wins as before. A c refused at B's
+// accept and admitted again by the time node 1's own check of it returns still loses: node 1's
+// dial gives up, since B's link counts. With C's reply not yet sent (C's check of node 1 held),
+// node 1's dial wins as before, with no second check.
 void boot_crossed() {
 	struct Row {
 		const char *name;
 		bool read;
 		const char *refused, *log;
-		bool b_links;
+		bool b_links, readmit;
+		std::uint64_t refusals, boot_refusals;
 	};
-	const Row rows[] = {{"c's hello read, c refused now", true, "c", "cbcb", true},
-						{"c's hello read, c admitted", true, "", "cbc", false},
-						{"c's hello unread", false, "", "bc", false}};
+	const Row rows[] = {{"c's hello read, c refused now", true, "c", "cbcb", true, false, 0, 1},
+						{"c's hello read, c refused, then admitted", true, "c", "cbcb", true, true, 1, 0},
+						{"c's hello read, c admitted", true, "", "cbc", false, false, 1, 0},
+						{"c's hello unread", false, "", "bc", false, false, 1, 0}};
 	for (const auto &row : rows) {
 		Copies k;
 		auto &c = k.copy('c');
@@ -675,6 +679,8 @@ void boot_crossed() {
 		dialed.spawn(k.loop, k.one.links->dial(2, LinkLane::Control));
 		assert(k.loop.until([&] { return holds.holding; }));
 		const bool linked = k.dial(b);
+		if (row.readmit)
+			k.check.refused = "";  // node 1's own check of c returns admitted
 		holds.released = true;
 		assert(k.loop.until([&] { return dialed.value.has_value(); }));
 		const auto &s = k.one.links->stats();
@@ -684,7 +690,7 @@ void boot_crossed() {
 		assert(linked == row.b_links && *dialed.value == !row.b_links && k.check.log == row.log);
 		assert(k.held() == (row.b_links ? 'b' : 'c') && s.established == 1 && k.last_names_held());
 		// The refused c is refused by node 1's own check of it too; an admitted c wins over b.
-		assert(s.boot_refused == (row.b_links ? 1 : 0) && s.refused == (row.b_links ? 0 : 1));
+		assert(s.boot_refused == row.boot_refusals && s.refused == row.refusals);
 		if (row.b_links)  // c accepted node 1's dial and started its link: it ends
 			assert(k.loop.until([&] { return !c.links->find(1, LinkLane::Control); }) && c.links->stats().established == 1);
 		k.stop();

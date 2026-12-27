@@ -324,7 +324,7 @@ class Links {
 			forget(connection);
 			co_return false;
 		}
-		Links *home = owner ? owner(peer, remote->lane) : nullptr;
+		Links *home = nullptr;
 		if (!home || home == this)
 			co_return co_await adopt(peer, std::move(connection), *remote);
 		forget(connection);

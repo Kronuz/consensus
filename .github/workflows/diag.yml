@@ -6,13 +6,14 @@ on:
     branches: ['quest/detent/hunt-peers-late-append-tsan']
 jobs:
   loop:
-    name: ${{ matrix.mode }}
+    name: ${{ matrix.mode }}-${{ matrix.rep }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         mode: [burners]
+        rep: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build

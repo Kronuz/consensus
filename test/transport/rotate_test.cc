@@ -46,6 +46,12 @@
 #include <csignal>
 #include <cstring>
 #include <set>
+#ifdef __linux__  // DIAG
+#include <fstream>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace {
 bool ok = true;
@@ -80,7 +86,7 @@ struct Seen {
 	std::atomic<int> ends{0};
 	rpc::Status status;
 	std::string body;
-	steady::time_point finished;
+	steady::time_point finished, queued;  // DIAG queued
 };
 // Methods each host serves: 7 echoes its request at once; 10 echoes it once the test releases it.
 constexpr rpc::MethodId echo = 7, held = 10;
@@ -89,6 +95,7 @@ struct Server {
 	std::vector<RpcCall> waiting;  // held calls read whole, not yet answered
 	std::vector<std::string> requests;
 	std::atomic<std::uint64_t> served{0}, read{0};
+	std::vector<steady::time_point> arrivals;  // DIAG: each 1 KiB echo read whole
 	void install(HostTransport &t) {
 		for (auto method : {echo, held})
 			t.handle(method, [this, &t, method](RpcCall c, const rpc::Incoming &) -> std::optional<rpc::Events> {
@@ -100,6 +107,10 @@ struct Server {
 					if (!end)
 						return;
 					++read;
+					if (method == echo && request->size() == 1024) {  // DIAG
+						std::lock_guard hold(mutex);
+						arrivals.push_back(steady::now());
+					}
 					if (method == held) {
 						std::lock_guard hold(mutex);
 						waiting.push_back(c);
@@ -135,6 +146,7 @@ struct Server {
 std::shared_ptr<Seen> start_call(Host &from, NodeId to, rpc::MethodId method, std::size_t n, std::chrono::milliseconds deadline = 20s) {
 	auto seen = std::make_shared<Seen>();
 	from.at(to, [&] {
+		seen->queued = steady::now();  // DIAG
 		rpc::Events e;
 		auto &t = *from.transport;
 		auto call = std::make_shared<RpcCall>();
@@ -509,6 +521,96 @@ double p99_us(const std::vector<const Probes *> &all, steady::time_point from, s
 	std::sort(us.begin(), us.end());
 	return us[std::min(us.size() - 1, std::size_t(double(us.size()) * 0.99))];
 }
+// DIAG: per-thread scheduler counters, bulk-loop lag, per-echo legs (removed before landing).
+namespace diag {
+using ms_d = std::chrono::duration<double, std::milli>;
+struct Sched {
+	double exec_ms = 0, wait_ms = 0;
+	long slices = 0, nonvoluntary = 0;
+};
+long tid_here() {
+#ifdef __linux__
+	return long(::syscall(SYS_gettid));
+#else
+	return 0;
+#endif
+}
+Sched sched_of(long tid) {
+	Sched s;
+#ifdef __linux__
+	std::ifstream st("/proc/self/task/" + std::to_string(tid) + "/schedstat");
+	double exec = 0, wait = 0;
+	st >> exec >> wait >> s.slices;
+	s.exec_ms = exec / 1e6;
+	s.wait_ms = wait / 1e6;
+	std::ifstream status("/proc/self/task/" + std::to_string(tid) + "/status");
+	for (std::string line; std::getline(status, line);)
+		if (line.rfind("nonvoluntary_ctxt_switches:", 0) == 0)
+			s.nonvoluntary = std::stol(line.substr(27));
+#endif
+	return s;
+}
+void pin(long tid, std::initializer_list<int> cpus_list, int from = -1, int to = -1) {
+#ifdef __linux__
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	for (int c : cpus_list)
+		CPU_SET(c, &set);
+	for (int c = from; c >= 0 && c < to; ++c)
+		CPU_SET(c, &set);
+	if (::sched_setaffinity(pid_t(tid), sizeof set, &set) != 0)
+		std::printf("diag: sched_setaffinity %ld failed\n", tid);
+#endif
+}
+int cpus() {
+#ifdef __linux__
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	::sched_getaffinity(0, sizeof set, &set);
+	return CPU_COUNT(&set);
+#else
+	return int(std::thread::hardware_concurrency());
+#endif
+}
+struct Lag {
+	std::mutex mutex;
+	std::vector<std::pair<steady::time_point, double>> samples;  // posted, ms until it ran
+};
+// Posts a no-op to each loop every 1 ms and records how long each waited to run.
+struct Sampler {
+	std::vector<Loop *> loops;
+	std::vector<std::unique_ptr<Lag>> lags;
+	std::atomic<bool> stop{false};
+	std::thread thread;
+	void start() {
+		for (std::size_t i = 0; i != loops.size(); ++i)
+			lags.push_back(std::make_unique<Lag>());
+		thread = std::thread([this] {
+			while (!stop) {
+				const auto posted = steady::now();
+				for (std::size_t i = 0; i != loops.size(); ++i)
+					asio::post(loops[i]->io, [lag = lags[i].get(), posted] {
+						const double ms = ms_d(steady::now() - posted).count();
+						std::lock_guard hold(lag->mutex);
+						lag->samples.emplace_back(posted, ms);
+					});
+				std::this_thread::sleep_until(posted + 1ms);
+			}
+		});
+	}
+	void join() {
+		stop = true;
+		if (thread.joinable())
+			thread.join();
+	}
+};
+double pct(std::vector<double> v, double q) {
+	if (v.empty())
+		return 0;
+	std::sort(v.begin(), v.end());
+	return v[std::min(v.size() - 1, std::size_t(double(v.size()) * q))];
+}
+} // namespace diag
 // A1, A2: a 64 MiB streamed echo from host 1 held open across a rotation at `rotating` (1: its
 // caller, 2: its server), with echoes from each host to the other every 5 ms throughout.
 void held_stream(const char *c, NodeId rotating) {
@@ -536,15 +638,48 @@ void held_stream(const char *c, NodeId rotating) {
 		return s;
 	};
 	const auto read_to = [&] { return two.at(1, [&] { return served ? served->received.load() : 0; }); };
+	// DIAG: thread ids, pinning, the bulk loops' lag sampler.
+	const auto k1 = one.transport->bulk_loop_of_node(2), k2 = two.transport->bulk_loop_of_node(1);
+	std::vector<long> tids;
+	std::vector<std::string> tid_names;
+	for (auto *h : {&one, &two})
+		for (std::uint32_t k = 0; k != h->loops.size(); ++k) {
+			tids.push_back(h->loops[k]->at([] { return diag::tid_here(); }));
+			tid_names.push_back("h" + std::to_string(h->node) + (k == (h == &one ? k1 : k2) ? "bulk" : "loop" + std::to_string(k)));
+		}
+	const int n_cpus = diag::cpus();
+	const bool pinned = std::getenv("ROTATE_DIAG_PIN") && n_cpus >= 4;
+	std::printf("diag %s: cpus %d, pinned %d\n", c, n_cpus, int(pinned));
+	if (pinned) {
+		diag::pin(diag::tid_here(), {}, 2, n_cpus);  // main; probes and the sampler inherit it
+		for (std::size_t i = 0; i != tids.size(); ++i)
+			if (tid_names[i] == "h1bulk")
+				diag::pin(tids[i], {0});
+			else if (tid_names[i] == "h2bulk")
+				diag::pin(tids[i], {1});
+			else
+				diag::pin(tids[i], {}, 2, n_cpus);
+	}
+	diag::Sampler sampler;
+	sampler.loops = {one.loops[k1].get(), two.loops[k2].get()};
+	sampler.start();
+	const auto snap = [&] {
+		std::vector<diag::Sched> v;
+		for (auto t : tids)
+			v.push_back(diag::sched_of(t));
+		return v;
+	};
 	// Outside the rotation: a second idle, then a 64 MiB streamed echo at full speed.
 	Probes from_one, from_two;
 	from_one.start(one, 2);
 	from_two.start(two, 1);
 	std::this_thread::sleep_for(1s);
 	const auto outside_from = steady::now();
+	const auto sched_0 = snap();
 	auto outside = streaming(total);
 	check(c, until([&] { return outside->done.load(); }, by) && outside->status.outcome == rpc::Outcome::ok, "a 64 MiB stream outside the rotation ends ok");
 	const auto outside_at = steady::now();
+	const auto sched_1 = snap();
 	std::printf("%s: the outside stream took %lld ms, answered %llu of %llu\n", c,
 				(long long)std::chrono::duration_cast<std::chrono::milliseconds>(outside_at - outside_from).count(),
 				(unsigned long long)outside->received.load(), (unsigned long long)total);
@@ -554,6 +689,8 @@ void held_stream(const char *c, NodeId rotating) {
 	const auto rotated_at = steady::now();
 	check(c, rotate(rotating == 1 ? one : two, by), rotating == 1 ? "host 1, the stream's caller, rotates" : "host 2, the stream's server, rotates");
 	std::this_thread::sleep_for(1s);
+	const auto resumed_at = steady::now();
+	const auto sched_2 = snap();
 	one.at(2, [&] {
 		s->limit = total;
 		s->pump(*one.transport);
@@ -561,9 +698,11 @@ void held_stream(const char *c, NodeId rotating) {
 	});
 	const bool ended = until([&] { return s->done.load(); }, by);
 	const auto ended_at = steady::now();
+	const auto sched_3 = snap();
 	std::this_thread::sleep_for(200ms);
 	from_one.join();
 	from_two.join();
+	sampler.join();
 	const std::vector<const Probes *> all{&from_one, &from_two};
 	const bool probes_done = until([&] {
 		for (auto *p : all)
@@ -594,6 +733,72 @@ void held_stream(const char *c, NodeId rotating) {
 	};
 	slowest("outside", outside_from - 1s, outside_at);
 	slowest("during", rotated_at, ended_at);
+	{  // DIAG
+		using diag::ms_d;
+		struct W {
+			const char *name;
+			steady::time_point from, to;
+			const std::vector<diag::Sched> *a, *b;
+		};
+		const W windows[] = {{"out-burst", outside_from, outside_at, &sched_0, &sched_1},
+							 {"drain-idle", rotated_at, resumed_at, nullptr, nullptr},
+							 {"drain-burst", resumed_at, ended_at, &sched_2, &sched_3}};
+		const auto at_ms = [&](steady::time_point t) { return ms_d(t - outside_from).count(); };
+		std::printf("diag %s: out-burst %.0f ms, drain-burst %.0f ms\n", c, ms_d(outside_at - outside_from).count(), ms_d(ended_at - resumed_at).count());
+		for (const auto &w : windows) {
+			for (std::size_t i = 0; i != sampler.lags.size(); ++i) {
+				std::vector<double> lag;
+				std::lock_guard hold(sampler.lags[i]->mutex);
+				for (auto &[t, ms] : sampler.lags[i]->samples)
+					if (t >= w.from && t < w.to)
+						lag.push_back(ms);
+				std::printf("diag %s: %s lag h%zubulk: n %zu p50 %.2f p99 %.2f max %.2f ms\n", c, w.name, i + 1, lag.size(), diag::pct(lag, 0.5), diag::pct(lag, 0.99),
+							diag::pct(lag, 1.0));
+			}
+			if (w.a)
+				for (std::size_t i = 0; i != tids.size(); ++i) {
+					const auto &x = (*w.a)[i], &y = (*w.b)[i];
+					const double wall = ms_d(w.to - w.from).count();
+					std::printf("diag %s: %s sched %s: exec %.1f ms (%.0f%%), runqueue wait %.1f ms (%.0f%%), slices %ld, nonvoluntary %ld\n", c, w.name,
+								tid_names[i].c_str(), y.exec_ms - x.exec_ms, 100 * (y.exec_ms - x.exec_ms) / wall, y.wait_ms - x.wait_ms,
+								100 * (y.wait_ms - x.wait_ms) / wall, y.slices - x.slices, y.nonvoluntary - x.nonvoluntary);
+				}
+			// Echo legs: caller loop (placed to queued), request (queued to served), answer (served to finished).
+			for (auto [probes, server, dir] : {std::tuple{&from_one, &p.at_two, "1to2"}, std::tuple{&from_two, &p.at_one, "2to1"}}) {
+				std::vector<steady::time_point> arrivals;
+				{
+					std::lock_guard hold(server->mutex);
+					arrivals = server->arrivals;
+				}
+				if (arrivals.size() != probes->probes.size()) {
+					std::printf("diag %s: %s %s: %zu probes, %zu arrivals: legs unmatched\n", c, w.name, dir, probes->probes.size(), arrivals.size());
+					continue;
+				}
+				std::vector<double> loop, req, ans, all;
+				std::vector<std::tuple<double, double, double, double, double>> slow;
+				for (std::size_t i = 0; i != arrivals.size(); ++i) {
+					const auto &pr = probes->probes[i];
+					if (pr.placed < w.from || pr.placed >= w.to)
+						continue;
+					loop.push_back(ms_d(pr.seen->queued - pr.placed).count());
+					req.push_back(ms_d(arrivals[i] - pr.seen->queued).count());
+					ans.push_back(ms_d(pr.seen->finished - arrivals[i]).count());
+					all.push_back(ms_d(pr.seen->finished - pr.placed).count());
+					slow.emplace_back(all.back(), loop.back(), req.back(), ans.back(), at_ms(pr.placed));
+				}
+				std::printf("diag %s: %s %s legs (p50/p99 ms): n %zu caller-loop %.2f/%.2f request %.2f/%.2f answer %.2f/%.2f total %.2f/%.2f\n", c, w.name, dir,
+							all.size(), diag::pct(loop, 0.5), diag::pct(loop, 0.99), diag::pct(req, 0.5), diag::pct(req, 0.99), diag::pct(ans, 0.5),
+							diag::pct(ans, 0.99), diag::pct(all, 0.5), diag::pct(all, 0.99));
+				std::sort(slow.rbegin(), slow.rend());
+				std::printf("diag %s: %s %s slowest (total=loop+request+answer @ms since out-burst):", c, w.name, dir);
+				for (std::size_t i = 0; i != std::min<std::size_t>(slow.size(), 5); ++i) {
+					auto [t, l, r, a, at] = slow[i];
+					std::printf(" %.1f=%.1f+%.1f+%.1f@%.0f", t, l, r, a, at);
+				}
+				std::printf("\n");
+			}
+		}
+	}
 	const auto mismatched = s->mismatched + two.at(1, [&] { return served->mismatched.load(); });
 	std::printf("%s: %zu echoes, %zu not ok; p99 %.0f us outside the rotation (%zu), %.0f us from it to the stream's end (%zu); "
 				"not_processed %llu %llu, timed_out %llu %llu, requeued %llu %llu\n",

@@ -1,0 +1,29 @@
+# DIAG (hunt-rotate-held-tsan, removed before landing): the held rotation tests on Linux, alone,
+# pinned, and beside CPU burners, with per-thread scheduler counters.
+name: diag
+on:
+  push:
+    branches: ['quest/detent/hunt-rotate-held-tsan']
+jobs:
+  held:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: x86_64-gcc, os: ubuntu-24.04, cc: gcc, cxx: g++}
+          - {name: x86_64-clang, os: ubuntu-24.04, cc: clang, cxx: clang++}
+          - {name: arm64-gcc, os: ubuntu-24.04-arm, cc: gcc, cxx: g++}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - name: Build
+        env: { CC: "${{ matrix.cc }}", CXX: "${{ matrix.cxx }}" }
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g" "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g -D_GLIBCXX_ASSERTIONS"
+          cmake --build build --parallel 4 --target consensus_transport_rotate_test
+          ctest --test-dir build -R '^consensus_tls_certificates$' --output-on-failure
+      - name: Held tests
+        run: bash test/transport/diag_held.sh build

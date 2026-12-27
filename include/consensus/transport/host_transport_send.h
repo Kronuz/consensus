@@ -219,7 +219,7 @@ inline void HostTransport::pump(std::uint32_t k, kronuz::consensus::NodeId node,
 		return;
 	if (const auto now = here.at.scheduler.now(); now < lane.dial_after) {
 		// What waits on Bulk dials once the spacing passes, not at its calls' deadlines.
-		if (which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {
+		if (false && which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {
 			here.rpc[node].redial = rpc::Clock::now() + std::chrono::nanoseconds(lane.dial_after - now);
 			arm(k, node);
 		}

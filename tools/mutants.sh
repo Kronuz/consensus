@@ -21,7 +21,7 @@ if [[ ${1:-} != --list && ${1:-} != --check ]]; then
 	# The harnesses' compile commands without their dependency and output flags: the
 	# randomized simulation, and the unit suite whose scripts force the rare schedules.
 	compile=$(ninja -C "$build" -t commands consensus_simulation_test | grep -- '-c .*simulation_test.cc' | sed 's/ -MD .*//')
-	compile_unit=$(ninja -C "$build" -t commands consensus_consensus_test | grep -- '-c .*consensus_test.cc' | sed 's/ -MD .*//')
+	compile_unit=$(ninja -C "$build" -t commands consensus_consensus_test | grep -E -- '-c .*(consensus_test\.cc|unity_0_cxx\.cxx)' | sed 's/ -MD .*//')
 	compile_membership=$(ninja -C "$build" -t commands consensus_membership_test | grep -- '-c .*membership_test.cc' | sed 's/ -MD .*//')
 fi
 # name, search, replace (tab-separated), applied to Core's headers (include/consensus/core.h and

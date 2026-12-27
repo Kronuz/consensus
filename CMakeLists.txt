@@ -56,8 +56,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		add_test(NAME consensus_${t} COMMAND consensus_${t}_test)
 		set_tests_properties(consensus_${t} PROPERTIES TIMEOUT 30)
 	endforeach()
-	# The consensus suite's pieces (docs/dev/splits.md); its main is test/consensus_test.cc.
+	# The consensus suite's pieces (docs/dev/splits.md); its main is test/consensus_test.cc. The split suites build as one
+	# translation unit each (a piece parses the headers once, not once per piece).
 	target_sources(consensus_consensus_test PRIVATE test/consensus_test_protocol.cc test/consensus_test_membership.cc test/consensus_test_checkpoint.cc test/consensus_test_snapshot.cc test/consensus_test_recovery.cc)
+	set_target_properties(consensus_consensus_test PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
 	# Every node takes checkpoints, and the followers read, while the writes flow (read-lease.md, "The lease step").
 	add_test(NAME consensus_append_overlap_checkpoint COMMAND consensus_append_overlap_test 300 600 checkpoint)
 	set_tests_properties(consensus_append_overlap_checkpoint PROPERTIES TIMEOUT 120)
@@ -222,6 +224,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_test(NAME consensus_driver_close_crash COMMAND consensus_driver_close_test close_crash)
 	set_tests_properties(consensus_driver_close PROPERTIES TIMEOUT 120)
 	add_executable(consensus_worker_test test/worker_test.cc test/worker_test_terminal.cc test/worker_test_turns.cc test/worker_test_checkpoint.cc test/worker_test_install.cc test/worker_test_transfer.cc test/worker_test_lease.cc)
+	set_target_properties(consensus_worker_test PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
 	target_link_libraries(consensus_worker_test PRIVATE consensus::consensus)
 	if(CONSENSUS_DRIVER_MUTANT)
 		target_include_directories(consensus_worker_test BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mutant/include")
@@ -432,6 +435,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endforeach()
 	# The host transport (host_transport.h): one ctest entry per case.
 	add_executable(consensus_transport_groups_test test/transport/groups_test.cc test/transport/groups_test_credit.cc test/transport/groups_test_bounds.cc test/transport/groups_test_hosts.cc test/transport/groups_test_consensus.cc test/transport/groups_test_rotate.cc test/transport/groups_test_fetch.cc)
+	set_target_properties(consensus_transport_groups_test PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
 	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install rotate-sender rotate-receiver rotate-held budgets post-bound)

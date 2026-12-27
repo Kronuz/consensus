@@ -54,7 +54,6 @@ using steady = std::chrono::steady_clock;
 namespace j = kronuz::journal;
 
 namespace groups_test_detail {
-namespace {
 constexpr kronuz::journal::PosixIOOptions full_flush{kronuz::journal::FlushMode::full};
 inline std::filesystem::path fixture;
 inline const char *names[] = {"", "one", "two", "three", "four"};

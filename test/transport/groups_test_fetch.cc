@@ -5,6 +5,7 @@
 
 using namespace groups_test_detail;
 
+namespace {
 // The longest each loop of each node went without turning while it runs: a 10 ms probe posted to
 // every loop, its wait counted until it runs. One loop late while the rest turn is a call that
 // blocked that loop; every loop late at once is the host stopping the process. The first loop
@@ -124,6 +125,7 @@ struct LoopLags {
 	}
 	~LoopLags() { stop(); }
 };
+} // namespace
 
 // slow-sync (consensus-inline-sync-loop A1): three nodes of one loop each, so the group's journal
 // and every link of a node share its one loop; a follower's next journal operation is held 6 s

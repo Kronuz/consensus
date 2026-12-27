@@ -148,9 +148,9 @@ run, faults, storage and application, operations, T2's forced schedules, deliver
 | `include/consensus/transport/rpc.h` | 1,007 | Kept whole: one protocol, the lane's codec, call table and `Lane` (640-line body) |
 | `test/simulation_test.cc` | 1,748 | Kept whole: Core's randomized simulation, its harness and the scenarios it drives |
 | `test/driver_simulation.cc` | 1,017 | Kept whole: the Driver's simulation harness, one unit |
-| `test/transport/groups_test.cc` | 3,874 | Split in split-consensus-tests, by topic: flow and bounds (credit, refill, backlog, owe-order, receive-bound, post-bound, budgets, scan, order), connections (reconnect, relayout, identity, joiner, lagging, leftover), rotation (rotate-*), and consensus over the transport (driver, upload, install, fetch-alongside-*) |
-| `test/worker_test.cc` | 3,281 | Split in split-consensus-tests, by topic, along its modes: leases, checkpoints and installs, snapshot sources and transfers, terminal and completion regressions |
-| `test/consensus_test.cc` | 2,150 | Split in split-consensus-tests, by Core mechanism, with tools/mutants.sh compiling its pieces |
+| `test/transport/groups_test.cc` | 3,874 | Split into six cases pieces and three fixture headers (see "The test suites"): credit, bounds, hosts and connections, consensus over the transport, rotation, lane fetches; `groups_test.cc` keeps `main` and the case table (129) |
+| `test/worker_test.cc` | 3,281 | Split into six pieces by the Worker's modes (see "The test suites"); `worker_test.cc` keeps `main` and its mode table (52) |
+| `test/consensus_test.cc` | 2,150 | Split into five pieces by Core mechanism (see "The test suites"); `consensus_test.cc` keeps `main` (32), and `tools/mutants.sh` compiles every `consensus_test*.cc` |
 | `test/transport/rpc_host_test.cc` | 2,146 | Kept whole: the RPC lane on Bulk (rpc-lane.md, On Bulk), one mechanism's cases |
 | `test/driver_close_test.cc` | 1,897 | Kept whole: the close (D8) and the lazy close, one protocol's cases |
 | `test/transport/admission_nodes_test.cc` | 1,889 | Kept whole: node admission and removal (admission.md), one mechanism |
@@ -161,6 +161,62 @@ run, faults, storage and application, operations, T2's forced schedules, deliver
 | `test/membership_test.cc` | 1,109 | Kept whole: membership changes (D1-D9), one mechanism |
 | `test/transport/rpc_test.cc` | 1,063 | Kept whole: rpc.h's rules and the model's mutants, one header's contract |
 
-The three files marked "split in split-consensus-tests" are suites over several mechanisms; their splits move shared
-fixtures into a support header and add translation units to the same targets, so `ctest -N` lists
-the same tests. They are the follow-up quest split-consensus-tests, not part of the class restructure above.
+## The test suites
+
+The three suites are cut along their fixtures and scenarios, by moves only (`tools/split_check.py`
+at the base passes). Each suite is one ctest target over several sources, so `ctest -N` lists the
+same tests: `consensus_test.cc`, `worker_test.cc` and `groups_test.cc` keep `main` and its dispatch,
+each piece defines the cases it holds, and a support header holds what several pieces share. A
+shared fixture sits in a detail namespace (`consensus_test_detail`, `worker_test_detail`,
+`groups_test_detail`), each non-template function or variable `inline` there (one definition
+across the pieces, and the check counters stay one object); the cases are defined at namespace
+scope and declared once at the end of the support header, which is what `main` calls. A struct
+only one piece uses stays in that piece, in an anonymous namespace.
+
+### consensus_test
+
+| File | Lines | Holds |
+|---|---|---|
+| `consensus_test.cc` | 32 | `main` |
+| `consensus_test_support.h` | 243 | the check counters, `TestCore`, `config`, `Host`, `Network`, `append_to`, the checkpoint fixture |
+| `consensus_test_protocol.cc` | 376 | persistence barriers, pre-votes and CheckQuorum, replication, reads, late and stale answers |
+| `consensus_test_membership.cc` | 522 | membership formats and scripts, retirement, leadership transfer, witnesses, founding, limits by position, learners |
+| `consensus_test_checkpoint.cc` | 206 | local checkpoints: compaction, replication past a boundary, healing, semantic recovery |
+| `consensus_test_snapshot.cc` | 350 | portable snapshots: descriptors, installation, timeouts and the sender's correlation, pacing, retries and fan-out |
+| `consensus_test_recovery.cc` | 498 | bounds, the real journal and Store, repair, reordered crashes, admission and footprint plans, delivery bytes |
+
+### worker_test
+
+| File | Lines | Holds |
+|---|---|---|
+| `worker_test.cc` | 52 | `main` and its modes |
+| `worker_test_support.h` | 325 | the check counters, `FaultIO`, `SnapshotFixture`, the limits, `binary_transfer_integration` |
+| `worker_test_terminal.cc` | 415 | the terminal and completion regressions (`--terminal-regressions`, `--completion-regressions`) |
+| `worker_test_turns.cc` | 453 | the real Worker, packs, failures, initialization, follower batching, API guards, receiving, records |
+| `worker_test_checkpoint.cc` | 501 | local checkpoints: crash and progress, protocol timers, cancellation, retained funding, repair, faults |
+| `worker_test_install.cc` | 613 | incoming snapshots: reception, validation, policy, installation, reopening, admission, rejoin |
+| `worker_test_transfer.cc` | 396 | snapshot sources and transfers: owned sources, verification progress, windows, channel validation, codec |
+| `worker_test_lease.cc` | 630 | read leases: the follower batch guard, cover, slots, held chains and installs |
+
+### groups_test
+
+| File | Lines | Holds |
+|---|---|---|
+| `transport/groups_test.cc` | 129 | `main` and the case table |
+| `transport/groups_test_support.h` | 541 | the fixture directory and step log, `Loop`, `Host`, `Beats`, `Stalls`, `until`, `RawPeer`, `Gate` |
+| `transport/groups_test_probes.h` | 415 | hang diagnostics: `Watchdog`, stack dumps, `LoopProbe`, `KernelProbe`, socket state |
+| `transport/groups_test_cluster.h` | 448 | `Node`, `GroupSink`, `Cluster`, commit and checkpoint helpers over the transport |
+| `transport/groups_test_credit.cc` | 458 | credit: the reader, refill, credit owed, owe order, the receive bound |
+| `transport/groups_test_bounds.cc` | 570 | threads, the upload bound, the feed's scan, order, budgets, the post bound |
+| `transport/groups_test_hosts.cc` | 422 | joiner, lagging, relayout, identity, leftover frames, reconnect |
+| `transport/groups_test_consensus.cc` | 233 | the Driver's groups, install, quiescence |
+| `transport/groups_test_rotate.cc` | 236 | rotation during install's transfer (`rotate-*`) |
+| `transport/groups_test_fetch.cc` | 508 | lane fetches alongside consensus, the leader's slow sync |
+
+`fetch_alongside` has a default argument, so its declaration sits in `groups_test.cc`, not in the
+support header (a definition may not repeat a default its header gave).
+
+The non-moves: each shared function or variable gained `inline`; the cases left their anonymous
+namespace for external linkage and gained a declaration in the support header; the `using namespace`
+lines of the old file sit once, in the support header, and each piece says
+`using namespace <suite>_detail;`, which changes no lookup the old anonymous namespace gave.

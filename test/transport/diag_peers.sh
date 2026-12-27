@@ -1,8 +1,8 @@
 #!/bin/bash
 # DIAG: loop refused-dials (or the whole binary) in parallel copies; print every failure's log.
 bin=$(realpath "$1"); mode=$MODE; fail=0; total=0
-if [ "$mode" = burners ]; then for i in 1 2 3 4; do (while :; do :; done) & done; fi
-if [ "$mode" = full ]; then copies=2; rounds=14; arg=; else copies=4; rounds=60; arg=refused-dials; fi
+if [ "$mode" = burners ]; then for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done; fi
+if [ "$mode" = full ]; then copies=2; rounds=14; arg=; else copies=4; rounds=30; arg=refused-dials; fi
 mkdir -p diag-out
 for r in $(seq 1 $rounds); do
   pids=()

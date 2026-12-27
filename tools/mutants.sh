@@ -96,7 +96,9 @@ for m in "${mutants[@]}"; do
 	apply_mutant "$dir" "$search" "$replace"
 	# shellcheck disable=SC2086
 	${compile/ -I/ -I$dir/include -I} "$root/test/simulation_test.cc" "$root/test/driver_simulation.cc" -o "$dir/simulation" 2>"$dir/build.log" || { echo "$name: build failed"; status=1; continue; }
-	${compile_unit/ -I/ -I$dir/include -I} "$root"/test/consensus_test*.cc -o "$dir/unit" 2>>"$dir/build.log" || { echo "$name: unit build failed"; status=1; continue; }
+	# The unit suite's pieces (test/consensus_test*.cc) build as one translation unit, so the headers parse once.
+	for piece in "$root"/test/consensus_test*.cc; do echo "#include \"$piece\""; done >"$dir/unit.cc"
+	${compile_unit/ -I/ -I$dir/include -I} "$dir/unit.cc" -o "$dir/unit" 2>>"$dir/build.log" || { echo "$name: unit build failed"; status=1; continue; }
 	${compile_membership/ -I/ -I$dir/include -I} "$root/test/membership_test.cc" -o "$dir/membership" 2>>"$dir/build.log" || { echo "$name: membership build failed"; status=1; continue; }
 	# Each suite on its own, so the report shows whether the randomized harness catches the
 	# fault, not only the first suite that does.

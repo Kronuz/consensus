@@ -1267,6 +1267,16 @@ asio::awaitable<void> fetch_failures(asio::io_context &io, const Certificates &c
 	CHECK(co_await cluster.stop_all(2s));
 }
 
+// F3 again with the process stopped for 1.1 s as the retry's reply starts, as the macOS x86_64
+// CI VM does: the retry's 1 s deadline fires 100 ms late and the reply is still read.
+asio::awaitable<void> fetch_retry_stop(asio::io_context &io, const Certificates &certificates) {
+	struct Lag {
+		Lag() { ::setenv("PEERS_RETRY_LAG_MS", "1100", 1); }
+		~Lag() { ::unsetenv("PEERS_RETRY_LAG_MS"); }
+	} lag;
+	co_await fetch_failures(io, certificates);
+}
+
 // F4: voter two hangs for good, and voter one allows one fetch per peer.
 // The fetch fails at its deadline and holds the slot; a deadline later voter one closes the
 // bulk lane, so the next fetch fails with not_connected rather than being refused for as long
@@ -1658,7 +1668,8 @@ int main(int argc, char **argv) {
 		{"refused-first", refused_first},     {"slow-resolver", slow_resolver},
 		{"lookup-spacing", lookup_spacing},   {"membership", membership},
 		{"fetch-exact", fetch_exact},         {"fetch-alongside-consensus", fetch_alongside_consensus},
-		{"fetch-failures", fetch_failures},   {"fetch-hung-peer", fetch_hung_peer},
+		{"fetch-failures", fetch_failures},   {"fetch-retry-stop", fetch_retry_stop},
+		{"fetch-hung-peer", fetch_hung_peer},
 		{"late-append", late_append},         {"taken-ports", taken_ports},
 		{"refused-hellos", refused_hellos},   {"refused-dials", refused_dials},
 	};

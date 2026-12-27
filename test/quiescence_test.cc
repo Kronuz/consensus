@@ -40,8 +40,10 @@ void expect(bool value, const std::string& what) {
 	if (!value) { std::printf("FAIL %s\n", what.c_str()); ++failures; }
 }
 
+// Nodes 1 to 3 are the fixed voters; any other joins with none, a learner once added.
 FixedConfiguration config(NodeId local) {
-	FixedConfiguration c; c.cluster[0] = 'Q'; c.configuration[0] = 'G'; c.local = local; c.voters = {1, 2, 3};
+	FixedConfiguration c; c.cluster[0] = 'Q'; c.configuration[0] = 'G'; c.local = local;
+	if (local <= 3) { c.voters = {1, 2, 3}; }
 	return c;
 }
 
@@ -62,10 +64,10 @@ struct Group {
 		timing.quiesce = true;
 		for (NodeId id = 1; id <= 3; ++id) { add(id); }
 	}
-	// A replica of the three voters' fixed configuration: node 4 is none of them, a learner once added.
 	void add(NodeId id) {
 		auto& r = replicas[id];
-		r.core = std::make_unique<Core>(config(id), RecoveredState{config(id), HardState{}, 0, 0, {}, 0, std::nullopt}, Limits{}, timing);
+		const auto joins = config(id).voters.empty() ? std::optional<Membership>(Membership{}) : std::nullopt;
+		r.core = std::make_unique<Core>(config(id), RecoveredState{config(id), HardState{}, 0, 0, {}, 0, joins}, Limits{}, timing);
 		act(id, r.core->step(Tick{now, delay(id)}));
 		act(id, r.core->step(Start{}));
 	}

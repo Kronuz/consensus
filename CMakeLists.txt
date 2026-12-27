@@ -418,6 +418,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	set_tests_properties(consensus_transport_tls consensus_transport_pipe consensus_transport_authentication consensus_transport_connection consensus_transport_links
 		PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 30)
 	set_tests_properties(consensus_transport_connection PROPERTIES TIMEOUT 120)  # the slow readers run for seconds each
+	# The crossing dials' exhaustive model (docs/design/crossing-dials.md, D1): no order violates it.
+	if(CONSENSUS_PYTHON3)
+		add_test(NAME consensus_transport_crossing_dials_model COMMAND ${CONSENSUS_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/crossing_dials_model.py)
+		set_tests_properties(consensus_transport_crossing_dials_model PROPERTIES TIMEOUT 120)
+	endif()
 	# Nodes admitted and removed at runtime (docs/mechanisms/admission.md): its own certificates,
 	# one ctest entry per case and trust policy.
 	add_test(NAME consensus_admission_certificates COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/admission-fixture

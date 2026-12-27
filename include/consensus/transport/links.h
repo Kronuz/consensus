@@ -152,16 +152,20 @@ class Links {
 	}
 	// Takes `tls` for new connections (HostTransport::reload, after NodePins::reload) and aborts
 	// every link, established or offered, whose peer's chain no longer verifies. A rotating reload
-	// also counts in rotation(): a link whose handshake began before it carries a lower one.
+	// also counts in rotation(): a link whose handshake began before it carries a lower one, and a
+	// crossing dial's accept waiting on this host's own dial now moves at once, so it is answered.
 	void reload(std::shared_ptr<asio::ssl::context> tls, bool rotate = false) {
 		tls_ = std::move(tls);
 		rotations_ += rotate;
-		for (auto &[key, slot] : slots_)
+		for (auto &[key, slot] : slots_) {
+			if (rotate)
+				slot.changed.wake_all();
 			for (const auto *link : links_of(slot))
 				if (!pins_.verifies(link->connection->native_handle())) {
 					++stats_.unverified;
 					link->connection->abort();
 				}
+		}
 	}
 	// The boot and directory version this host's hellos carry from now on.
 	void boot(kronuz::consensus::Identity id, std::uint64_t directory) {
@@ -239,8 +243,10 @@ class Links {
 				++stats_.boot_refused;
 				if (link->remote.reason && options_.boot_refused)
 					options_.boot_refused(peer, link->remote.reason);
-			} else if (link->remote.refused || now.offered != link) {
-				++stats_.refused;  // the peer's dial won: its link arrives as an accept
+			} else if (link->remote.refused || find(peer, lane)) {
+				// The peer's dial won: its link arrives as an accept. Or a newcomer of another boot
+				// took the lane while this dial's hello was out (lapsed_boot): this dial gives up.
+				++stats_.refused;
 			} else {
 				now.offered = nullptr;
 				established = reserve(link);
@@ -256,6 +262,7 @@ class Links {
 		auto &now = slots_[{peer, lane}];
 		if (now.offered && now.offered->connection == connection)
 			now.offered = nullptr;
+		now.changed.wake_all();  // a crossing dial's accept waits for this answer (crossing-dials.md, D1)
 		if (!established) {
 			connection->abort();
 			forget(connection);
@@ -382,7 +389,7 @@ class Links {
 			if (!current(*link))
 				throw std::runtime_error("links: the peer was removed");
 			link->local.reason = reason;
-			link->local.refused = reason || !wins(peer, remote.lane, lapsed.get());
+			link->local.refused = reason || !wins(peer, remote.lane, lapsed.get(), *connection);
 			if (lapsed && find(peer, remote.lane) == lapsed.get()) {
 				++stats_.boot_refused;  // the held link's boot, refused now: it ends as any aborted link
 				lapsed->connection->abort();
@@ -391,14 +398,8 @@ class Links {
 				++stats_.boot_refused;
 			} else if (link->local.refused) {
 				++stats_.refused;
-			} else {
-				// This host's own dial, if any, lost to a link that counts. One that moves at once (its
-				// accept began before a rotating reload, Link::rotation) never counts, so the dial's
-				// hello stays out and the peer's answer to it decides it (rpc-lane.md, Rotation).
-				if (since_.at(connection.get()).rotation == rotations_)
-					slots_[{peer, remote.lane}].offered = nullptr;
-				if (reserve(link))  // before the reply, so nothing else takes the slot
-					reserved = link;
+			} else if (reserve(link)) {  // before the reply, so nothing else takes the slot
+				reserved = link;
 			}
 			co_await connection->write_hello(link->local, deadline.token());
 			if (reserved && !stopping_) {
@@ -533,16 +534,23 @@ class Links {
 		return {pins_.local(), lane, false, cluster_, fresh_connection_identity(), options_.rpc_min, options_.rpc_max,
 				options_.wire_min, options_.wire_max, options_.limits, options_.boot, options_.directory, 0};
 	}
+	// An accept counts here unless its handshake began before a rotating reload this Links ran:
+	// moved only when its rotation is lower, as HostTransport reads Link::rotation.
+	bool counts_here(const Since &since) const noexcept { return since.rotation >= rotations_; }
 	// The tie-break (T6) for an incoming hello from `peer`: a link of the lane that counts wins;
 	// one that closes or was superseded never does, and what its replacement reads waits for its
-	// end (host-transport.md, A lane's links); else, when this host's own dial already offered its
-	// hello, the dial of the lower node wins. `lapsed`, a held or offered link whose boot check
-	// refuses now, never wins.
-	bool wins(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed) const {
+	// end (host-transport.md, A lane's links); else, when this host's own dial's hello is still
+	// out, the lower node's dial wins when `incoming` would move at once (its accept began before
+	// a rotating reload). One that counts waited for that dial's answer, so it finds the dial out
+	// only at the deadline, and is refused (crossing-dials.md, D1 and D2). `lapsed`, a held or
+	// offered link whose boot check refuses now, never wins.
+	bool wins(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed, const Connection &incoming) const {
 		if (const auto *held = find(peer, lane))
 			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
 		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
+		if (offered && counts_here(since_.at(&incoming)))
+			return offered == lapsed;
 		return !offered || offered == lapsed || peer < pins_.local();
 	}
 	// The lane's undrained link, else this host's offered dial once its peer's hello is read, when
@@ -589,15 +597,19 @@ class Links {
 	// D3: a held Bulk link with the RPC lane, made before `incoming` began, that would refuse
 	// `peer`'s hello is waited for, within the hello's deadline, until it stops counting or ends: a
 	// rotating peer's Drain may still be on its way on it, behind what that connection queued. A
-	// crossed dial began before the link it meets was made, and is refused at once.
+	// crossed dial began before the link it meets was made, and is refused at once. D1: a lower
+	// peer's hello that counts here waits, within the same deadline, until this host's own dial
+	// has its answer (crossing-dials.md).
 	task::task<void> await_superseded(kronuz::consensus::NodeId peer, LinkLane lane, const Link *lapsed, const Connection &incoming) {
 		const auto until = loop_.now() + std::uint64_t(std::chrono::nanoseconds(options_.connection.handshake).count());
-		const auto began = since_.at(&incoming).began;
+		const auto since = since_.at(&incoming);
 		for (;;) {
 			const auto *held = find(peer, lane);
+			const auto *offered = slots_[{peer, lane}].offered.get();
 			const auto now = loop_.now();
-			if (stopping_ || !held || held == lapsed || held->lane != LinkLane::Bulk || !held->rpc || held->established > began ||
-				now >= until)
+			const bool drain = held && held != lapsed && held->lane == LinkLane::Bulk && held->rpc && held->established <= since.began;
+			const bool answer = offered && offered != lapsed && peer < pins_.local() && counts_here(since);
+			if (stopping_ || !(drain || answer) || now >= until)
 				co_return;
 			late_deadline wait(loop_, std::chrono::nanoseconds(until - now));
 			wait.join(slots_[{peer, lane}].changed);

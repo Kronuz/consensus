@@ -404,6 +404,7 @@ class Connection {
 				}
 				if (!sending_.empty()) {
 					co_await flush();
+					co_await task::yield();  // one write per loop turn: a steady outflow starves nothing
 					continue;
 				}
 				if (closing_)

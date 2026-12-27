@@ -1242,6 +1242,8 @@ asio::awaitable<void> fetch_failures(asio::io_context &io, const Certificates &c
 		std::fprintf(stderr, "  retried fetch: error %d %s, %zu of %zu bytes, after %lld ms\n", retried->error.value(),
 					retried->error.message().c_str(), retried->bytes ? retried->bytes->size() : 0, size,
 					ms(retried->answered - retried->asked));
+	std::printf("  retried fetch: %zu bytes in %lld ms\n", retried->bytes ? retried->bytes->size() : 0,
+				ms(retried->answered - retried->asked));
 	CHECK(!retried->error && retried->bytes == (*files[1])["history/table"]);
 	CHECK(cluster.peers[0]->stats().admitted == admitted && cluster.connections(0) == 4); // the same lanes
 	CHECK(co_await cluster.commit("after the hang", {0, 1, 2}, 5s));
@@ -1263,6 +1265,16 @@ asio::awaitable<void> fetch_failures(asio::io_context &io, const Certificates &c
 	CHECK(!reopened->error && reopened->bytes == (*files[1])["history/table"]);
 	CHECK(co_await cluster.commit("with two again", {0, 1, 2}, 5s));
 	CHECK(co_await cluster.stop_all(2s));
+}
+
+// F3 again with the process stopped for 1.1 s as the retry's reply starts, as the macOS x86_64
+// CI VM does: the retry's 1 s deadline fires 100 ms late and the reply is still read.
+asio::awaitable<void> fetch_retry_stop(asio::io_context &io, const Certificates &certificates) {
+	struct Lag {
+		Lag() { ::setenv("PEERS_RETRY_LAG_MS", "1100", 1); }
+		~Lag() { ::unsetenv("PEERS_RETRY_LAG_MS"); }
+	} lag;
+	co_await fetch_failures(io, certificates);
 }
 
 // F4: voter two hangs for good, and voter one allows one fetch per peer.
@@ -1656,7 +1668,8 @@ int main(int argc, char **argv) {
 		{"refused-first", refused_first},     {"slow-resolver", slow_resolver},
 		{"lookup-spacing", lookup_spacing},   {"membership", membership},
 		{"fetch-exact", fetch_exact},         {"fetch-alongside-consensus", fetch_alongside_consensus},
-		{"fetch-failures", fetch_failures},   {"fetch-hung-peer", fetch_hung_peer},
+		{"fetch-failures", fetch_failures},   {"fetch-retry-stop", fetch_retry_stop},
+		{"fetch-hung-peer", fetch_hung_peer},
 		{"late-append", late_append},         {"taken-ports", taken_ports},
 		{"refused-hellos", refused_hellos},   {"refused-dials", refused_dials},
 	};

@@ -2,7 +2,8 @@
 // host's pins (A2), frames, the keepalive and the dead-peer deadline, graceful close (A4), the
 // fd kept until run() returns, a slow but steady reader and a busy one (security review S1, N2),
 // a peer that never reads, loops handshaking at once with the context Links took, writes to a
-// closed peer that raise no SIGPIPE, and a stale error on the loop's OpenSSL queue that ends nothing.
+// closed peer that raise no SIGPIPE, a stale error on the loop's OpenSSL queue that ends
+// nothing, and a writer that gives its loop a turn after each write.
 //   consensus_transport_connection_test <fixture dir> [case]
 #include "consensus/transport/connection.h"
 #include "consensus/transport/links.h"
@@ -306,6 +307,45 @@ void frames() {
 	loop.call([&] { p.dialer->close(); });
 	assert(loop.until([&] { return ends.dialer && ends.acceptor; }));
 	std::printf("frames: 1 B, 100 KB and 4 MiB in order, one reply\n");
+}
+
+// A writer whose peer keeps up shares its loop: each write is one loop turn, as each read is,
+// so another coroutine on the loop runs between any two feeds (control: one turn for every feed
+// the socket takes at once, hundreds of KiB on Linux loopback).
+void writer_yields() {
+	Loop loop;
+	auto one = pins_of(1, "one"), two = pins_of(2, "two");
+	Pair p(loop, context("one"), context("two"));
+	p.establish(one, two);
+	constexpr int feeds = 256;
+	int fed = 0, since = 0, most = 0;
+	std::uint64_t turns = 0;
+	bool stop = false, stopped = false;
+	p.dialer->on_drained = [&] {
+		if (fed == feeds)
+			return;
+		++fed;
+		most = std::max(most, ++since);
+		p.dialer->send(std::string(16 * 1024, 'w'));
+	};
+	auto ticker = [&]() -> task::task<void> {
+		for (; !stop; co_await task::yield()) {
+			++turns;
+			since = 0;
+		}
+	};
+	Ends ends;
+	run_both(p, ends);
+	task::spawn(loop.ref(), ticker(), [&](std::exception_ptr e) {
+		assert(!e);
+		stopped = true;
+	});
+	assert(loop.until([&] { return ends.to_acceptor.size() == std::size_t(feeds); }));
+	stop = true;
+	loop.call([&] { p.dialer->close(); });
+	assert(loop.until([&] { return ends.dialer && ends.acceptor && stopped; }));
+	std::printf("writer_yields: %d feeds of 16 KiB in %llu turns, at most %d between two turns\n", feeds, (unsigned long long)turns, most);
+	assert(most <= 2);
 }
 
 // An idle connection sends a keepalive each interval, once per connection, and stays open.
@@ -1275,7 +1315,8 @@ constexpr Case cases[] = {{"authenticate", authenticate}, {"wrong_node", wrong_n
 						  {"abort_truncates", abort_truncates}, {"peer_gone", peer_gone}, {"fd_reuse_reader", fd_reuse_reader},
 						  {"fd_reuse_writer", fd_reuse_writer}, {"slow_reader", slow_reader},
 						  {"busy_reader", busy_reader}, {"coarse_writer", coarse_writer}, {"nonreader", nonreader},
-						  {"shared_context", shared_context}, {"short_later_major", short_later_major}};
+						  {"shared_context", shared_context}, {"short_later_major", short_later_major},
+						  {"writer_yields", writer_yields}};
 } // namespace
 
 int main(int argc, char **argv) {

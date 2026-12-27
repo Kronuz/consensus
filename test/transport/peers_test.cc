@@ -6,9 +6,6 @@
 // (docs/mechanisms/peer-dns.md). The fetch lane: exact bytes, not-found and errors between
 // voters, fetches alongside consensus through small budgets, and a peer freezing or closing
 // mid-fetch (docs/mechanisms/peer-fetch.md). Peers is also instantiated over a minimal host.
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <tuple>
 #include "consensus/transport/peers.h"
 #include "consensus/transport/profile.h"
 #include "../support/ports.h"
@@ -1583,19 +1580,6 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		std::string reply = hello_bytes(Lane::Control);
 		reply.replace(0, 8, "DTHL0002");
 		bool serving = true;
-		std::string phase = "start";
-		auto phase_at = Clock::now();
-		unsigned served = 0;
-		std::vector<std::tuple<Clock::time_point, unsigned, std::string>> events;
-		Tcp::socket *current = nullptr;
-		auto enter = [&](std::string name) {
-			const auto now = Clock::now();
-			events.emplace_back(now, served, name);
-			if (phase != "accept" && now - phase_at > 300ms)
-				std::fprintf(stderr, "DIAG phase %s took %lld ms (conn %u)\n", phase.c_str(), ms(now - phase_at), served);
-			phase = name;
-			phase_at = now;
-		};
 		auto serve = [&]() -> asio::awaitable<void> {
 			struct Done {
 				bool &flag;
@@ -1603,24 +1587,14 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 			} done{serving};
 			for (;;) {
 				asio::error_code error;
-				enter("construct");
 				Raw raw(io, certificates, 1);
-				current = &raw.stream.next_layer();
-				enter("accept");
 				co_await acceptor.async_accept(raw.stream.next_layer(), asio::redirect_error(asio::use_awaitable, error));
-				++served;
-				if (error) {
-					enter("accept-failed");
+				if (error)
 					co_return;
-				}
-				enter("handshake");
 				co_await raw.stream.async_handshake(Tls::server, asio::redirect_error(asio::use_awaitable, error));
 				std::array<char, hello_size> hello{};
-				enter("read " + error.message());
 				co_await asio::async_read(raw.stream, asio::buffer(hello), asio::redirect_error(asio::use_awaitable, error));
-				enter("write " + error.message());
 				co_await asio::async_write(raw.stream, asio::buffer(reply), asio::redirect_error(asio::use_awaitable, error));
-				enter(error ? "write-error " + error.message() : std::string("write-done"));
 			}
 		};
 		asio::co_spawn(io, serve(), asio::detached);
@@ -1652,37 +1626,7 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		CHECK(peers->stats().version_refused + peers->stats().rejected == reasons.all.size());
 		asio::error_code ignored;
 		acceptor.close(ignored);
-		const auto stopped_at = Clock::now();
 		peers->stop();
-		if (!co_await eventually(io, [&] { return !serving; })) {
-			for (const auto &[at, n, what] : events)
-				if (n + 2 >= served)
-					std::fprintf(stderr, "DIAG event %+lld ms conn %u %s\n", ms(at - stopped_at), n, what.c_str());
-			if (current) {
-				int soerr = -1, outq = -1, inq = -1;
-				socklen_t len = sizeof soerr;
-				::getsockopt(current->native_handle(), SOL_SOCKET, SO_ERROR, &soerr, &len);
-				::ioctl(current->native_handle(), TIOCOUTQ, &outq);
-				::ioctl(current->native_handle(), FIONREAD, &inq);
-				std::fprintf(stderr, "DIAG socket fd %d open %d so_error %d outq %d inq %d\n", current->native_handle(),
-							 int(current->is_open()), soerr, outq, inq);
-				asio::error_code e1;
-				current->cancel(e1);
-				const bool after_cancel = co_await eventually(io, [&] { return !serving; }, 300ms);
-				std::fprintf(stderr, "DIAG cancel(%s): serving ended %d\n", e1.message().c_str(), int(after_cancel));
-				if (!after_cancel) {
-					current->close(e1);
-					const bool after_close = co_await eventually(io, [&] { return !serving; }, 300ms);
-					std::fprintf(stderr, "DIAG close(%s): serving ended %d\n", e1.message().c_str(), int(after_close));
-				}
-				std::system(("ss -tanoi '( sport = :" + std::to_string(answer) + " or dport = :" + std::to_string(answer) + " )' >&2").c_str());
-			}
-			const auto occupancy = peers->occupancy();
-			std::fprintf(stderr,
-						 "DIAG stuck %lld ms after stop: serve phase %s for %lld ms (conn %u); peers drained %d, connections %zu, handshakes %zu; accepted %llu reconnects %llu\n",
-						 ms(Clock::now() - stopped_at), phase.c_str(), ms(Clock::now() - phase_at), served, int(peers->drained()),
-						 occupancy.connections, occupancy.handshakes, 0ull, (unsigned long long)peers->stats().reconnects);
-		}
 		CHECK(co_await eventually(io, [&] { return !serving; }));
 	}
 }

@@ -16,6 +16,33 @@
 // before any frame. Nodes are routed and removed while it runs, and an accept whose first byte is
 // the join magic goes to the join service (docs/mechanisms/admission.md).
 // Everything runs on the loop.
+// DIAG (hunt-rotate-stream-both, removed before landing): a link lifecycle trace under DIAG_LINKS.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+inline bool diag_on() {
+	static const bool on = std::getenv("DIAG_LINKS") != nullptr;
+	return on;
+}
+inline double diag_ms() {
+	static const auto t0 = std::chrono::steady_clock::now();
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+inline unsigned diag_id(const std::array<char, 16> &i) {
+	unsigned v;
+	std::memcpy(&v, i.data(), 4);
+	return v;
+}
+#define DIAG(node, ...)                                                                                          \
+	do {                                                                                                         \
+		if (diag_on()) {                                                                                         \
+			char diag_b_[600];                                                                                   \
+			std::snprintf(diag_b_, sizeof diag_b_, __VA_ARGS__);                                                 \
+			std::fprintf(stderr, "diag %9.3f n%llu %s\n", diag_ms(), (unsigned long long)(node), diag_b_);       \
+		}                                                                                                        \
+	} while (0)
+#define DIAG_LID(link) diag_id((link).dialed ? (link).local.connection : (link).remote.connection)
 namespace kronuz::consensus::transport {
 struct LinkOptions {
 	ConnectionOptions connection;
@@ -195,6 +222,7 @@ class Links {
 		Task running(*this);
 		slot.dialing = true;
 		const Since since{pins_.epoch(), rotations_};  // before the handshake authenticates against the pins
+		DIAG(pins_.local(), "connect start lane%d rot%llu", int(lane), (unsigned long long)rotations_);
 		std::shared_ptr<Connection> connection;
 		try {
 			auto socket = co_await race(peer);
@@ -209,6 +237,8 @@ class Links {
 			connection = nullptr;
 		}
 		slots_[{peer, lane}].dialing = false;
+		DIAG(pins_.local(), "connect done lane%d %s find=%d offered=%d", int(lane), connection ? "ok" : "failed", find(peer, lane) != nullptr,
+			 slots_[{peer, lane}].offered != nullptr);
 		if (stopping_)
 			forget(connection);
 		co_return stopping_ ? nullptr : connection;
@@ -219,6 +249,7 @@ class Links {
 		auto &slot = slots_[{peer, lane}];
 		if (stopping_ || find(peer, lane) || slot.offered) {
 			++stats_.abandoned;  // an incoming connection won while this one handshook
+			DIAG(pins_.local(), "offer abandoned lane%d find=%d offered=%d", int(lane), find(peer, lane) != nullptr, slot.offered != nullptr);
 			connection->abort();
 			forget(connection);
 			co_return false;
@@ -235,6 +266,8 @@ class Links {
 			if (!link->remote.refused && options_.check_boot)
 				reason = co_await options_.check_boot(link->remote, loop_);  // the acceptor's boot, as every end checks its peer's
 			auto &now = slots_[{peer, lane}];
+			DIAG(pins_.local(), "offer read id%08x lane%d remote.refused=%d offered_is_link=%d find=%d reason=%u", diag_id(link->local.connection),
+				 int(lane), link->remote.refused, now.offered == link, find(peer, lane) != nullptr, reason);
 			if (link->remote.reason || reason) {
 				++stats_.boot_refused;
 				if (link->remote.reason && options_.boot_refused)
@@ -244,6 +277,8 @@ class Links {
 			} else {
 				now.offered = nullptr;
 				established = reserve(link);
+				DIAG(pins_.local(), "offer reserve id%08x lane%d established=%d rot%llu", diag_id(link->local.connection), int(lane), established,
+					 (unsigned long long)link->rotation);
 				if (established)
 					start(std::move(link));
 			}
@@ -375,6 +410,8 @@ class Links {
 			std::shared_ptr<Link> lapsed;
 			if (!reason && (lapsed = co_await lapsed_boot(peer, remote)))
 				reason = co_await options_.check_boot(remote, loop_);  // again: the last call names the boot that links
+			const double diag_t0 = diag_ms();
+			const bool diag_held = find(peer, remote.lane) != nullptr;
 			if (!reason)
 				co_await await_superseded(peer, remote.lane, lapsed.get(), *connection);
 			if (stopping_)
@@ -383,6 +420,10 @@ class Links {
 				throw std::runtime_error("links: the peer was removed");
 			link->local.reason = reason;
 			link->local.refused = reason || !wins(peer, remote.lane, lapsed.get());
+			DIAG(pins_.local(), "adopt id%08x lane%d held=%d waited %.1f ms find=%d offered=%d refused=%d reason=%u rot%llu began_rot%llu",
+				 diag_id(remote.connection), int(remote.lane), diag_held, diag_ms() - diag_t0, find(peer, remote.lane) != nullptr,
+				 slots_[{peer, remote.lane}].offered != nullptr, link->local.refused, reason, (unsigned long long)rotations_,
+				 (unsigned long long)since_.at(connection.get()).rotation);
 			if (lapsed && find(peer, remote.lane) == lapsed.get()) {
 				++stats_.boot_refused;  // the held link's boot, refused now: it ends as any aborted link
 				lapsed->connection->abort();
@@ -397,6 +438,7 @@ class Links {
 					reserved = link;
 			}
 			co_await connection->write_hello(link->local, deadline.token());
+			DIAG(pins_.local(), "adopt wrote id%08x reserved=%d", diag_id(remote.connection), reserved != nullptr);
 			if (reserved && !stopping_) {
 				start(reserved);
 				established = true;
@@ -405,7 +447,10 @@ class Links {
 			++stats_.version_refused;
 		} catch (const kronuz::journal::Unsupported &) {
 			++stats_.version_refused;
+		} catch (const std::exception &e) {
+			DIAG(pins_.local(), "adopt threw id%08x: %s", diag_id(remote.connection), e.what());
 		} catch (...) {
+			DIAG(pins_.local(), "adopt threw id%08x", diag_id(remote.connection));
 		}
 		if (!established) {
 			if (reserved)
@@ -439,6 +484,7 @@ class Links {
 		const auto it = slots_.find({link.peer, link.lane});
 		if (it == slots_.end() || it->second.link.get() != &link)
 			return;
+		DIAG(pins_.local(), "supersede id%08x lane%d", DIAG_LID(link), int(link.lane));
 		it->second.superseded.push_back(std::move(it->second.link));
 		it->second.changed.wake_all();
 	}
@@ -614,6 +660,8 @@ class Links {
 			if (on_frame)
 				on_frame(*link, frame);
 		});
+		DIAG(pins_.local(), "run ended id%08x lane%d dialed=%d end=%d stuck=%d", DIAG_LID(*link), int(link->lane), link->dialed,
+			 int(link->connection->end()), link->connection->stuck());
 		release(*link);
 		forget(link->connection);
 		if (on_ended)

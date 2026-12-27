@@ -442,6 +442,10 @@ void stream(const char *c, int rotating, bool paced = false) {
 	check(c, until([&] { return after->done.load(); }, 10s) && answered(*after, 4096), "a call after it is answered ok on the next link");
 	const auto l1 = p.bulk_links(one, 2), l2 = p.bulk_links(two, 1);
 	std::printf("%s: Bulk links host 1 %llu, host 2 %llu\n", c, (unsigned long long)l1, (unsigned long long)l2);
+	std::printf("%s: DIAG failed %llu %llu dead %llu %llu stuck %llu %llu\n", c, (unsigned long long)one.total(&HostTransportStats::failed),
+				(unsigned long long)two.total(&HostTransportStats::failed), (unsigned long long)one.total(&HostTransportStats::dead),
+				(unsigned long long)two.total(&HostTransportStats::dead), (unsigned long long)one.total(&HostTransportStats::stuck),
+				(unsigned long long)two.total(&HostTransportStats::stuck));
 	// Both rotating: a replacement made before the later end's rotation moves too, once.
 	const std::uint64_t most = rotating == 3 ? 3 : 2;
 	check(c, l1 == l2 && l1 >= 2 && l1 <= most, "the old link closed and each end established the next");

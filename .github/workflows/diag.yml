@@ -1,0 +1,28 @@
+# DIAG (hunt-rotate-stream-both, removed before landing): rotate_test stream-both on Linux under
+# ASan+UBSan and TSan, many runs, alone and beside CPU burners, with the link lifecycle trace.
+name: diag
+on:
+  push:
+    branches: ['quest/detent/hunt-rotate-stream-both']
+jobs:
+  both:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: asan-ubsan, type: Debug, flags: "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS", link: "-fsanitize=address,undefined"}
+          - {name: tsan, type: RelWithDebInfo, flags: "-O1 -g -fsanitize=thread -fno-omit-frame-pointer", link: "-fsanitize=thread"}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - name: Build
+        env: { CC: clang, CXX: clang++ }
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.type }} "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}" "-DCMAKE_EXE_LINKER_FLAGS=${{ matrix.link }}"
+          cmake --build build --parallel 4 --target consensus_transport_rotate_test
+          ctest --test-dir build -R '^consensus_tls_certificates$' --output-on-failure
+      - name: stream-both
+        run: bash test/transport/diag_both.sh build

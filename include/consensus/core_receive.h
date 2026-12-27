@@ -173,11 +173,12 @@ inline void Core::receive_append(NodeId source, AppendRequest request, StorageBa
 	// committed; a later leader may report less, and the bound follows it down.
 	witness_bound_ = std::min({request.data_matched, verified, request.commit});
 	hard_.commit_index = std::max(hard_.commit_index, std::min(request.commit, verified));
-	// Quiescence: the leader's commit covers this whole log, so its next frame may be long off;
-	// never under a leader whose removal is in force or pending, which steps down unheard.
-	const auto& committed = committed_membership();
-	resting_ = timing_.quiesce && request.commit >= verified && verified == last_index() && committed == membership() &&
-		votes_in(committed, source) && committed.leaving != source && !reinstall_ && forwarded_.empty();
+	// Quiescence: the leader's commit covers this whole log, so its next frame may be long off.
+	// That commit puts the log's membership in force, persisted with this frame or not; never
+	// under a leader whose removal is in force or pending, which steps down unheard.
+	const auto& in_force = membership();
+	resting_ = timing_.quiesce && request.commit >= verified && verified == last_index() &&
+		votes_in(in_force, source) && in_force.leaving != source && !reinstall_ && forwarded_.empty();
 	respond(source, request, AppendResponse{hard_.term, request.rpc, true, verified, verified + 1, request.read_probe}, batch, output, now);
 }
 

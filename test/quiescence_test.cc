@@ -17,6 +17,8 @@
 //             leader while it is still awake for the other's answer to its round.
 //   s7        a stale frame from the leader (b's append, delivered again once b committed) ends
 //             a follower's rest, and the follower's answer to it is lost.
+//   cc        a membership change commits at three voters and a learner: every replica rests on
+//             the commit's frame, before it persists the commit (quiescence.md, Rest).
 // usage: quiescence_test [case]
 #include "consensus/core.h"
 
@@ -38,8 +40,10 @@ void expect(bool value, const std::string& what) {
 	if (!value) { std::printf("FAIL %s\n", what.c_str()); ++failures; }
 }
 
+// Nodes 1 to 3 are the fixed voters; any other joins with none, a learner once added.
 FixedConfiguration config(NodeId local) {
-	FixedConfiguration c; c.cluster[0] = 'Q'; c.configuration[0] = 'G'; c.local = local; c.voters = {1, 2, 3};
+	FixedConfiguration c; c.cluster[0] = 'Q'; c.configuration[0] = 'G'; c.local = local;
+	if (local <= 3) { c.voters = {1, 2, 3}; }
 	return c;
 }
 
@@ -58,12 +62,14 @@ struct Group {
 	std::size_t to_rest = 0;  // messages from rest()'s write until the group rests
 	Group() {
 		timing.quiesce = true;
-		for (NodeId id = 1; id <= 3; ++id) {
-			auto& r = replicas[id];
-			r.core = std::make_unique<Core>(config(id), RecoveredState{config(id), HardState{}, 0, 0, {}, 0, std::nullopt}, Limits{}, timing);
-			act(id, r.core->step(Tick{now, delay(id)}));
-			act(id, r.core->step(Start{}));
-		}
+		for (NodeId id = 1; id <= 3; ++id) { add(id); }
+	}
+	void add(NodeId id) {
+		auto& r = replicas[id];
+		const auto joins = config(id).voters.empty() ? std::optional<Membership>(Membership{}) : std::nullopt;
+		r.core = std::make_unique<Core>(config(id), RecoveredState{config(id), HardState{}, 0, 0, {}, 0, joins}, Limits{}, timing);
+		act(id, r.core->step(Tick{now, delay(id)}));
+		act(id, r.core->step(Start{}));
 	}
 	Core& core(NodeId id) { return *replicas.at(id).core; }
 	std::uint64_t delay(NodeId id) const { return timing.election_min + 150 * id; }
@@ -247,6 +253,37 @@ void s7() {
 	g.quiet("s7", term, 0);
 }
 
+
+// cc: three voters at rest add learner 4, then change the group's limits with it in place. Each
+// change's last frame commits a Configuration entry that no replica has persisted yet: every
+// replica rests on it with no timer armed, and no term moves in twice the election timeout.
+void cc() {
+	Group g; const NodeId l = g.rest(); const Term term = g.core(l).term();
+	g.add(4);
+	Membership learner = g.core(l).membership();
+	learner.members.push_back({4, 4, MemberRole::Learner}); learner.next_incarnation = std::max<NodeId>(learner.next_incarnation, 5);
+	Membership limits = learner; limits.limits = Limits{};
+	for (const auto& [name, next] : {std::pair{std::string("cc learner"), learner}, std::pair{std::string("cc limits"), limits}}) {
+		const auto before = g.core(l).last_index();
+		g.act(l, g.core(l).step(ChangeMembership{++g.request, next})); g.settle();
+		for (int n = 0; n < 20 && !g.all_rest(); ++n) { g.tick(g.timing.heartbeat); }
+		expect(g.core(l).membership() == next && g.core(l).last_index() == before + 1, name + ": the leader places the change");
+		for (auto& [id, r] : g.replicas) {
+			const auto& c = *r.core; const std::string who = name + ": replica " + std::to_string(id);
+			expect(c.membership() == next && c.committed() == c.last_index() && c.last_index() == before + 1, who + " holds the change, committed");
+			expect(c.resting(), who + " rests");
+			expect(c.next_deadline() == std::numeric_limits<std::uint64_t>::max(), who + " arms no timer");
+		}
+		for (auto& [id, r] : g.replicas) { r.sends = 0; }
+		for (const auto until = g.now + 2 * g.timing.election_max; g.now < until;) { g.tick(97); }
+		std::size_t sends = 0; bool moved = false;
+		for (auto& [id, r] : g.replicas) { sends += r.sends; moved |= r.core->term() != term; }
+		expect(!moved, name + ": no term moves in twice the election timeout");
+		expect(g.all_rest() && sends == 0, name + ": " + std::to_string(sends) + " messages in twice the election timeout at rest, none expected");
+		std::printf("%s: every replica rests; %zu messages in twice the election timeout\n", name.c_str(), sends);
+	}
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -261,6 +298,7 @@ int main(int argc, char** argv) {
 	run("s5", [] { s4(true); });
 	run("s6", s6);
 	run("s7", s7);
+	run("cc", cc);
 	std::printf("quiescence: %s\n", failures ? "FAILED" : "ok");
 	return failures ? 1 : 0;
 }

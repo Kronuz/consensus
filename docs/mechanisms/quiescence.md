@@ -21,9 +21,12 @@ each group's heartbeats and election timers.
   the leader votes in it, and no read or transfer is in progress; a witness never rests as leader.
   A rested leader has no heartbeat and no CheckQuorum.
 - **A follower rests** on an append from its leader whose commit index covers the follower's
-  whole log, under a committed membership in which that leader votes and is not leaving (a
-  removed leader steps down without a frame), with no read forwarded and no install requested:
-  its leader's next frame may be long off, so it stops its election timer. While at rest it holds
+  whole log, under the membership that commit puts in force, in which that leader votes and is
+  not leaving (a removed leader steps down without a frame), with no read forwarded and no
+  install requested: its leader's next frame may be long off, so it stops its election timer.
+  The rest is decided on the frame, before the follower persists its commit: the frame that
+  commits a Configuration entry rests it under that entry's membership, since a leader that
+  rests sends no frame after it (`quiescence_test cc`). While at rest it holds
   its leader current: it refuses pre-votes and votes as within `election_min` of a heartbeat,
   except from that leader itself, whose campaign shows it no longer leads.
 - **A rest ends** for a leader on any frame, a request (`Propose`, `Read`, `ChangeMembership`,

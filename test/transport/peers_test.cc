@@ -22,7 +22,6 @@
 #include <journal/journal.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
-#include <set>
 #include <thread>
 #include <unistd.h>
 
@@ -1581,7 +1580,7 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		std::string reply = hello_bytes(Lane::Control);
 		reply.replace(0, 8, "DTHL0002");
 		bool serving = true;
-		std::set<std::uint16_t> taken;  // the client ports serve accepted
+		std::vector<std::pair<std::uint16_t, std::string>> calls;  // serve's calls, each with its client's port
 		auto serve = [&]() -> asio::awaitable<void> {
 			struct Done {
 				bool &flag;
@@ -1593,15 +1592,18 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 				co_await acceptor.async_accept(raw.stream.next_layer(), asio::redirect_error(asio::use_awaitable, error));
 				if (error)
 					co_return;
-				taken.insert(raw.stream.next_layer().remote_endpoint(error).port());
+				const auto client = raw.stream.next_layer().remote_endpoint(error).port();
 				// A stream whose client left takes no further call: a read after its EOF never completes.
+				calls.emplace_back(client, "handshake");
 				co_await raw.stream.async_handshake(Tls::server, asio::redirect_error(asio::use_awaitable, error));
 				if (error)
 					continue;
 				std::array<char, hello_size> hello{};
+				calls.emplace_back(client, "read");
 				co_await asio::async_read(raw.stream, asio::buffer(hello), asio::redirect_error(asio::use_awaitable, error));
 				if (error)
 					continue;
+				calls.emplace_back(client, "write");
 				co_await asio::async_write(raw.stream, asio::buffer(reply), asio::redirect_error(asio::use_awaitable, error));
 			}
 		};
@@ -1639,10 +1641,11 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		co_await gone.async_connect(Tcp::endpoint(loopback, answer), asio::use_awaitable);
 		const auto port = gone.local_endpoint().port();
 		gone.close();
-		CHECK(co_await eventually(io, [&] { return taken.contains(port); }));
+		CHECK(co_await eventually(io, [&] { return !calls.empty() && calls.back().first == port; }));
 		asio::error_code ignored;
 		acceptor.close(ignored);
 		CHECK(co_await eventually(io, [&] { return !serving; }));
+		CHECK(calls.back() == std::make_pair(port, std::string("handshake")));  // and no call after it
 	}
 }
 

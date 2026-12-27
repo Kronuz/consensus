@@ -2,7 +2,8 @@
 // to one connection before any frame (T6), a draining link that does not count, a name's lookup
 // through the late deadline, two hosts on two loops (run under TSan), a given-up dial released,
 // and a flood of idle connections that cannot lock a real dialer out (security review S2, N1),
-// nor, from an address no route names, evict a peer's handshake (round 2, N9).
+// nor, from an address no route names, evict a peer's handshake (round 2, N9); crossed dials at a
+// rotation settle to the same link at both ends.
 //   consensus_transport_links_test <fixture dir> [case]
 #include "consensus/transport/links.h"
 #include <asio/io_context.hpp>
@@ -739,6 +740,55 @@ void version_floor() {
 				rpc_floor + 1, wire_version + 1, wire_min, rpc_min, wire_max);
 	assert(wire_min && rpc_min && wire_max && !one.links);  // every other case opens at the defaults
 }
+// Crossed dials at a rotation (rpc-lane.md, Rotation): node 2's dial offers its hello, node 1's
+// crosses it and links at node 2 first, and node 1 answers node 2's hello last, once its own link
+// settled. A link that moves at once at node 2 (its accept began before node 2's rotating reload)
+// counts for nothing there, so node 2's dial stays out and links at both ends, and no link fails.
+// One that counts at node 2 wins the tie-break there, and node 1 refuses node 2's dial.
+void crossed_rotation() {
+	for (const bool moved : {true, false}) {
+		Loop loop;
+		BootCheck check1, check2;
+		check1.hold = 'b';  // node 1's first check of node 2's boot: its accept of node 2's dial
+		Host one(1, loop), two(2, loop);
+		one.open(to(two), check1.options('a'));
+		two.open(to(one), check2.options('b'));
+		std::size_t failed = 0;
+		one.links->on_ended = [&](const Link &l) { failed += l.connection->end() == ConnectionEnd::failed; };
+		two.links->on_established = [&](const Link &l) {
+			if (l.rotation < two.links->rotation())
+				l.connection->close();  // as HostTransport moves it: it stops counting at once
+		};
+		Result<std::shared_ptr<Connection>> c1, c2;
+		c1.spawn(loop, one.links->connect(2, LinkLane::Bulk));
+		assert(loop.until([&] { return c1.value.has_value(); }) && *c1.value);
+		if (moved)
+			loop.call([&] { two.links->reload(context("two"), true); });
+		c2.spawn(loop, two.links->connect(1, LinkLane::Bulk));
+		assert(loop.until([&] { return c2.value.has_value(); }) && *c2.value);
+		Result<bool> o1, o2;
+		o2.spawn(loop, two.links->offer(1, LinkLane::Bulk, *c2.value));
+		assert(loop.until([&] { return check1.holding; }));
+		o1.spawn(loop, one.links->offer(2, LinkLane::Bulk, *c1.value));
+		assert(loop.until([&] { return o1.value.has_value(); }));
+		if (moved)  // node 2 closed node 1's link: node 1 holds none that counts
+			assert(loop.until([&] { return !one.links->find(2, LinkLane::Bulk); }));
+		check1.released = true;
+		assert(loop.until([&] { return o2.value.has_value(); }));
+		loop.until([&] { return failed || (one.links->find(2, LinkLane::Bulk) && two.links->find(1, LinkLane::Bulk)); }, 1s);
+		const auto &s1 = one.links->stats(), &s2 = two.links->stats();
+		std::printf("crossed_rotation: %s: node 1's dial %s, node 2's %s; established %llu and %llu, refused %llu and %llu, "
+					"node 1's links failed %zu\n",
+					moved ? "moved at node 2" : "counts at node 2", *o1.value ? "linked" : "lost", *o2.value ? "linked" : "lost",
+					(unsigned long long)s1.established, (unsigned long long)s2.established, (unsigned long long)s1.refused,
+					(unsigned long long)s2.refused, failed);
+		assert(*o1.value && *o2.value == moved && failed == 0);
+		assert(s1.established == (moved ? 2 : 1) && s2.established == s1.established);
+		same_link(one, two, LinkLane::Bulk, moved ? 2 : 1);
+		one.stop();
+		two.stop();
+	}
+}
 struct Case {
 	const char *name;
 	void (*run)();
@@ -748,7 +798,8 @@ constexpr Case cases[] = {{"dial", dial},	  {"simultaneous", simultaneous},	  {"
 						  {"flood", flood}, {"churn", churn},
 						  {"resolver_outlives", resolver_outlives}, {"boot_lapsed", boot_lapsed},
 						  {"boot_kept", boot_kept}, {"boot_crossed", boot_crossed},
-						  {"boot_both_refused", boot_both_refused}, {"version_floor", version_floor}};
+						  {"boot_both_refused", boot_both_refused}, {"version_floor", version_floor},
+						  {"crossed_rotation", crossed_rotation}};
 } // namespace
 
 int main(int argc, char **argv) {

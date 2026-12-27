@@ -919,6 +919,58 @@ void replaced_crossing() {
 	k.expect("replaced_crossing", o1, o2, false, true, {1, 1, 1, 1}, 0);
 	assert(!answered);
 }
+// Row 7 on a node of two loops (R1): node 2's `Links` A serves and hands Bulk to its owner B, as
+// HostTransport runs one per loop, and a rotating reload reaches A (and, in the control row, B) before
+// node 1's dial is answered. B lacks A's rotation in the skew row, so node 1's dial counts at
+// B as at A: B answers it only once its own dial has its answer, and no end aborts a link.
+void crossed_split_links() {
+	for (const bool skew : {false, true}) {
+		Crossing k;
+		k.check1.hold = 'b';
+		auto b = std::make_unique<Links>(k.loop.io.get_executor(), k.loop.ref(), context("two"), k.two.links->pins(), cluster(),
+										 to(k.one), k.check2.options('b'));
+		k.two.links->owner = [&](NodeId, LinkLane lane) { return lane == LinkLane::Bulk ? b.get() : k.two.links.get(); };
+		std::size_t failed2 = 0;
+		b->on_ended = [&](const Link &l) { failed2 += l.connection->end() == ConnectionEnd::failed; };
+		b->on_established = [&](const Link &l) {
+			if (l.rotation < b->rotation())
+				l.connection->close();
+		};
+		const auto c1 = k.connect(k.one, 2);
+		k.loop.call([&] { k.one.links->reload(context("one"), true); });  // node 1's dial moves at once at node 1
+		k.loop.call([&] {
+			k.two.links->reload(context("two"), true);
+			if (!skew)
+				b->reload(context("two"), true);
+		});
+		Result<std::shared_ptr<Connection>> c2;
+		c2.spawn(k.loop, b->connect(1, LinkLane::Bulk));
+		assert(k.loop.until([&] { return c2.value.has_value(); }) && *c2.value);
+		Result<bool> o1, o2;
+		o2.spawn(k.loop, b->offer(1, LinkLane::Bulk, *c2.value));
+		assert(k.loop.until([&] { return k.check1.holding; }));
+		o1.spawn(k.loop, k.one.links->offer(2, LinkLane::Bulk, c1));
+		const bool answered = k.loop.until([&] { return o1.value.has_value(); }, 300ms);
+		assert(k.loop.until([&] { return !k.one.links->find(2, LinkLane::Bulk); }));
+		k.check1.released = true;
+		assert(k.loop.until([&] { return o1.value && o2.value; }));
+		k.loop.until([] { return false; }, 300ms);
+		const auto &s1 = k.one.links->stats(), &s2 = b->stats();
+		std::printf("crossed_split_links: rotation at %s: node 1's dial %s, node 2's %s; established %llu and %llu, refused %llu "
+					"and %llu, failed %zu and %zu\n",
+					skew ? "A only" : "A and B", *o1.value ? "linked" : "lost", *o2.value ? "linked" : "lost",
+					(unsigned long long)s1.established, (unsigned long long)s2.established, (unsigned long long)s1.refused,
+					(unsigned long long)s2.refused, k.failed1, failed2);
+		assert(k.failed1 == 0 && failed2 == 0);  // no end aborted a link the other started
+		assert(*o1.value && !*o2.value);
+		assert(s1.established == 1 && s2.established == 1 && s1.refused == 1 && s2.refused == 1);
+		assert(!k.one.links->find(2, LinkLane::Bulk) && !b->find(1, LinkLane::Bulk));
+		assert(!answered);  // node 2 answered node 1's dial only after its own dial's answer
+		k.loop.call([&] { b->stop(); });
+		assert(k.loop.until([&] { return b->drained(); }));
+		k.loop.call([&] { k.two.links->owner = nullptr; });
+	}
+}
 struct Case {
 	const char *name;
 	void (*run)();
@@ -931,7 +983,8 @@ constexpr Case cases[] = {{"dial", dial},	  {"simultaneous", simultaneous},	  {"
 						  {"boot_both_refused", boot_both_refused}, {"version_floor", version_floor},
 						  {"crossed_rotation", crossed_rotation},
 						  {"crossed_after_adopt", crossed_after_adopt}, {"crossed_lower_moved", crossed_lower_moved},
-						  {"crossed_lost_dial", crossed_lost_dial}, {"replaced_crossing", replaced_crossing}};
+						  {"crossed_lost_dial", crossed_lost_dial}, {"replaced_crossing", replaced_crossing},
+						  {"crossed_split_links", crossed_split_links}};
 } // namespace
 
 int main(int argc, char **argv) {

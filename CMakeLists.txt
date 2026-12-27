@@ -419,7 +419,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 30)
 	set_tests_properties(consensus_transport_connection PROPERTIES TIMEOUT 120)  # the slow readers run for seconds each
 	# Crossed dials (docs/design/crossing-dials.md), one ctest entry per case besides the whole run.
-	foreach(c crossed_rotation crossed_after_adopt crossed_lower_moved crossed_lost_dial replaced_crossing boot_crossed)
+	foreach(c crossed_rotation crossed_after_adopt crossed_lower_moved crossed_lost_dial replaced_crossing crossed_split_links boot_crossed)
 		add_test(NAME consensus_transport_links_${c} COMMAND consensus_transport_links_test ${CMAKE_CURRENT_BINARY_DIR}/tls-fixture ${c})
 		set_tests_properties(consensus_transport_links_${c} PROPERTIES FIXTURES_REQUIRED consensus_tls TIMEOUT 30)
 	endforeach()

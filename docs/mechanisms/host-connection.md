@@ -127,7 +127,12 @@ Two nodes may dial each other at once. The hellos settle it before any frame:
    deadline it refuses), unless that link would move at once (rpc-lane.md, Rotation), which it
    answers at once while its own dial stays out. Each connection is decided by its acceptor's
    answer alone: a dialer never aborts a connection its acceptor accepted, unless its own
-   `reserve` fails (the peer was removed, or this host stops). The crossing settles to at most
+   `reserve` fails (the peer was removed, or this host stops), or a link already counts here
+   when it reads the accepting reply (the offer refuses it: a newcomer of another boot took the
+   lane while the dial's hello was out, the boot table's "the dial gives up" row). A link that
+   moves at once is one whose handshake began before a rotating reload of the `Links` that
+   decides: a link is moved only when its rotation is lower than that `Links`'s, as
+   `HostTransport` reads it. The crossing settles to at most
    one link, the same at both ends, in every order of dial, accept, rotation and loss
    ([crossing-dials.md](../design/crossing-dials.md), its table and model).
 4. The refusal is the acceptor's hello with `refused` set. Frames flow only after the dialer

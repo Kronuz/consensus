@@ -546,7 +546,7 @@ class Links {
 			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
 		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
-		if (offered && since_.at(&incoming).rotation == rotations_)
+		if (offered && since_.at(&incoming).rotation >= rotations_)
 			return offered == lapsed;
 		return !offered || offered == lapsed || peer < pins_.local();
 	}
@@ -605,7 +605,7 @@ class Links {
 			const auto *offered = slots_[{peer, lane}].offered.get();
 			const auto now = loop_.now();
 			const bool drain = held && held != lapsed && held->lane == LinkLane::Bulk && held->rpc && held->established <= since.began;
-			const bool answer = offered && offered != lapsed && peer < pins_.local() && since.rotation == rotations_;
+			const bool answer = offered && offered != lapsed && peer < pins_.local() && since.rotation >= rotations_;
 			if (stopping_ || !(drain || answer) || now >= until)
 				co_return;
 			late_deadline wait(loop_, std::chrono::nanoseconds(until - now));

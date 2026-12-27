@@ -51,8 +51,8 @@ MUTANTS = {
         (T + "connection.h", "\tstd::size_t sent_ = 0;", "\tlate_deadline *span_ = nullptr;\n\tstd::size_t sent_ = 0;"),
     ],
     # connection.h (transport-groups review F1, F4, F5: a draining queue keeps a write wait alive)
-    "stuck-ignores-drain": (T + "connection.h", "|| !drained(before))", "|| true)"),
-    "stuck-never-fails": (T + "connection.h", "|| !drained(before))", "|| false)"),
+    "stuck-ignores-drain": (T + "connection.h", "\t\t\tif (!drained(before)) {", "\t\t\tif (true) {"),
+    "stuck-never-fails": (T + "connection.h", "\t\t\tif (!drained(before)) {", "\t\t\tif (false) {"),
     "stuck-equal-drains": (T + "connection.h", "return before && now && *now < *before;", "return before && now && *now <= *before;"),
     # the queue sampled when the flush begins, before its own writes (round 2's sampling point)
     "stuck-samples-before-flush": [
@@ -81,8 +81,8 @@ MUTANTS = {
     # links.h (security review S2, N1)
     "abandon-keeps-dial": (T + "links.h", "handshook\n\t\t\tconnection->abort();\n\t\t\tforget(connection);\n\t\t\tco_return false;",
                            "handshook\n\t\t\tco_return false;"),
-    "refuse-newest": (T + "links.h", "\t\telse if (handshaking_.size() >= options_.handshakes)\n\t\t\tdrop = handshaking_.begin();",
-                      "\t\telse if (handshaking_.size() >= options_.handshakes)\n\t\t\treturn abort();"),
+    "refuse-newest": (T + "links.h", "\t\telse if (handshaking_.size() >= options_.handshakes) {\n\t\t\tdrop = std::find_if(",
+                      "\t\telse if (handshaking_.size() >= options_.handshakes) {\n\t\t\treturn abort();\n\t\t\tdrop = std::find_if("),
     "no-source-cap": (T + "links.h", ">= options_.handshakes_per_source", ">= std::size_t(-1)"),
     # links.h: gcc (13, 16) miscompiles a co_await in the right operand of && (run with g++)
     "dial-one-expression": (T + "links.h", "\t\tif (!connection)\n\t\t\tco_return false;\n\t\tco_return co_await offer(",
@@ -100,7 +100,7 @@ MUTANTS = {
                   "return !a.data.empty();"),
     "reader-loop-delivers": (T + "host_transport_receive.h", "\t\tif (to == k) {\n\t\t\tdeliver(k, std::move(moved));",
                              "\t\tif (true) {\n\t\t\tdeliver(k, std::move(moved));"),
-    "no-hand-off": (T + "links.h", "Links *home = owner ? owner(peer) : nullptr;", "Links *home = nullptr;"),
+    "no-hand-off": (T + "links.h", "Links *home = owner ? owner(peer, remote->lane) : nullptr;", "Links *home = nullptr;"),
     # host_transport.h (transport-groups review F3: credit comes back)
     "no-credit-on-refuse": (T + "host_transport_receive.h", "\t\tif (r.data)\n\t\t\towe_for", "\t\tif (r.data && taken)\n\t\t\towe_for"),
     "no-reset-on-end": (T + "host_transport_send.h", "\t\ta.outstanding = 0;\n\t\ta.in = 0;", "\t\ta.in = 0;"),
@@ -131,12 +131,18 @@ MUTANTS = {
     "coalesce-drops-credit": (T + "host_transport.h", "\t\t\t\tv[m - 1].bytes += v[i].bytes;\n", "\t\t\t\t(void)0;\n"),
     # consensus-transport A1, A2: hold (T3), Drain before a lane_idle close (D7, T8), the reader (T5)
     "hold-ignored": (T + "host_transport_rpc.h", "\t++loops_[k].rpc[node].holds;\n", "\t(void)loops_[k].rpc[node];\n"),
-    "rpc-no-drain": (T + "host_transport.h", "\t\tpeer.lane->drain();\n\t\trpc_ready(k, node);", "\t\tpeer.link->connection->close();"),
+    "rpc-no-drain": (T + "host_transport_rpc.h", "\tlane->drain();\n\trpc_ready(k, node);", "\tlink.connection->close();"),
     "lane-via-other-loop": (T + "host_transport_receive.h", "\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\")\n\t\treturn rpc_arrived(k, link, frame);",
                             "\tif (frame.size() >= 4 && frame.substr(0, 4) == \"DTRP\") {\n\t\tconst auto o = (k + 1) % std::uint32_t(loops_.size());\n\t\ton(o, [this, k, node = link.peer, f = std::string(frame)] { on(k, [this, k, node, f] {\n\t\t\tif (auto *l = loops_[k].rpc[node].link)\n\t\t\t\trpc_arrived(k, *l, f);\n\t\t}); });\n\t\treturn;\n\t}"),
     # transport-receive-bound: what a connection's frames hold before their group loop takes them
-    "data-unbounded": (T + "host_transport.h", "} else if (held.data && held.data + frame.size() > options_.window) {", "} else if (false) {"),
-    "control-unbounded": (T + "host_transport.h", "if (held.frames >= options_.arriving) {", "if (false) {"),
+    "data-unbounded": [
+        (T + "host_transport_receive.h", "} else if (held.data && held.data + frame.size() > options_.window) {\n\t\t++here.stats.overrun;  // past", "} else if (false) {\n\t\t++here.stats.overrun;  // past"),
+        (T + "host_transport_receive.h", "} else if (held.data && held.data + frame.size() > options_.window) {\n\t\t++here.stats.overrun;\n", "} else if (false) {\n\t\t++here.stats.overrun;\n"),
+    ],
+    "control-unbounded": [
+        (T + "host_transport_receive.h", "if (held.frames >= options_.arriving) {\n\t\t\t++here.stats.flooded;\n\t\t\trelease(lane.arriving", "if (false) {\n\t\t\t++here.stats.flooded;\n\t\t\trelease(lane.arriving"),
+        (T + "host_transport_receive.h", "if (held.frames >= options_.arriving) {\n\t\t\t++here.stats.flooded;\n\t\t\trelease(it->held", "if (false) {\n\t\t\t++here.stats.flooded;\n\t\t\trelease(it->held"),
+    ],
     # transport-group-bytes: what a connection owes (Owing) and the feed's order
     "owing-keeps-prefix": (T + "host_transport.h", "\t\tif (repaid_ * 2 >= records_.size())\n\t\t\tdrop_repaid();\n", ""),
     "closes-unbounded": (T + "host_transport.h", "if (r.close && closes_ < closes) {", "if (r.close) {"),
@@ -174,8 +180,8 @@ MUTANTS = {
                      "\t\tj::InlineCompletion inline_io;\n\t\tco_await inline_io.run(std::move(operation), std::move(token));\n"),
     # groups_test_fetch.cc fetch-alongside (consensus-inline-sync-loop R3-F1): the leader's own slow sync no longer excuses the term
     "leads-ignores-leader-sync": ("test/transport/groups_test_fetch.cc",
-                                  "leads = kept || stalled >= 1'000 || led >= 1'000;",
-                                  "leads = kept || stalled >= 1'000;"),
+                                  "leads = kept || stalled >= 1'000 || kernel >= 1'000 || led >= 1'000;",
+                                  "leads = kept || stalled >= 1'000 || kernel >= 1'000;"),
     # consensus-compat A4 (docs/mechanisms/hello.md, Refusals; node_hello_test, hello_test, compat_test)
     "accept-disjoint-wire": (T + "node_hello.h", "\tif (!negotiate_wire(remote, local))\n", "\tif (false)\n"),
     "accept-longer-hello": (T + "hello.h", "\tif (bytes.size() > size)\n", "\tif (false)\n"),

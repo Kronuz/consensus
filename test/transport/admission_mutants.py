@@ -80,8 +80,8 @@ mutant_commit.MUTANTS = {
     # A4: a reload keeps verifying against the old CAs (reload)
     "reload-keeps-trust": (T + "node_pins.h", "\t\td.trust = std::move(trust);", "\t\t(void)trust;"),
     # A4: a call within the redial spacing waits for its deadline (redial, and reload's relink)
-    "redial-at-deadline": (T + "host_transport.h", "if (auto it = here.rpc.find(node); which == LinkLane::Bulk && it != here.rpc.end() &&",
-                           "if (auto it = here.rpc.find(node); false && it != here.rpc.end() &&"),
+    "redial-at-deadline": (T + "host_transport_send.h", "if (which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {",
+                           "if (false && which == LinkLane::Bulk && waiting(k, node) && !here.rpc[node].redial) {"),
     # S1: any CSR key reaches verification (forged: the RSA-16384 CSR is verified, then refused)
     "csr-any-key": (T + "admission_join.h",
                     'if (key && EVP_PKEY_get_base_id(key) == EVP_PKEY_EC && EVP_PKEY_get_group_name(key, group, sizeof group, &n) == 1 &&\n\t\tstd::string_view(group, n) == "prime256v1" && EVP_PKEY_up_ref(key) == 1)',
@@ -100,8 +100,8 @@ mutant_commit.MUTANTS = {
     # A3: no rate per address (flood: no joiner is delayed)
     "join-no-rate": (T + "admission_join.h", "\t\ts.tokens -= 1;\n", ""),
     # A2: a removal leaves the node's links up
-    "remove-keeps-links": (T + "links.h", "\t\t\t\t\tif (link)\n\t\t\t\t\t\tlink->connection->abort();",
-                           "\t\t\t\t\tif (link)\n\t\t\t\t\t\t(void)link;"),
+    "remove-keeps-links": (T + "links.h", "\t\t\t\tfor (const auto *link : links_of(it->second))\n\t\t\t\t\tlink->connection->abort();",
+                           "\t\t\t\tfor (const auto *link : links_of(it->second))\n\t\t\t\t\t(void)link;"),
     # consensus-founding A1 (founding_test): the leaf names its URI alone, whatever names it is given
     "alt-names-uri-only": (T + "admission_join.h", "\tfor (const auto &dns : names.dns)\n\t\tok = ok && add(GEN_DNS, dns);\n"
                            "\tfor (const auto &ip : names.ip)\n\t\tok = ok && add(GEN_IPADD, ip);\n", ""),

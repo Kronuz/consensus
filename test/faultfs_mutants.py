@@ -51,4 +51,5 @@ def main() -> None:
         print(f"mutant {name} applied to {path}")
 
 
-main()
+if __name__ == "__main__":
+    main()

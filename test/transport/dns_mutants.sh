@@ -2,8 +2,17 @@
 # Seeds one fault into a copy of the transport headers, rebuilds the peers test against it
 # and runs it: exits 0 when the test catches the fault (fails or hangs), 1 when it passes.
 #   test/transport/dns_mutants.sh BUILD_DIR no-deadline|shared-thread|no-skip|wait-cached|lookup-per-dial|v6-only
+#   test/transport/dns_mutants.sh --check DIR     applies every mutant into DIR, no build: fails when one does not apply
 # BUILD_DIR is a configured Ninja build of this repository with the peers test built.
 set -euo pipefail
+if [[ ${1:-} == --check ]]; then
+	mkdir -p "${2:?usage: dns_mutants.sh --check DIR}"
+	failed=0
+	for name in $(grep -oE '^[a-z0-9-]+\)' "$0" | tr -d ')'); do
+		DNS_MUTANTS_CHECK=1 bash "$0" "$2" "$name" || failed=1
+	done
+	exit "$failed"
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 build="$(cd "${1:?usage: dns_mutants.sh BUILD_DIR MUTANT}" && pwd)"
 name="${2:?usage: dns_mutants.sh BUILD_DIR MUTANT}"
@@ -38,11 +47,12 @@ path, edit = sys.argv[1], sys.argv[2]
 search, replace = edit.split("\t", 1)
 search, replace = search.replace("\\n", "\n"), replace.replace("\\n", "\n")
 text = open(path).read()
-if search not in text:
-    sys.exit("mutation point not found: " + search)
+if text.count(search) != 1:
+    sys.exit("mutation point found %d times, not once: %s" % (text.count(search), search))
 open(path, "w").write(text.replace(search, replace, 1))
 PY
 done
+if [[ -n ${DNS_MUTANTS_CHECK:-} ]]; then rm -rf "$work"; exit 0; fi
 commands=$(ninja -C "$build" -t commands consensus_transport_peers_test)
 compile=$(grep -- '-c .*peers_test.cc' <<<"$commands")
 link=$(grep -- '-o consensus_transport_peers_test' <<<"$commands" | tail -1)

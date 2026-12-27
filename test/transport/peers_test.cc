@@ -1710,7 +1710,8 @@ asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &cer
 	auto &fenced = *cluster.peers[0];
 	CHECK(fenced.stats().accepted > 0);
 	co_await cluster.idle(300ms);
-	const auto dropped = fenced.stats().dropped, refusals = reasons.all.size();
+	const auto dropped = fenced.stats().dropped;
+	const auto refusals = reasons.all.size();
 	cluster.nodes[0]->worker().fence("fenced by the test");
 	const auto accepted = fenced.stats().accepted;
 	const bool ended = co_await cluster.until([&] { return fenced.stats().dropped > dropped; }, 3s);

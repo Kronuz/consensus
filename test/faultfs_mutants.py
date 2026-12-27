@@ -24,9 +24,9 @@ MUTANTS = {
         "if (batch.hard || batch.log) { for (auto& a : deferred) { output.push_back(a); } persist(std::move(batch), {}, output); }",
     ),
     # A local checkpoint captures none of the retained log above its boundary (driver_mutants.py).
-    "checkpoint-drops-suffix": ("core.h", 1,
-        "\t\tif (capture_mode_) { captured_ = FrozenCheckpoint(*this, id, state, entries_.size() - first); }\n",
-        "\t\tif (capture_mode_) { captured_ = FrozenCheckpoint(*this, id, state, 0); }\n",
+    "checkpoint-drops-suffix": ("core_snapshot.h", 1,
+        "\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, entries_.size() - first)); }\n",
+        "\tif (capture_mode_) { captured_ = std::make_unique<FrozenCheckpoint>(FrozenCheckpoint(*this, id, state, 0)); }\n",
     ),
     # A repair below base_index passes the Core's check (tools/mutants.sh).
     "repair-below-base": ("core_snapshot.h", 1,

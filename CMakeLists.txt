@@ -436,6 +436,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# The host transport (host_transport.h): one ctest entry per case.
 	add_executable(consensus_transport_groups_test test/transport/groups_test.cc test/transport/groups_test_credit.cc test/transport/groups_test_bounds.cc test/transport/groups_test_hosts.cc test/transport/groups_test_consensus.cc test/transport/groups_test_rotate.cc test/transport/groups_test_fetch.cc)
 	set_target_properties(consensus_transport_groups_test PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+	# Its fetch_alongside definition repeats the default argument that groups_test.cc declares.
+	set_source_files_properties(test/transport/groups_test_fetch.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 	target_link_libraries(consensus_transport_groups_test PRIVATE consensus::transport)
 	target_compile_options(consensus_transport_groups_test PRIVATE -UNDEBUG)
 	foreach(c threads credit reader upload driver refill identity joiner lagging leftover reconnect backlog owe-order receive-bound relayout scan order fetch-alongside-consensus fetch-alongside-leader-sync install rotate-sender rotate-receiver rotate-held budgets post-bound)

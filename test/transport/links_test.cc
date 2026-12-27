@@ -936,13 +936,13 @@ void crossed_split_links() {
 			if (l.rotation < b->rotation())
 				l.connection->close();
 		};
-		const auto c1 = k.connect(k.one, 2);
-		k.loop.call([&] { k.one.links->reload(context("one"), true); });  // node 1's dial moves at once at node 1
 		k.loop.call([&] {
 			k.two.links->reload(context("two"), true);
 			if (!skew)
 				b->reload(context("two"), true);
 		});
+		const auto c1 = k.connect(k.one, 2);  // accepted at A after its reload
+		k.loop.call([&] { k.one.links->reload(context("one"), true); });  // node 1's dial moves at once at node 1
 		Result<std::shared_ptr<Connection>> c2;
 		c2.spawn(k.loop, b->connect(1, LinkLane::Bulk));
 		assert(k.loop.until([&] { return c2.value.has_value(); }) && *c2.value);

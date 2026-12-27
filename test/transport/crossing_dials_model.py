@@ -5,8 +5,9 @@ Nodes L (1) and H (2); L dials DL, H dials DH. Each dial: c (connect begins: the
 Since), a (the acceptor's accept begins: its Since and `began`), o (offer: the hello out, or
 abandoned when a link counts or a dial is out, links.h offer), d (adopt: the waits, the
 tie-break, the reply, links.h adopt), r (the dialer reads the reply). Optional: one rotating
-reload per node (R: every link established there stops counting, and a link whose handshake
-began before it stops counting at its establishment), learn (the peer's close_notify, Drain or
+reload per node (R: every link established there with a lower rotation stops counting, and a link
+whose handshake began before it stops counting at its establishment; RA: the reload applied at the
+loop that accepts, ahead of R at the node's owning loop, as HostTransport::reload posts them), learn (the peer's close_notify, Drain or
 end reaches the other end), and in the `stops` pass one drop (a non-rotation stop: lane_idle,
 drain(), a failure) or one lose (the dialer's own offer fails before it reads the reply). A wait
 blocks until enabled; it times out only when nothing else can happen (a learn is never slower
@@ -15,12 +16,14 @@ than the hello deadline).
 Rules: answer-second, what links.h implements (D1): the higher node answers a lower node's
 counting hello only once its own dial's answer is read, a link that would move at once is
 answered at once, and adopt never clears `offered`. clears-offered, its mutant: the same, but
-an accepting adopt clears this host's `offered`.
+an accepting adopt clears this host's `offered`. equal-counts, its other mutant: the same as
+answer-second, but an accept counts only when its rotation equals the owning loop's (links.h at
+498a047), not when it is not lower.
 The `held` pass starts with Y0, a link of the lane that counts at both ends (a rotation's old link).
 Check, at every final state: no end aborts a link the other started (`abort`), no wait times
 out (`stall`), and both ends count the same link, at most one; under answer-second, each of the
 note's rows ends as its table says.
-Usage: crossing_dials_model.py [answer-second|clears-offered]; exit 1, with a FAIL line, when
+Usage: crossing_dials_model.py [answer-second|clears-offered|equal-counts]; exit 1, with a FAIL line, when
 the rule violates the check.
 """
 
@@ -29,31 +32,34 @@ import sys
 L, H = 1, 2
 DIALER = {"DL": L, "DH": H, "Y0": L}
 ACCEPTOR = {"DL": H, "DH": L, "Y0": H}
-CLEARS = {"answer-second": False, "clears-offered": True}  # whether an accepting adopt clears `offered`
+CLEARS = {"answer-second": False, "clears-offered": True, "equal-counts": False}  # whether an accepting adopt clears `offered`
+EQUAL = {"answer-second": False, "clears-offered": False, "equal-counts": True}  # whether an accept counts only at an equal rotation
 
 
 def fresh(y0=False):
     s = {
-        "pc": {"DL": 0, "DH": 0}, "sd": {}, "sa": {}, "ba": {}, "rot": {L: 0, H: 0},
+        "pc": {"DL": 0, "DH": 0}, "sd": {}, "sa": {}, "ba": {}, "rot": {L: 0, H: 0}, "rotA": {L: 0, H: 0}, "erot": {},
         "off": {L: None, H: None}, "est": {}, "reply": {}, "usedR": {L: False, H: False},
         "drop": False, "lose": False, "defect": None, "clock": 0,
     }
     if y0:
         s["est"] = {(L, "Y0"): (True, 0, False), (H, "Y0"): (True, 0, False)}
+        s["erot"] = {(L, "Y0"): 0, (H, "Y0"): 0}
         s["clock"] = 1
     return s
 
 
 def key(s):
     return (tuple(sorted(s["pc"].items())), tuple(sorted(s["sd"].items())), tuple(sorted(s["sa"].items())),
-            tuple(sorted(s["ba"].items())), tuple(sorted(s["rot"].items())), tuple(sorted((k, str(v)) for k, v in s["off"].items())),
+            tuple(sorted(s["ba"].items())), tuple(sorted(s["rot"].items())), tuple(sorted(s["rotA"].items())), tuple(sorted(s["erot"].items())),
+            tuple(sorted((k, str(v)) for k, v in s["off"].items())),
             tuple(sorted(s["est"].items())), tuple(sorted(s["reply"].items())), tuple(sorted(s["usedR"].items())),
             s["drop"], s["lose"], s["defect"], s["clock"])
 
 
 def copy(s):
     t = dict(s)
-    for k in ("pc", "sd", "sa", "ba", "rot", "off", "est", "reply", "usedR"):
+    for k in ("pc", "sd", "sa", "ba", "rot", "rotA", "erot", "off", "est", "reply", "usedR"):
         t[k] = dict(s[k])
     return t
 
@@ -87,7 +93,7 @@ def step(s, ev, rule, timeout=False):
         (x,) = args
         if s["pc"][x] != 1:
             return None
-        t = copy(s); t["pc"][x] = 2; t["sa"][x] = s["rot"][ACCEPTOR[x]]; t["ba"][x] = tick(t)
+        t = copy(s); t["pc"][x] = 2; t["sa"][x] = s["rotA"][ACCEPTOR[x]]; t["ba"][x] = tick(t)
         return t
     if kind == "o":
         (x,) = args
@@ -105,7 +111,7 @@ def step(s, ev, rule, timeout=False):
         m, n = ACCEPTOR[x], DIALER[x]
         if s["pc"][x] != 3:
             return None
-        counts = s["sa"][x] == s["rot"][m]
+        counts = s["sa"][x] == s["rot"][m] if EQUAL[rule] else s["sa"][x] >= s["rot"][m]
         if s["off"][m] is not None and n < m and counts:
             if not timeout:
                 return None  # D1: the higher node's own dial is answered first
@@ -118,7 +124,7 @@ def step(s, ev, rule, timeout=False):
         if h is None and (s["off"][m] is None or n < m):
             if s["off"][m] is not None and CLEARS[rule]:
                 t["off"][m] = None
-            t["est"][(m, x)] = (counts, tick(t), False); t["reply"][x] = "acc"
+            t["est"][(m, x)] = (s["sa"][x] >= s["rot"][m], tick(t), False); t["erot"][(m, x)] = s["sa"][x]; t["reply"][x] = "acc"
         else:
             t["reply"][x] = "ref"
         t["pc"][x] = 4
@@ -138,16 +144,22 @@ def step(s, ev, rule, timeout=False):
             c, at, _ = s["est"][(m, x)]
             t["est"][(m, x)] = (False, at, True)
             return t
-        t["est"][(n, x)] = (s["sd"][x] == s["rot"][n], tick(t), False)
+        t["est"][(n, x)] = (s["sd"][x] == s["rot"][n], tick(t), False); t["erot"][(n, x)] = s["sd"][x]
         return t
     if kind == "R":
         (n,) = args
         if s["usedR"][n]:
             return None
-        t = copy(s); t["usedR"][n] = True; t["rot"][n] += 1
+        t = copy(s); t["usedR"][n] = True; t["rot"][n] += 1; t["rotA"][n] = t["rot"][n]
         for (m, x), (c, at, e) in s["est"].items():
-            if m == n and c and not e:
-                t["est"][(m, x)] = (False, at, e)  # rotate(): it stops counting at once
+            if m == n and c and not e and s["erot"][(m, x)] < t["rot"][n]:
+                t["est"][(m, x)] = (False, at, e)  # rotate(): a link of a lower rotation stops counting at once
+        return t
+    if kind == "RA":
+        (n,) = args
+        if s["usedR"][n] or s["rotA"][n] != s["rot"][n]:
+            return None
+        t = copy(s); t["rotA"][n] += 1
         return t
     if kind == "learn":
         x, m = args
@@ -178,7 +190,7 @@ def step(s, ev, rule, timeout=False):
 
 
 def events(stops):
-    evs = [(k, x) for x in ("DL", "DH") for k in "cador"] + [("R", L), ("R", H)]
+    evs = [(k, x) for x in ("DL", "DH") for k in "cador"] + [("R", L), ("R", H), ("RA", L), ("RA", H)]
     evs += [("learn", x, m) for x in ("DL", "DH", "Y0") for m in (L, H)]
     if stops:
         evs += [("drop", x, m) for x in ("DL", "DH", "Y0") for m in (L, H)] + [("lose", x) for x in ("DL", "DH")]
@@ -247,6 +259,7 @@ ROWS = {
     "12 rotation at H, then H redials": ("c DL, a DL, o DL, d DL, r DL, R H, c DH, a DH, o DH, d DH, learn DL L, r DH", "DH", "DH+DL"),
     "13 L's replacement crosses H's answered dial": ("c DH, a DH, o DH, d DH, R L, c DL, a DL, o DL, d DL, r DL, r DH", "none", "DH"),
     "14 both rotate, both replace Y0": ("Y0, R L, R H, c DL, a DL, c DH, a DH, o DL, o DH, d DL, d DH, r DL, r DH", "DL", "DL+Y0"),
+    "15 R1: DL's accept at H's loop that rotated, H's owner not yet": ("RA H, c DL, a DL, R L, c DH, a DH, o DH, o DL, d DL, r DL, d DH, r DH, learn DL H", "none", "DL"),
 }
 
 

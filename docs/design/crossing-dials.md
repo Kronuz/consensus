@@ -62,6 +62,7 @@ make-before-break expects (rpc-lane.md, Rotation).
 | 12. H rotates a held link and redials (make-before-break) | DH meets L's held link, which still counts at L. D3 waits for H's Drain, then L accepts | DH at both | same | `rotate_test calls`, `handshake` |
 | 13. L accepts DH. Before H reads that accept, L rotates, moves DH and dials DL | H accepts DL while its own dial is unanswered and clears it. Then H drops L's accept of DH and aborts it, along with any calls L started on it | defect: L failed 1 | H's answer to DL waits for DH's answer and H takes DH. DL meets DH counting at H, made after DL's accept began, so it is refused at once (D3). DH stops counting when L's Drain arrives, and L redials. None, nothing failed | `links_test replaced_crossing` (L's move is `supersede`, its close sent after both dials end; before D1: refused 0 and 1, failed 1 and 0) |
 | 14. Both ends rotate a held link and both dial replacements | as row 3, once the old link stops counting at both | DL at both | as row 3 | model (`held` pass), `rotate_test stream-both` |
+| 15. As row 7, at a node of two loops: the accepting loop of H has applied H's reload and the lane's owner has not | the owner reads DL (rotation 1) against its own 0 as moved at once and answers at once with its dial out; the link counts at the owner, so the offer's guard aborts L's accept of DH: defect, H failed 1 | defect: H failed 1 | as row 7: DL counts at H, which waits for DH's answer | `links_test crossed_split_links`, model row 15 (mutant `equal-counts`) |
 
 ## The model
 
@@ -81,12 +82,20 @@ of all orders for each rule:
 - C (A, and adopt never clears `offered`): the same counts as A.
 - E (H answers second, without the exemption for links that move at once): 0 in every pass.
 - E2, which is D1: 0 of 26673, 0 of 181859, 0 of 50306, 0 of 1071378.
+- E2 with `RA` (below): 0 of 1244123, 12408914, 1364614 and 64441888.
 
 `test/transport/crossing_dials_model.py` (ctest `consensus_transport_crossing_dials_model`)
 keeps E2, as `answer-second`, and one mutant, `clears-offered` (an accepting adopt clears
 `offered`), which aborts in every pass (row 5 is one such order). It also counts as an abort an
 accepting reply read while a link counts at the dialer (D1's guard), and checks each row's
 outcome under D1 against the table.
+
+A node with several loops applies a rotating reload to each in turn (`HostTransport::reload` posts
+it), so the loop that accepts a dial may hold a higher rotation than the loop that owns the lane.
+`RA n` is the reload applied at the accepting loop alone, ahead of `R n` at the owner; a link is
+moved at its owner only when its rotation is lower than the owner's, as `HostTransport` reads it
+(row 15). The mutant `equal-counts` reads a link as moved when its rotation differs: it aborts in
+every pass, and `links_test crossed_split_links` runs the same order.
 
 Its limits: one process per node, so the boot-lapse rows of host-connection.md are not modeled.
 It has one lane and no third dial. `c` is not gated, which gives a superset of connect's orders

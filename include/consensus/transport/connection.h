@@ -4,11 +4,14 @@
 #include "node_pins.h"
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/context.hpp>
+#include <atomic>  // DIAG
 #include <climits>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>  // DIAG
+#include <vector>  // DIAG
 #include <netinet/tcp.h>
 #include <optional>
 #include <string>
@@ -52,6 +55,23 @@ inline BIO *socket_writes(int fd) {
 	return bio;
 }
 } // namespace connection_detail
+
+// DIAG (hunt-rotate-held-tsan, removed before landing): a log of each connection's I/O while `on`.
+namespace connection_diag {
+struct Event {
+	std::int64_t us;
+	const void *conn;
+	std::uint16_t local, remote;
+	char kind;
+	std::int64_t n, q;
+};
+inline std::atomic<bool> on{false};
+inline std::mutex mutex;
+inline std::vector<Event> events;
+inline std::int64_t now_us() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace connection_diag
 
 class Connection;
 struct ConnectionOptions {
@@ -173,6 +193,7 @@ class Connection {
 			throw std::invalid_argument("connection: frame size");
 		put_length(frame.size());
 		out_.append(frame);
+		diag('Q', std::int64_t(frame.size()), std::int64_t(queued()));
 		wake_writer();
 	}
 	// Graceful: the frames queued so far, then close_notify; run() ends when the peer's arrives.
@@ -221,8 +242,10 @@ class Connection {
 			throw std::runtime_error(std::string("connection: ") + what + " failed");
 		}
 		const auto type = error == SSL_ERROR_WANT_READ ? wait::wait_read : wait::wait_write;
+		diag(type == wait::wait_read ? 'r' : 'w', 0, inq());
 		const auto ec = co_await task::await_asio<void(asio::error_code)>(
 			[this, type](auto h) { socket_.async_wait(type, std::move(h)); }, deadline);
+		diag(type == wait::wait_read ? 'R' : 'W', 0, inq());
 		if (deadline.requested())
 			throw std::runtime_error(std::string("connection: ") + what + " deadline");
 		if (ec)
@@ -240,8 +263,10 @@ class Connection {
 			ERR_clear_error();
 			const int r = SSL_read(ssl_.get(), in_.data() + had, int(chunk));
 			in_.resize(had + std::size_t(std::max(r, 0)));
-			if (r > 0)
+			if (r > 0) {
+				diag('D', r, inq());
 				co_return true;
+			}
 			if (in_.empty())
 				std::string().swap(in_);
 			const int error = SSL_get_error(ssl_.get(), r);
@@ -260,6 +285,7 @@ class Connection {
 			const int r = SSL_write(ssl_.get(), sending_.data() + sent_, int(rest));
 			if (r > 0) {
 				sent_ += std::size_t(r);
+				diag('S', r, std::int64_t(unacknowledged().value_or(0)));
 				continue;
 			}
 			const int error = SSL_get_error(ssl_.get(), r);
@@ -384,7 +410,9 @@ class Connection {
 					break;
 				late_deadline idle(loop_, options_.keepalive, false);  // a late keepalive goes at once
 				writer_wake_ = &idle;
+				diag('i', 0, 0);
 				const auto woke = co_await idle.wait();
+				diag('I', 0, 0);
 				writer_wake_ = nullptr;
 				if (woke == late_deadline::outcome::expired && out_.empty() && !closing_) {
 					put_length(0);
@@ -404,6 +432,22 @@ class Connection {
 		if (end_ == ConnectionEnd::open && reading_done_)
 			end_ = ConnectionEnd::closed;
 	}
+	void diag(char kind, std::int64_t n, std::int64_t q) {
+		if (!connection_diag::on.load(std::memory_order_relaxed))
+			return;
+		if (!diag_local_) {
+			asio::error_code e;
+			diag_local_ = socket_.local_endpoint(e).port();
+			diag_remote_ = socket_.remote_endpoint(e).port();
+		}
+		std::lock_guard hold(connection_diag::mutex);
+		connection_diag::events.push_back({connection_diag::now_us(), this, diag_local_, diag_remote_, kind, n, q});
+	}
+	std::int64_t inq() noexcept {
+		int n = 0;
+		return ::ioctl(socket_.native_handle(), FIONREAD, &n) == 0 ? n : -1;
+	}
+	std::uint16_t diag_local_ = 0, diag_remote_ = 0;
 	task::scheduler_ref loop_;
 	asio::ip::tcp::socket socket_;
 	std::shared_ptr<asio::ssl::context> tls_;

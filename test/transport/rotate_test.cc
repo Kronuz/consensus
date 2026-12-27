@@ -46,6 +46,8 @@
 #include <csignal>
 #include <cstring>
 #include <set>
+#include <array>  // DIAG
+#include <map>  // DIAG
 #ifdef __linux__  // DIAG
 #include <fstream>
 #include <sched.h>
@@ -691,6 +693,8 @@ void held_stream(const char *c, NodeId rotating) {
 	std::this_thread::sleep_for(1s);
 	const auto resumed_at = steady::now();
 	const auto sched_2 = snap();
+	const bool conn_log = std::getenv("DIAG_CONN");
+	connection_diag::on = conn_log;
 	one.at(2, [&] {
 		s->limit = total;
 		s->pump(*one.transport);
@@ -698,6 +702,7 @@ void held_stream(const char *c, NodeId rotating) {
 	});
 	const bool ended = until([&] { return s->done.load(); }, by);
 	const auto ended_at = steady::now();
+	connection_diag::on = false;
 	const auto sched_3 = snap();
 	std::this_thread::sleep_for(200ms);
 	from_one.join();
@@ -744,6 +749,53 @@ void held_stream(const char *c, NodeId rotating) {
 							 {"drain-idle", rotated_at, resumed_at, nullptr, nullptr},
 							 {"drain-burst", resumed_at, ended_at, &sched_2, &sched_3}};
 		const auto at_ms = [&](steady::time_point t) { return ms_d(t - outside_from).count(); };
+		if (conn_log) {  // each connection's I/O around the slowest echo of the drain's burst
+			steady::time_point P{}, F{};
+			for (auto *pr : {&from_one, &from_two})
+				for (auto &probe : pr->probes)
+					if (probe.placed >= resumed_at && probe.placed < ended_at && probe.seen->finished - probe.placed > F - P)
+						P = probe.placed, F = probe.seen->finished;
+			std::lock_guard hold(connection_diag::mutex);
+			const auto &ev = connection_diag::events;
+			std::map<const void *, std::int64_t> bytes;
+			std::map<const void *, int> ids;
+			for (auto &e : ev) {
+				if (e.kind == 'S' || e.kind == 'D')
+					bytes[e.conn] += e.n;
+				ids.emplace(e.conn, int(ids.size()));
+			}
+			const auto p_us = std::chrono::duration_cast<std::chrono::microseconds>(P.time_since_epoch()).count();
+			const auto from_us = p_us - 30000, to_us = std::chrono::duration_cast<std::chrono::microseconds>(F.time_since_epoch()).count() + 5000;
+			std::printf("diag %s: conn log: %zu events; slowest echo %.1f ms placed at %.0f ms since out-burst\n", c, ev.size(), ms_d(F - P).count(), at_ms(P));
+			for (auto &[conn, id] : ids)
+				for (auto &e : ev)
+					if (e.conn == conn) {
+						std::printf("diag %s: conn %d local %u remote %u: %lld bytes in the burst\n", c, id, e.local, e.remote, (long long)bytes[conn]);
+						break;
+					}
+			std::map<std::pair<int, std::int64_t>, std::array<std::int64_t, 6>> buckets;  // big links: S, D bytes, r, w waits begun, idle begun
+			for (auto &e : ev) {
+				if (e.us < from_us || e.us >= to_us)
+					continue;
+				const int id = ids[e.conn];
+				if (bytes[e.conn] < (4 << 20)) {
+					std::printf("diag %s: ev c%d %c %+.3f n %lld q %lld\n", c, id, e.kind, double(e.us - p_us) / 1000, (long long)e.n, (long long)e.q);
+					continue;
+				}
+				auto &b = buckets[{id, (e.us - from_us) / 2000}];
+				b[0] += e.kind == 'S' ? e.n : 0;
+				b[1] += e.kind == 'D' ? e.n : 0;
+				b[2] += e.kind == 'r';
+				b[3] += e.kind == 'w';
+				b[4] += e.kind == 'i';
+				b[5] += e.kind == 'Q';
+			}
+			for (auto &[key, b] : buckets)
+				std::printf("diag %s: big c%d %+.0f ms: sent %lld read %lld, read waits %lld, write waits %lld, idles %lld, queued %lld\n", c, key.first,
+							double(from_us - p_us) / 1000 + 2.0 * double(key.second), (long long)b[0], (long long)b[1], (long long)b[2], (long long)b[3], (long long)b[4],
+							(long long)b[5]);
+			connection_diag::events.clear();
+		}
 		std::printf("diag %s: out-burst %.0f ms, drain-burst %.0f ms\n", c, ms_d(outside_at - outside_from).count(), ms_d(ended_at - resumed_at).count());
 		for (const auto &w : windows) {
 			for (std::size_t i = 0; i != sampler.lags.size(); ++i) {

@@ -1696,8 +1696,8 @@ asio::awaitable<void> close_stop(asio::io_context &io, const Certificates &certi
 	CHECK(peers->stats().rejected == 0 && peers->stats().version_refused == 0 && peers->stats().dropped == 0);
 }
 // admit() closes the lane of a frame offered to a fenced Worker (Control lanes hold frames, and
-// have no snapshot session, so this close never reaches close()'s catch): the lane ends as a drop
-// (one more than before the fence) with no reason, and nothing more is accepted.
+// have no snapshot session, so this close never reaches close()'s catch): the peers at the other
+// end of the lane see it end (a drop for each), nothing more is accepted, and no refusal is reported.
 asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &certificates) {
 	Cluster cluster(io, certificates);
 	Reasons reasons;
@@ -1709,20 +1709,22 @@ asio::awaitable<void> close_fenced(asio::io_context &io, const Certificates &cer
 	CHECK(co_await cluster.fully_connected(3s));
 	auto &fenced = *cluster.peers[0];
 	CHECK(fenced.stats().accepted > 0);
+	const auto others = [&] { return cluster.peers[1]->stats().dropped + cluster.peers[2]->stats().dropped; };
 	co_await cluster.idle(300ms);
-	const auto dropped = fenced.stats().dropped;
+	const auto dropped = others();
 	const auto refusals = reasons.all.size();
+	const auto rejected = fenced.stats().rejected;
 	cluster.nodes[0]->worker().fence("fenced by the test");
 	const auto accepted = fenced.stats().accepted;
-	const bool ended = co_await cluster.until([&] { return fenced.stats().dropped > dropped; }, 3s);
+	const bool ended = co_await cluster.until([&] { return others() > dropped; }, 3s);
 	if (!ended)
-		std::fprintf(stderr, "  dropped %llu of %llu, accepted %llu of %llu, received %llu\n",
-					 static_cast<unsigned long long>(fenced.stats().dropped), static_cast<unsigned long long>(dropped),
+		std::fprintf(stderr, "  others' drops %llu of %llu, accepted %llu of %llu, received %llu\n",
+					 static_cast<unsigned long long>(others()), static_cast<unsigned long long>(dropped),
 					 static_cast<unsigned long long>(fenced.stats().accepted), static_cast<unsigned long long>(accepted),
 					 static_cast<unsigned long long>(fenced.stats().received));
 	CHECK(ended);
 	CHECK(fenced.stats().accepted == accepted);
-	CHECK(reasons.all.size() == refusals);  // an ended lane reports nothing
+	CHECK(fenced.stats().rejected == rejected && reasons.all.size() == refusals);
 	CHECK(co_await cluster.stop_all(5s));
 }
 

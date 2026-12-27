@@ -1616,9 +1616,9 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 				enter("handshake");
 				co_await raw.stream.async_handshake(Tls::server, asio::redirect_error(asio::use_awaitable, error));
 				std::array<char, hello_size> hello{};
-				enter("read");
+				enter("read " + error.message());
 				co_await asio::async_read(raw.stream, asio::buffer(hello), asio::redirect_error(asio::use_awaitable, error));
-				enter("write");
+				enter("write " + error.message());
 				co_await asio::async_write(raw.stream, asio::buffer(reply), asio::redirect_error(asio::use_awaitable, error));
 				enter(error ? "write-error " + error.message() : std::string("write-done"));
 			}
@@ -1666,6 +1666,15 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 				::ioctl(current->native_handle(), FIONREAD, &inq);
 				std::fprintf(stderr, "DIAG socket fd %d open %d so_error %d outq %d inq %d\n", current->native_handle(),
 							 int(current->is_open()), soerr, outq, inq);
+				asio::error_code e1;
+				current->cancel(e1);
+				const bool after_cancel = co_await eventually(io, [&] { return !serving; }, 300ms);
+				std::fprintf(stderr, "DIAG cancel(%s): serving ended %d\n", e1.message().c_str(), int(after_cancel));
+				if (!after_cancel) {
+					current->close(e1);
+					const bool after_close = co_await eventually(io, [&] { return !serving; }, 300ms);
+					std::fprintf(stderr, "DIAG close(%s): serving ended %d\n", e1.message().c_str(), int(after_close));
+				}
 				std::system(("ss -tanoi '( sport = :" + std::to_string(answer) + " or dport = :" + std::to_string(answer) + " )' >&2").c_str());
 			}
 			const auto occupancy = peers->occupancy();

@@ -7,7 +7,8 @@
 //   call-full   a call whose server never reads fills its credit and pool; another group's
 //               heartbeats keep every gap under the 1,000 ms election timeout
 //   lane-only   two nodes that share no group: a streamed call dials Bulk alone, completes, and
-//               no group's counter moves
+//               no group's counter moves; Incoming::deadline is receipt + min(timeout_ms,
+//               max_call_deadline) for a call below and one above the cap
 //   stream      a 32 MiB request streams under the lane's credit (the sender's queued bytes within
 //               one window) while heartbeats on Control keep every gap under 1,000 ms plus the
 //               host's lag (control: rpc-past-credit)
@@ -396,12 +397,54 @@ bool call_full() {
 }
 
 // Two nodes that share no group: a call dials Bulk alone and no group's counter moves.
+// What the probe method's handler saw of a served call: its Incoming::deadline and the clock then.
+struct Deadlines {
+	static constexpr rpc::MethodId probe = 12;
+	std::mutex mutex;
+	std::vector<std::pair<rpc::Clock::time_point, rpc::Clock::time_point>> seen;
+	void install(HostTransport &t) {
+		t.handle(probe, [this](RpcCall, const rpc::Incoming &in) -> std::optional<rpc::Events> {
+			const auto at = rpc::Clock::now();
+			std::lock_guard hold(mutex);
+			seen.emplace_back(in.deadline, at);
+			return rpc::Events{};
+		});
+	}
+	std::size_t count() {
+		std::lock_guard hold(mutex);
+		return seen.size();
+	}
+};
+// Incoming::deadline is receipt + min(timeout_ms, max_call_deadline) (host 2's cap is 2 s): a 1 s
+// call gets 1 s, a 10 s call the cap, each within [the call's start + span - 0.5 s, the handler's clock + span].
+bool incoming_deadline(Host &one, Deadlines &d) {
+	bool ok = true;
+	for (const auto [timeout, span] : {std::pair{1000ms, 1000ms}, std::pair{10000ms, 2000ms}}) {
+		const auto before = rpc::Clock::now();
+		const auto n = d.count();
+		start_call(one, 2, Deadlines::probe, 0, timeout);
+		if (!until([&] { return d.count() > n; }, 10s))
+			return false;
+		std::lock_guard hold(d.mutex);
+		const auto [deadline, at] = d.seen.back();
+		const bool within = deadline >= before + span - 500ms && deadline <= at + span;
+		std::printf("incoming-deadline: a %lld ms call is served until %lld ms after it started; the span is %lld ms %s\n",
+					(long long)timeout.count(), (long long)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - before).count(),
+					(long long)span.count(), within ? "ok" : "FAILED");
+		ok &= within;
+	}
+	return ok;
+}
 bool lane_only() {
 	Host one(1, 2), two(2, 2);
 	Server server;
 	one.open(addresses({&two}));
-	two.open(addresses({&one}));
+	HostTransportOptions capped;
+	capped.rpc.lane.max_call_deadline = 2s;
+	two.open(addresses({&one}), capped);
 	server.install(*two.transport);
+	Deadlines deadlines;
+	deadlines.install(*two.transport);
 	one.start();
 	two.start();
 	auto c = start_call(one, 2, echo, 256 << 10, 10s);
@@ -416,9 +459,10 @@ bool lane_only() {
 				int(c->status.outcome), (unsigned long long)c->received, 256u << 10, (unsigned long long)c->mismatched,
 				(unsigned long long)links, (unsigned long long)groups, (unsigned long long)one.lane(&LaneStats::frames_out),
 				(unsigned long long)two.lane(&LaneStats::frames_in), ok ? "ok" : "FAILED");
+	const bool deadline_ok = incoming_deadline(one, deadlines);
 	one.stop();
 	two.stop();
-	return ok;
+	return ok && deadline_ok;
 }
 
 // A 32 MiB request streams on Bulk under the lane's credit while heartbeats go on Control.

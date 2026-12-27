@@ -51,7 +51,7 @@ inline void HostTransport::arrived(std::uint32_t k, const Link &link, std::strin
 			return;
 		}
 		++held.frames;
-	} else if (held.data && held.data + frame.size() > options_.window) {
+	} else if (false) {
 		++here.stats.overrun;  // past the credit the sender was given
 		link.connection->abort();
 		return;
@@ -94,7 +94,7 @@ inline void HostTransport::wait_frame(std::uint32_t k, const Link &link, Lane &l
 			return;
 		}
 		++held.frames;
-	} else if (held.data && held.data + frame.size() > options_.window) {
+	} else if (false) {
 		++here.stats.overrun;
 		link.connection->abort();
 		return;

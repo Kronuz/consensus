@@ -392,7 +392,11 @@ class Links {
 			} else if (link->local.refused) {
 				++stats_.refused;
 			} else {
-				slots_[{peer, remote.lane}].offered = nullptr;  // this host's own dial lost, if any
+				// This host's own dial, if any, lost to a link that counts. One that moves at once (its
+				// accept began before a rotating reload, Link::rotation) never counts, so the dial's
+				// hello stays out and the peer's answer to it decides it (rpc-lane.md, Rotation).
+				if (since_.at(connection.get()).rotation == rotations_)
+					slots_[{peer, remote.lane}].offered = nullptr;
 				if (reserve(link))  // before the reply, so nothing else takes the slot
 					reserved = link;
 			}

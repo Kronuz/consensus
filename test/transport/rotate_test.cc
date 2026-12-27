@@ -578,21 +578,22 @@ void held_stream(const char *c, NodeId rotating) {
 			failed += !answered(*probe.seen, 1024), ++placed;
 	std::size_t n_before = 0, n_during = 0;
 	const auto before = p99_us(all, steady::time_point{}, outside_at, n_before), during = p99_us(all, rotated_at, ended_at, n_during);
-	{
-		// The slowest probes of each window, with where in it each was placed.
+	// The slowest probes of each window, with where in it each was placed.
+	const auto slowest = [&](const char *name, steady::time_point from, steady::time_point to) {
 		std::vector<std::pair<double, double>> slow;
 		for (auto *p : all)
 			for (auto &probe : p->probes)
-				if (probe.placed >= rotated_at && probe.placed < ended_at)
+				if (probe.placed >= from && probe.placed < to)
 					slow.emplace_back(std::chrono::duration<double, std::micro>(probe.seen->finished - probe.placed).count(),
-									  std::chrono::duration<double, std::milli>(probe.placed - rotated_at).count());
+									  std::chrono::duration<double, std::milli>(probe.placed - from).count());
 		std::sort(slow.rbegin(), slow.rend());
-		std::printf("%s: stream phase %lld ms; slowest during (us @ ms after the rotation):", c,
-					(long long)std::chrono::duration_cast<std::chrono::milliseconds>(ended_at - rotated_at).count());
+		std::printf("%s: slowest %s (us @ ms into it):", c, name);
 		for (std::size_t i = 0; i != std::min<std::size_t>(slow.size(), 8); ++i)
 			std::printf(" %.0f@%.0f", slow[i].first, slow[i].second);
 		std::printf("\n");
-	}
+	};
+	slowest("outside", outside_from - 1s, outside_at);
+	slowest("during", rotated_at, ended_at);
 	const auto mismatched = s->mismatched + two.at(1, [&] { return served->mismatched.load(); });
 	std::printf("%s: %zu echoes, %zu not ok; p99 %.0f us outside the rotation (%zu), %.0f us from it to the stream's end (%zu); "
 				"not_processed %llu %llu, timed_out %llu %llu, requeued %llu %llu\n",

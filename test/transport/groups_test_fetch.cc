@@ -213,7 +213,7 @@ std::string pattern(std::size_t n, unsigned seed) {
 		s[i] = char((i * 2654435761u + seed * 40503u) >> 13);
 	return s;
 }
-void fetch_alongside(std::uint64_t leader_sync = 0) {
+void fetch_alongside(std::uint64_t leader_sync) {
 	constexpr std::size_t size = 8 << 20, budget = 1 << 20;
 	// The group on the loop of the Control links to node 1; the fetches run on the bulk loop.
 	constexpr std::uint32_t L = 4;

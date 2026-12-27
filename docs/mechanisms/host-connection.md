@@ -75,12 +75,11 @@ reader's pace can take longer than `dead_after`. A peer that stops reading stops
 its own buffer fills, and the next wait ends the connection. The cost is one `ioctl` or
 `getsockopt` before each wait and one at its expiry, none for a write that never waits.
 
-Each read and each write is one loop turn: the reader yields after each record it reads and
-the writer after each write it completes, so a connection whose peer keeps up never holds its
-loop while the socket takes everything. Linux loopback's send buffers (up to 4 MiB) rarely make
-a write wait, and a writer that refilled from `on_drained` without yielding held a bulk loop
-about 4 ms at a time: another link on that loop, reading one record per turn, queued its frames
-35-58 ms behind a stream (`rotate_test` `held-caller`, `held-server` on Linux CI).
+Each read and each written batch is one loop turn: the reader yields after each record it reads and
+the writer after each batch it writes (everything queued when `out_` was last swapped; the host
+transport hands over at most `feed` per batch), so a connection whose peer keeps up never holds
+its loop while the socket takes everything. Linux loopback's send buffers (up to 4 MiB) rarely
+make a write wait, so the yield is what lets another link on the loop read its frames.
 
 `close()` drains: the frames queued so far, then TLS `close_notify`. A peer that reads
 `close_notify` answers the same way, and both ends finish `closed`. An end that stops without
@@ -208,7 +207,7 @@ belongs to the network (an allowlist of the cluster's addresses).
 | Node identity | `connection_test` `authenticate`, `wrong_node`, `unpinned`, `no_certificate`, `pins`; mutants `pin-any-node`, `pin-self`, `pin-unpinned` |
 | DTHL0003 | `node_hello_test`; `hello_fuzz`, `fuzz_decoders` case 9 |
 | Frames, keepalive, dead peer, close | `connection_test` `frames`, `keepalive`, `dead_peer`, `graceful_close`, `abort_truncates`, `busy_reader`; mutants `no-keepalive`, `keepalive-extends`, `close-drops-queue`, `no-close-notify` |
-| Each write is one loop turn, as each read is | `connection_test` `writer_yields` (256 feeds of 16 KiB, at most 2 between two turns of another coroutine on the loop); `rotate_test` `held-caller`, `held-server` on Linux; mutant `writer-no-yield` |
+| Each written batch is one loop turn, as each read is | `connection_test` `writer_yields` (256 feeds of 16 KiB, at most 2 between two turns of another coroutine on the loop); `rotate_test` `held-caller`, `held-server` on Linux; mutant `writer-no-yield` |
 | The fd kept until `run()` returns, no SSL call after the end | `connection_test` `fd_reuse_reader`, `fd_reuse_writer`; mutants `fail-closes-fd`, `ssl-after-end` |
 | Each write wait has its own stuck deadline | `connection_test` `slow_reader` (a failed run the host stalled 100 ms or more runs again, at most twice); mutant `stuck-spans-flush`; `slow_reader_stops.py` forces the stalls with `SIGSTOP` |
 | A send queue draining during the wait keeps it, sampled after this end's writes | `connection_test` `coarse_writer` (the writer wakes only at an empty 1.5 MiB queue, 3 s or more against a 2 s `dead_after`; where the low-water mark takes, a drained expiry must occur; a failed run whose queue the host held half of `dead_after` runs again, at most twice); mutants `stuck-ignores-drain`, `stuck-samples-before-flush` |

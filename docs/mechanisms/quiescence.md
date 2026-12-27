@@ -13,22 +13,28 @@ With `Timing::quiesce`, an open group at rest arms no timer and sends nothing; t
 node-pair detector (one per connection, not one per group) watches for a lost peer in place of
 each group's heartbeats and election timers.
 
-- **A leader rests** once every replica has acknowledged its whole log and an append carrying its
-  commit index, its term's entry is committed, the membership in force is committed with no
-  voter leaving, and no read, transfer or snapshot is in progress: no heartbeat, no CheckQuorum.
+- **A leader rests** once it has replicas to replicate to, it holds no staged entry and persists
+  nothing, its commit index is its last index, and every replica has acknowledged that log and an
+  append carrying that commit index, with no frame or install request in flight to it. The log's
+  last entry is of its term, except a lazy leader's, which holds none (a lazy leader rests all the
+  same, [lazy-noop](lazy-noop.md)). The membership in force is committed with no voter leaving and
+  the leader votes in it, and no read or transfer is in progress; a witness never rests as leader.
+  A rested leader has no heartbeat and no CheckQuorum.
 - **A follower rests** on an append from its leader whose commit index covers the follower's
   whole log, under a committed membership in which that leader votes and is not leaving (a
-  removed leader steps down without a frame): its leader's next frame may be long off, so it
-  stops its election timer. While at
-  rest it holds its leader current: it refuses pre-votes and votes as within `election_min` of a
-  heartbeat, except from that leader itself, whose campaign shows it no longer leads.
+  removed leader steps down without a frame), with no read forwarded and no install requested:
+  its leader's next frame may be long off, so it stops its election timer. While at rest it holds
+  its leader current: it refuses pre-votes and votes as within `election_min` of a heartbeat,
+  except from that leader itself, whose campaign shows it no longer leads.
 - **A rest ends** for a leader on any frame, a request (`Propose`, `Read`, `ChangeMembership`,
-  `TransferLeadership`, `Repair`), a `PeerLimits` report or `Wake`: it heartbeats at once and
-  starts CheckQuorum's window afresh, and rests again once every replica acknowledges that
-  round. A follower's rest ends on `Wake` or on another member's pre-vote or vote (refused, as
-  within `election_min`), on a frame that leaves it behind its leader's commit, on a term
-  change, or on its own campaign (a transfer's `TimeoutNow`). Every role change ends a rest: a
-  candidate or a new leader runs its timers. A follower's election timer then runs.
+  `TransferLeadership`, `Repair`), a `PeerLimits` report, `Wake`, or an `AppendNoOp` that places
+  a lazy leader's NoOp (the NoOp must reach its learners, which a leader at rest does not
+  replicate to): it heartbeats at once and starts CheckQuorum's window afresh, and rests again
+  once every replica acknowledges that round. A follower's rest ends on `Wake`, on another
+  member's pre-vote or vote (refused, as within `election_min`), on a read it forwards or an
+  install it requests (`RequestInstall`), on a frame that leaves it behind its leader's commit,
+  on a term change, or on its own campaign (a transfer's `TimeoutNow`). Every role change ends a
+  rest: a candidate or a new leader runs its timers. A follower's election timer then runs.
 - **A follower that leaves rest under its leader re-acknowledges.** When a follower's rest ends
   and it keeps its leader and term, on a wake or on a stale frame from that leader (one that
   adds nothing to its log or commit), it sends that leader an acknowledgement of its durable

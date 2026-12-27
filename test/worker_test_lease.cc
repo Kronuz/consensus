@@ -107,6 +107,7 @@ void lease_cover() {
 		std::to_string(answered[53]) + ", " + std::to_string(answered[52]) + ", committed " + std::to_string(worker.committed()));
 }
 
+namespace {
 // A Worker on faultfs whose storage operations the test finishes, or holds while `hold`.
 struct SlotNode {
 	SnapshotFixture::Directory directory;
@@ -186,6 +187,7 @@ struct SlotNode {
 		return all.empty() ? std::string("none") : all.back().success ? std::to_string(all.back().matched) : std::string("a refusal");
 	}
 };
+} // namespace
 
 // Read leases: the Worker's one rule by value (docs/mechanisms/read-lease.md, "The lease step").
 // A frame it cannot step now has its lease part stepped at once (one needing no storage whole); a

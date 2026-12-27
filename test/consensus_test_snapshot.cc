@@ -170,6 +170,7 @@ void snapshot_timeout_retries() {
 	if (probe) { auto replacement = core.step(Receive{2, AppendResponse{2, probe->rpc, false, 0, 1, 0}}); check(find<SnapshotNeeded>(replacement), "an empty peer after timeout receives another snapshot request"); }
 }
 
+namespace {
 struct SnapshotSenderFixture {
 	// With `learner`, node 4 joins voters 1-3 as a learner at the base.
 	static RecoveredState state(bool learner = false) {
@@ -191,6 +192,8 @@ struct SnapshotSenderFixture {
 		auto completed = core.step(Persisted{persisted->token}); core.step(Applied{4}); return completed;
 	}
 };
+} // namespace
+
 void snapshot_sender_correlation() {
 	SnapshotSenderFixture fixture; auto& core = fixture.core;
 	check(!find<SnapshotReleased>(fixture.reply(SnapshotReply::Installed)), "snapshot result before source readiness cannot complete a flight");

@@ -76,7 +76,7 @@ void snapshot_policy_and_rejection() {
 	auto capacity = SnapshotFixture::quota(); capacity.replacement_pool = {}; SnapshotFixture pressure("pressure", SnapshotLimits{7, 100000}, capacity);
 	check(!pressure.worker.reserve_snapshot(pressure.context("abc")) && !pressure.worker.take_snapshot_result() && !pressure.worker.fenced(), "replacement pressure creates no incoming operation or terminal result");
 }
-}
+
 void snapshot_cancellation_phases() {
 	for (unsigned phase = 0; phase < 8; ++phase) {
 		SnapshotFixture fixture("cancel-" + std::to_string(phase)); auto& worker = fixture.worker;

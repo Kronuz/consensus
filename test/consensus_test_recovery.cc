@@ -414,7 +414,6 @@ void reordered_crash_schedules(std::size_t voters, std::uint64_t seed) {
 	}
 	std::cout << "reordered schedule: voters=" << voters << ", seed=" << seed << '\n';
 }
-} // namespace
 
 void event_admission_plans() {
 	using kronuz::journal::AdmissionClass;

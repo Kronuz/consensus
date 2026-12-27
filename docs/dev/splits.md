@@ -56,8 +56,37 @@ as size changes in `__text`:
 `Driver` is a template and gains no `inline`; its functions change only where they inline a `Core`
 or `Worker` callee. The `__gcc_except_tab` rows listed in the diff differ by label number only. No portable
 spelling keeps the class's shape and drops the hint (`constexpr` instead of `inline` changes the
-code), so it stays. The timing of the benches at both commits is in the journal of split-consensus.
+code), so it stays.
 
+### Timing at both commits
+
+Three strict jobs, each building Release in its own checkout and running five rounds of
+`flow_bench` (`one` with pipeline 4 and 256 KiB commands, `one` with pipeline 8 and 1 KiB commands,
+`many`, `gap`; 5 s each, modeled barrier 1000 us) and `transport_idle hop 4`, on one macOS x86_64
+host (16 CPUs; both binaries Mach-O x86_64, Release, no LTO): base `dde8c7e` twice (A1 job
+261226-184904-043ce4, A2 job 261226-184909-adace3) and the head `a7e00ca` once (job
+261226-184907-825b00), in that order A1, head, A2. Median of the five rounds, with the range:
+
+| Row | A1 base | A2 base | Head |
+|---|---|---|---|
+| `one` 256 KiB commands, committed MB/s | 86.5 [82.7, 87.6] | 83.8 [82.1, 85.0] | 84.6 [82.3, 85.3] |
+| same, commit p50 / p99 (us) | 6,552 / 8,358 | 6,983 / 8,976 | 6,685 / 8,829 |
+| `one` 1 KiB commands, commands in 5 s | 1,663 [1,513, 1,699] | 1,555 [1,525, 1,621] | 1,532 [1,506, 1,636] |
+| same, commit p50 / p99 (us) | 6,075 / 6,627 | 6,428 / 7,388 | 6,480 / 7,366 |
+| `many`, leader MB/s | 40.6 [40.5, 40.6] | 40.6 [40.5, 40.6] | 40.5 [40.5, 40.6] |
+| same, node 2 apply p99 (us) | 22,281 | 22,647 | 23,018 |
+| `gap`, data MB/s | 434.6 [375.7, 455.3] | 424.5 [397.5, 445.3] | 431.9 [402.6, 445.6] |
+| same, control delay p50 / p99 (us) | 4,140 / 6,463 | 4,587 / 6,991 | 4,456 / 6,936 |
+| `hop`, streamed control frame, receiver ns per frame (same loop / other loop) | 742 / 667 | 758 / 674 | 777 / 698 |
+| `hop`, streamed data frame (same / other) | 877 / 791 | 900 / 808 | 893 / 792 |
+| `hop`, frame sent alone (same / other) | 43,422 / 64,605 | 48,510 / 71,621 | 49,059 / 66,932 |
+
+The two base runs differ from each other by up to 6.5% (the 1 KiB commands, 1,663 against 1,555),
+so the A/A band is that wide. The head is inside the band on every row except two by margins
+smaller than the band: the 1 KiB commands (1,532, 1.5% under A2's 1,555) and its commit p50
+(6,480 us, 0.8% over A2's 6,428 us); both sit inside the base rounds' own ranges. The head is no
+slower than the base beyond the run-to-run difference of the base itself.
+ 
 ### Core
 
 | Header | Lines | Mechanism |

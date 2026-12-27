@@ -1594,9 +1594,14 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 				if (error)
 					co_return;
 				taken.insert(raw.stream.next_layer().remote_endpoint(error).port());
+				// A stream whose client left takes no further call: a read after its EOF never completes.
 				co_await raw.stream.async_handshake(Tls::server, asio::redirect_error(asio::use_awaitable, error));
+				if (error)
+					continue;
 				std::array<char, hello_size> hello{};
 				co_await asio::async_read(raw.stream, asio::buffer(hello), asio::redirect_error(asio::use_awaitable, error));
+				if (error)
+					continue;
 				co_await asio::async_write(raw.stream, asio::buffer(reply), asio::redirect_error(asio::use_awaitable, error));
 			}
 		};

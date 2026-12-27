@@ -7,6 +7,7 @@
 #include "consensus/worker.h"
 #include "rpc_observation.h"
 #include "snapshot_write.h"
+#include <algorithm>
 #include <deque>
 #include <metrics.hh>
 
@@ -46,7 +47,8 @@ struct PeerOptions {
 	PeerResolver resolver = system_resolver;
 	// The fetch lane (fetch.h): `reader` serves this voter's names (none answers not-found). At
 	// most `fetches` of a voter's fetches await each peer, and as many of the peer's wait here,
-	// so voters agree on it; a reply holds at most fetch_bytes and arrives within fetch_deadline.
+	// so voters agree on it; a reply holds at most fetch_bytes and arrives within fetch_deadline, or
+	// within its lateness more when the process missed the deadline (await_reply).
 	FetchReader reader;
 	std::size_t fetches = 4, fetch_bytes = 64 * 1024 * 1024;
 	std::chrono::milliseconds fetch_deadline{30000};
@@ -238,7 +240,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 		connection->requests.push_back(encode_fetch({FetchKind::Request, id, 0, name}));
 		auto timer = std::make_shared<asio::steady_timer>(executor_);
 		connection->fetching.emplace(id, Fetching{std::move(done), timer});
-		await_reply(connection, id);
+		await_reply(connection, id, options_.fetch_deadline);
 		connection->wake.cancel();
 	}
 	// One bounded owner pass before Node.service. Original readers retain their
@@ -297,6 +299,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 		std::string bytes;
 		std::uint64_t total = 0, received = 0;
 		bool started = false, late = false;  // late: past its first deadline
+		bool owed = false;                   // this deadline already extended by its lateness
 	};
 	// A peer's request, answered in order; the reader runs as its reply starts.
 	struct Serving {
@@ -366,10 +369,13 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 			options_.wake();
 	}
 	// A reply unfinished at fetch_deadline fails its fetch; one unfinished a deadline later
-	// closes the bulk lane, whose peer is hung or gone, which frees the fetch's slot.
-	void await_reply(const std::shared_ptr<Connection> &connection, std::uint64_t id) {
+	// closes the bulk lane, whose peer is hung or gone, which frees the fetch's slot. A
+	// deadline that fires late (the process did not run: a stop, a starved host) extends once by
+	// its lateness, at most fetch_deadline, so a reply the peer sent in time is read first.
+	void await_reply(const std::shared_ptr<Connection> &connection, std::uint64_t id,
+					 std::chrono::steady_clock::duration wait) {
 		auto &timer = *connection->fetching.at(id).timer;
-		timer.expires_after(options_.fetch_deadline);
+		timer.expires_after(wait);
 		++tasks_;
 		timer.async_wait([owner = this->shared_from_this(), weak = std::weak_ptr<Connection>(connection),
 						  id](asio::error_code error) {
@@ -380,12 +386,21 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 			auto found = connection->fetching.find(id);
 			if (found == connection->fetching.end())
 				return;
-			if (std::exchange(found->second.late, true)) {
+			auto &fetching = found->second;
+			const auto lateness = std::clamp(std::chrono::steady_clock::now() - fetching.timer->expiry(),
+											 std::chrono::steady_clock::duration::zero(),
+											 std::chrono::steady_clock::duration(owner->options_.fetch_deadline));
+			if (lateness > std::chrono::steady_clock::duration::zero() && !std::exchange(fetching.owed, true)) {
+				owner->await_reply(connection, id, lateness);
+				return;
+			}
+			fetching.owed = false;
+			if (std::exchange(fetching.late, true)) {
 				owner->end(connection);
 				return;
 			}
-			owner->fail(found->second, std::errc::timed_out);
-			owner->await_reply(connection, id);
+			owner->fail(fetching, std::errc::timed_out);
+			owner->await_reply(connection, id, owner->options_.fetch_deadline);
 		});
 	}
 	void complete(FetchDone done, std::error_code error, std::optional<std::string> bytes) {

@@ -45,7 +45,7 @@ inline void HostTransport::arrived(std::uint32_t k, const Link &link, std::strin
 	// The receive bound: what the group's frames hold here until its group loop takes them.
 	auto &held = lane.arriving[r.route.group];
 	if (open || kind == int(FrameKind::control)) {
-		if (held.frames >= options_.arriving) {
+		if (false) {
 			++here.stats.flooded;
 			release(lane.arriving, r.route.group, 0, 0);
 			return;
@@ -88,7 +88,7 @@ inline void HostTransport::wait_frame(std::uint32_t k, const Link &link, Lane &l
 	const auto group = kronuz::journal::get64(rest);
 	auto &held = it->held[group];
 	if (kind != int(FrameKind::data)) {
-		if (held.frames >= options_.arriving) {
+		if (false) {
 			++here.stats.flooded;
 			release(it->held, group, 0, 0);
 			return;

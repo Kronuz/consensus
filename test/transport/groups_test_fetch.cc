@@ -466,7 +466,7 @@ void fetch_alongside(std::uint64_t leader_sync = 0) {
 			held = std::max<std::uint64_t>(held, p->io.longest);
 	const auto host = held + stalled + kernel, bound = 2'000 + host;
 	const auto led = c.nodes[leader]->per[group_loop]->io.longest.load();  // the leader's own longest journal operation
-	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || kernel >= 1'000 || led >= 1'000;
+	const bool timely = committed && slowest < bound, leads = kept || stalled >= 1'000 || kernel >= 1'000;
 	for (auto &m : misses)
 		std::printf("fetch-alongside: %s\n", m.c_str());
 	std::printf("fetch-alongside: links to nodes 1, 2 and 3 on loops %u, %u and %u of %u; the group on loop %u\n",

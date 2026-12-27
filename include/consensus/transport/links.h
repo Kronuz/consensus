@@ -534,6 +534,9 @@ class Links {
 		return {pins_.local(), lane, false, cluster_, fresh_connection_identity(), options_.rpc_min, options_.rpc_max,
 				options_.wire_min, options_.wire_max, options_.limits, options_.boot, options_.directory, 0};
 	}
+	// An accept counts here unless its handshake began before a rotating reload this Links ran:
+	// moved only when its rotation is lower, as HostTransport reads Link::rotation.
+	bool counts_here(const Since &since) const noexcept { return since.rotation >= rotations_; }
 	// The tie-break (T6) for an incoming hello from `peer`: a link of the lane that counts wins;
 	// one that closes or was superseded never does, and what its replacement reads waits for its
 	// end (host-transport.md, A lane's links); else, when this host's own dial's hello is still
@@ -546,7 +549,7 @@ class Links {
 			return held == lapsed;
 		const auto it = slots_.find({peer, lane});
 		const auto *offered = it != slots_.end() ? it->second.offered.get() : nullptr;
-		if (offered && since_.at(&incoming).rotation >= rotations_)
+		if (offered && counts_here(since_.at(&incoming)))
 			return offered == lapsed;
 		return !offered || offered == lapsed || peer < pins_.local();
 	}
@@ -605,7 +608,7 @@ class Links {
 			const auto *offered = slots_[{peer, lane}].offered.get();
 			const auto now = loop_.now();
 			const bool drain = held && held != lapsed && held->lane == LinkLane::Bulk && held->rpc && held->established <= since.began;
-			const bool answer = offered && offered != lapsed && peer < pins_.local() && since.rotation >= rotations_;
+			const bool answer = offered && offered != lapsed && peer < pins_.local() && counts_here(since);
 			if (stopping_ || !(drain || answer) || now >= until)
 				co_return;
 			late_deadline wait(loop_, std::chrono::nanoseconds(until - now));

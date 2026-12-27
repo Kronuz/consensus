@@ -18,3 +18,6 @@ jobs:
     uses: Kronuz/cpp-libraries/.github/workflows/cmake.yml@main
     with:
       nightly: ${{ inputs.nightly || false }}
+      # macos-x86_64 runs the suite in about 52 of 60 minutes; the limit leaves it headroom.
+      timeout_minutes: 90
+      test_timeout_minutes: 80

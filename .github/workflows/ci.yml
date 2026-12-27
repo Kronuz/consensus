@@ -5,7 +5,7 @@
 name: CI
 on:
   push:
-    branches: [main, master, 'quest/**', '!quest/detent/hunt-rotate-stream-both']
+    branches: [main, master, 'quest/**']
   pull_request:
   workflow_dispatch:
     inputs:

@@ -68,9 +68,6 @@ inline void HostTransport::established(std::uint32_t k, const Link &link) {
 	link.connection->on_drained = [this, k, &link] { drained_out(k, link); };
 	// A handshake begun before a rotating reload makes a link that moves at once (Rotation).
 	const bool moved = link.rotation < loops_[k].links->rotation();
-	DIAG(loops_[k].links->pins().local(), "established k%u id%08x lane%d dialed=%d rot%llu of %llu moved=%d links=%llu later=%zu", k, DIAG_LID(link),
-		 int(link.lane), link.dialed, (unsigned long long)link.rotation, (unsigned long long)loops_[k].links->rotation(), moved,
-		 (unsigned long long)loops_[k].stats.links.load(), lane.later.size());
 	if (link.lane == LinkLane::Bulk)
 		open_rpc(k, link, moved);
 	if (moved)
@@ -95,7 +92,6 @@ inline void HostTransport::rotate_links(std::uint32_t k, std::chrono::millisecon
 
 inline void HostTransport::rotate(std::uint32_t k, const Link &link) {
 	auto &here = loops_[k];
-	DIAG(loops_[k].links->pins().local(), "rotate k%u id%08x lane%d draining=%d", k, DIAG_LID(link), int(link.lane), link.connection->draining());
 	if (link.connection->draining())
 		return;
 	if (link.lane == LinkLane::Bulk)

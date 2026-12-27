@@ -230,7 +230,6 @@ inline void HostTransport::start_drain(std::uint32_t k, kronuz::consensus::NodeI
 	if (!t || !t->lane || t->drain_by)
 		return;
 	++here.lane_stats.drains;
-	DIAG(here.links->pins().local(), "start_drain k%u id%08x rotating=%d", k, DIAG_LID(link), rotating);
 	peer.idle.reset();
 	t->rotating = rotating;
 	t->drain_by = rpc::Clock::now() + by;

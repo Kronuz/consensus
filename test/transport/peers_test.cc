@@ -1580,6 +1580,16 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		std::string reply = hello_bytes(Lane::Control);
 		reply.replace(0, 8, "DTHL0002");
 		bool serving = true;
+		const char *phase = "start";
+		auto phase_at = Clock::now();
+		unsigned served = 0;
+		auto enter = [&](const char *name) {
+			const auto now = Clock::now();
+			if (std::string_view(phase) != "accept" && now - phase_at > 300ms)
+				std::fprintf(stderr, "DIAG phase %s took %lld ms (conn %u)\n", phase, ms(now - phase_at), served);
+			phase = name;
+			phase_at = now;
+		};
 		auto serve = [&]() -> asio::awaitable<void> {
 			struct Done {
 				bool &flag;
@@ -1587,13 +1597,21 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 			} done{serving};
 			for (;;) {
 				asio::error_code error;
+				enter("construct");
 				Raw raw(io, certificates, 1);
+				enter("accept");
 				co_await acceptor.async_accept(raw.stream.next_layer(), asio::redirect_error(asio::use_awaitable, error));
-				if (error)
+				++served;
+				if (error) {
+					enter("accept-failed");
 					co_return;
+				}
+				enter("handshake");
 				co_await raw.stream.async_handshake(Tls::server, asio::redirect_error(asio::use_awaitable, error));
 				std::array<char, hello_size> hello{};
+				enter("read");
 				co_await asio::async_read(raw.stream, asio::buffer(hello), asio::redirect_error(asio::use_awaitable, error));
+				enter("write");
 				co_await asio::async_write(raw.stream, asio::buffer(reply), asio::redirect_error(asio::use_awaitable, error));
 			}
 		};
@@ -1626,7 +1644,15 @@ asio::awaitable<void> refused_dials(asio::io_context &io, const Certificates &ce
 		CHECK(peers->stats().version_refused + peers->stats().rejected == reasons.all.size());
 		asio::error_code ignored;
 		acceptor.close(ignored);
+		const auto stopped_at = Clock::now();
 		peers->stop();
+		if (!co_await eventually(io, [&] { return !serving; })) {
+			const auto occupancy = peers->occupancy();
+			std::fprintf(stderr,
+						 "DIAG stuck %lld ms after stop: serve phase %s for %lld ms (conn %u); peers drained %d, connections %zu, handshakes %zu; accepted %llu reconnects %llu\n",
+						 ms(Clock::now() - stopped_at), phase, ms(Clock::now() - phase_at), served, int(peers->drained()),
+						 occupancy.connections, occupancy.handshakes, 0ull, (unsigned long long)peers->stats().reconnects);
+		}
 		CHECK(co_await eventually(io, [&] { return !serving; }));
 	}
 }

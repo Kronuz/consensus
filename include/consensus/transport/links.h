@@ -148,7 +148,7 @@ class Links {
 		for (auto lane : {LinkLane::Control, LinkLane::Bulk})
 			if (const auto it = slots_.find({peer, lane}); it != slots_.end())
 				for (const auto *link : links_of(it->second))
-					link->connection->abort();
+					(void)link;
 	}
 	// Takes `tls` for new connections (HostTransport::reload, after NodePins::reload) and aborts
 	// every link, established or offered, whose peer's chain no longer verifies. A rotating reload

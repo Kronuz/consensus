@@ -235,8 +235,9 @@ private:
 	// The committed membership: the newest configuration at or below the node's durable commit
 	// index, its base's below the first (counted at the base index). Its index never decreases
 	// for a node, across restarts, and a configuration's value is the one every node committed.
-	// A node at its base holds the group's configuration at that index, which no node's own log can show.
+	// A node's configuration at its base is the group's at that index, which no node's own log can show; the checks also run through heal.
 	void check_committed_memberships();
+	Membership group_membership_at(Index index) const;
 	void toggle_partition(NodeId id);
 	void deliver_one();
 	void deliver_front();
@@ -392,6 +393,7 @@ inline void Simulation::quiet_round() {
 		serve_snapshot();
 	}
 	while (!network_.empty()) { deliver_front(); }
+	if (membership_changes_ && !failures) { check_committed_memberships(); }
 }
 
 inline void Simulation::heal() {
@@ -453,6 +455,8 @@ inline void Simulation::heal() {
 		}
 	}
 	check_logs();
+	check_memberships();
+	check_committed_memberships();
 }
 
 inline Term Simulation::max_term() const {
@@ -1151,11 +1155,11 @@ inline void Simulation::check_committed_memberships() {
 		const auto where = "node " + std::to_string(id) + " at commit " + std::to_string(commit) + ": ";
 		if (!same(n.core->committed_membership(), m)) { fail(where + "its committed membership is not its durable log's at " + std::to_string(at)); }
 		if (auto agreed = memberships_.find(at); at > d.base && agreed != memberships_.end() && !same(agreed->second, m)) { fail(where + "the configuration at " + std::to_string(at) + " differs from the one applied"); }
-		// The group's configuration at a base: the newest one applied at or below it (the founding one below the first); a joiner without a base has none.
-		if (at == d.base && (d.base || !n.joiner)) {
-			auto newer = memberships_.upper_bound(at);
-			const Membership& group = newer == memberships_.begin() ? founding_ : std::prev(newer)->second;
-			if (!same(n.core->committed_membership(), group)) { fail(where + "its committed membership is not the group's at " + std::to_string(at)); }
+		// The base's configuration is the group's at that index (a joiner without a base has none), whatever lies above it.
+		if (d.base || !n.joiner) {
+			const Membership group = group_membership_at(d.base);
+			const auto& held = n.core->membership_at(d.base);
+			if (!same(held, group) || held.limits != group.limits) { fail(where + "its configuration at its base " + std::to_string(d.base) + " is not the group's"); }
 		}
 		auto [seen, fresh] = committed_seen_.try_emplace(id, at, m);
 		if (!fresh && (at < seen->second.first || (at == seen->second.first && !same(m, seen->second.second)))) {
@@ -1163,6 +1167,18 @@ inline void Simulation::check_committed_memberships() {
 		}
 		seen->second = {at, m};
 	}
+}
+
+// The group's configuration at an index: the newest one applied at or below it (the founding one before the first), its limits resolved
+// as the Core resolves them, inherited from the one before when absent.
+inline Membership Simulation::group_membership_at(Index index) const {
+	Membership m = founding_;
+	for (auto it = memberships_.begin(); it != memberships_.end() && it->first <= index; ++it) {
+		auto inherited = m.limits;
+		m = it->second;
+		if (!m.limits) { m.limits = inherited; }
+	}
+	return m;
 }
 
 inline void Simulation::check_leases() {

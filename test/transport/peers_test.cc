@@ -1766,6 +1766,43 @@ asio::awaitable<void> throwing(asio::io_context &io, const Certificates &certifi
 static_assert(PeerHost<MinimalHost> && PeerHost<Node>);
 template class kronuz::consensus::transport::Peers<MinimalHost>;
 
+// A channel whose session_open throws still hears session_closed, once, and the sessions
+// beside it close as before.
+struct ProbeChannel {
+	bool throw_open = false, throw_close = false;
+	std::vector<std::string> calls;
+	bool session_open(const int &session) {
+		calls.push_back("open" + std::to_string(session));
+		if (throw_open)
+			throw std::runtime_error("open");
+		return true;
+	}
+	void session_closed(const int &session) {
+		calls.push_back("closed" + std::to_string(session));
+		if (throw_close)
+			throw std::runtime_error("closed");
+	}
+};
+asio::awaitable<void> close_throw(asio::io_context &, const Certificates &) {
+	using Calls = std::vector<std::string>;
+	ProbeChannel channel;
+	CHECK(release_session(channel, 1));
+	CHECK((channel.calls == Calls{"open1", "closed1"}));
+	channel.calls.clear();
+	channel.throw_open = true;
+	CHECK(release_session(channel, 2));
+	CHECK((channel.calls == Calls{"open2", "closed2"}));
+	channel.calls.clear();
+	channel.throw_open = false;
+	CHECK(release_session(channel, 3));
+	CHECK((channel.calls == Calls{"open3", "closed3"}));
+	channel.calls.clear();
+	channel.throw_close = true;
+	CHECK(release_session(channel, 4));
+	CHECK((channel.calls == Calls{"open4", "closed4"}));
+	co_return;
+}
+
 int main(int argc, char **argv) {
 	std::signal(SIGPIPE, SIG_IGN);
 	const std::string only = argc > 1 ? argv[1] : "";
@@ -1788,6 +1825,7 @@ int main(int argc, char **argv) {
 		{"late-append", late_append},         {"taken-ports", taken_ports},
 		{"refused-hellos", refused_hellos},   {"refused-dials", refused_dials},
 		{"close-stop", close_stop},           {"close-fenced", close_fenced},
+		{"close-throw", close_throw},
 	};
 	if (only == "throwing")
 		return run("throwing", certificates, throwing) ? EXIT_SUCCESS : EXIT_FAILURE;

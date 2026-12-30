@@ -27,6 +27,23 @@ concept PeerHost = requires(Host& host) {
 	{ host.worker() } -> std::same_as<kronuz::consensus::Worker&>;
 	{ host.channel() } -> std::same_as<kronuz::consensus::SnapshotChannel&>;
 };
+// Asks the channel whether `session` is open, then closes it; true when it was open or the
+// channel threw. A channel that throws on either call still hears the other, once.
+template <class Channel, class Session>
+bool release_session(Channel &channel, const Session &session) {
+	bool lost = false;
+	try {
+		lost = channel.session_open(session);
+	} catch (...) {
+		lost = true;
+	}
+	try {
+		channel.session_closed(session);
+	} catch (...) {
+		lost = true;
+	}
+	return lost;
+}
 struct PeerOptions {
 	reactor::tls::Options tls;
 	asio::ip::tcp::endpoint listen;
@@ -342,13 +359,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 		bool lost = false;
 		if (connection->trusted && !connection->notified) {
 			connection->notified = true;
-			// A channel that throws still releases the connection; the wake lets its host look.
-			try {
-				lost = node_->channel().session_open(*connection->trusted);
-				node_->channel().session_closed(*connection->trusted);
-			} catch (...) {
-				lost = true;
-			}
+			lost = release_session(node_->channel(), *connection->trusted);
 		}
 		for (auto &[id, fetching] : connection->fetching) {
 			fetching.timer->cancel();

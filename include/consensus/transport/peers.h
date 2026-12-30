@@ -28,17 +28,22 @@ concept PeerHost = requires(Host& host) {
 	{ host.channel() } -> std::same_as<kronuz::consensus::SnapshotChannel&>;
 };
 // Asks the channel whether `session` is open, then closes it; true when it was open or the
-// channel threw. A channel that throws on either call still hears the other, once.
-template <class Channel, class Session>
-bool release_session(Channel &channel, const Session &session) {
+// host or channel threw. A channel that throws on either call still hears the other, once.
+template <class Get, class Session>
+bool release_session(Get &&get, const Session &session) {
 	bool lost = false;
 	try {
-		lost = channel.session_open(session);
-	} catch (...) {
-		lost = true;
-	}
-	try {
-		channel.session_closed(session);
+		auto &channel = get();
+		try {
+			lost = channel.session_open(session);
+		} catch (...) {
+			lost = true;
+		}
+		try {
+			channel.session_closed(session);
+		} catch (...) {
+			lost = true;
+		}
 	} catch (...) {
 		lost = true;
 	}
@@ -359,7 +364,7 @@ class Peers : public std::enable_shared_from_this<Peers<Host>> {
 		bool lost = false;
 		if (connection->trusted && !connection->notified) {
 			connection->notified = true;
-			lost = release_session(node_->channel(), *connection->trusted);
+			lost = release_session([&]() -> auto & { return node_->channel(); }, *connection->trusted);
 		}
 		for (auto &[id, fetching] : connection->fetching) {
 			fetching.timer->cancel();

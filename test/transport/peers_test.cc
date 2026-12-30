@@ -1786,20 +1786,24 @@ struct ProbeChannel {
 asio::awaitable<void> close_throw(asio::io_context &, const Certificates &) {
 	using Calls = std::vector<std::string>;
 	ProbeChannel channel;
-	CHECK(release_session(channel, 1));
+	CHECK(release_session([&]() -> auto & { return channel; }, 1));
 	CHECK((channel.calls == Calls{"open1", "closed1"}));
 	channel.calls.clear();
 	channel.throw_open = true;
-	CHECK(release_session(channel, 2));
+	CHECK(release_session([&]() -> auto & { return channel; }, 2));
 	CHECK((channel.calls == Calls{"open2", "closed2"}));
 	channel.calls.clear();
 	channel.throw_open = false;
-	CHECK(release_session(channel, 3));
+	CHECK(release_session([&]() -> auto & { return channel; }, 3));
 	CHECK((channel.calls == Calls{"open3", "closed3"}));
 	channel.calls.clear();
 	channel.throw_close = true;
-	CHECK(release_session(channel, 4));
+	CHECK(release_session([&]() -> auto & { return channel; }, 4));
 	CHECK((channel.calls == Calls{"open4", "closed4"}));
+	channel.calls.clear();
+	int gets = 0;
+	CHECK(release_session([&]() -> ProbeChannel & { ++gets; throw std::runtime_error("host"); }, 5));
+	CHECK(gets == 1 && channel.calls.empty());
 	co_return;
 }
 

@@ -237,7 +237,7 @@ private:
 	// for a node, across restarts, and a configuration's value is the one every node committed.
 	// A node's configuration at its base is the group's at that index, which no node's own log can show; the checks also run through heal.
 	void check_committed_memberships();
-	Membership group_membership_at(Index index) const;
+	const Membership& group_membership_at(Index index);
 	void toggle_partition(NodeId id);
 	void deliver_one();
 	void deliver_front();
@@ -271,6 +271,8 @@ private:
 	Membership founding_ = fixed_membership(config(1, voters_));
 	bool witness_ = false;
 	std::map<Index, Membership> memberships_;
+	std::map<Index, Membership> group_at_;  // group_membership_at's answers, dropped when a configuration is recorded
+	std::size_t group_at_size_ = 0;
 	std::map<NodeId, std::pair<Index, Membership>> committed_seen_;  // each node's committed membership and its index
 	Limits limits_;
 	Timing timing_{60, 300, 600, 1200, 3000};  // a lost snapshot reply times out well inside the heal
@@ -1157,7 +1159,7 @@ inline void Simulation::check_committed_memberships() {
 		if (auto agreed = memberships_.find(at); at > d.base && agreed != memberships_.end() && !same(agreed->second, m)) { fail(where + "the configuration at " + std::to_string(at) + " differs from the one applied"); }
 		// The base's configuration is the group's at that index (a joiner without a base has none), whatever lies above it.
 		if (d.base || !n.joiner) {
-			const Membership group = group_membership_at(d.base);
+			const Membership& group = group_membership_at(d.base);
 			const auto& held = n.core->membership_at(d.base);
 			if (!same(held, group) || held.limits != group.limits) { fail(where + "its configuration at its base " + std::to_string(d.base) + " is not the group's"); }
 		}
@@ -1171,14 +1173,16 @@ inline void Simulation::check_committed_memberships() {
 
 // The group's configuration at an index: the newest one applied at or below it (the founding one before the first), its limits resolved
 // as the Core resolves them, inherited from the one before when absent.
-inline Membership Simulation::group_membership_at(Index index) const {
+inline const Membership& Simulation::group_membership_at(Index index) {
+	if (group_at_size_ != memberships_.size()) { group_at_.clear(); group_at_size_ = memberships_.size(); }
+	if (auto hit = group_at_.find(index); hit != group_at_.end()) { return hit->second; }
 	Membership m = founding_;
 	for (auto it = memberships_.begin(); it != memberships_.end() && it->first <= index; ++it) {
 		auto inherited = m.limits;
 		m = it->second;
 		if (!m.limits) { m.limits = inherited; }
 	}
-	return m;
+	return group_at_.emplace(index, std::move(m)).first->second;
 }
 
 inline void Simulation::check_leases() {

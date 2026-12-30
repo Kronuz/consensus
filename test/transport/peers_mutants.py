@@ -19,6 +19,9 @@ mutant_commit.MUTANTS = {
     # close-fenced: a frame the Worker refuses as Fenced leaves its lane open.
     "close-fenced": (P, "\t\t\tif (result == kronuz::consensus::SubmitResult::Fenced)\n\t\t\t\tclose(connection);\n\t\t\telse {",
                      "\t\t\tif (result == kronuz::consensus::SubmitResult::Fenced) {\n\t\t\t} else {"),
+    # close-throw: a channel whose session_open throws never hears session_closed.
+    "close-throw": (P, "\t\t} catch (...) {\n\t\t\tlost = true;\n\t\t}\n\t\ttry {\n\t\t\tchannel.session_closed(session);",
+                    "\t\t\tchannel.session_closed(session);\n\t\t} catch (...) {\n\t\t\tlost = true;\n\t\t}\n\t\ttry {\n\t\t\t(void)0;"),
 }
 
 if __name__ == "__main__":

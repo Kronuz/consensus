@@ -28,7 +28,7 @@ mutant_commit.MUTANTS = {
     # A Bulk session opened.
     "opened": (P, "\t\t\t\tif (node_->channel().session_open(*connection->trusted))\n\t\t\t\t\twake();\n", ""),
     # An open Bulk session lost, on every path.
-    "lost": (P, "lost = node_->channel().session_open(*connection->trusted);", "lost = false;"),
+    "lost": (P, "lost = channel.session_open(session);", "lost = false;"),
     # A fetch's second deadline closing the lane.
     "timer": (P, "owner->end(connection);", "owner->close(connection);"),
     # Never otherwise: every lane that opens wakes, Control included.

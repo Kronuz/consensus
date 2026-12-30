@@ -186,6 +186,9 @@ struct FakeDns {
 constexpr Timing compact{20, 40, 100, 200, 60000};
 // For a test that loads the one test thread: a slow runner under load exceeds compact's 40 ms.
 constexpr Timing loaded{20, 200, 400, 800, 60000};
+// compact's heartbeat and 40 ms rpc_timeout under the elections of `loaded`: a host that stalls
+// the one test thread for a few hundred ms starts no election, where compact's 100 ms ones split.
+constexpr Timing patient{20, 40, 400, 800, 60000};
 Limits limits() {
 	Limits result;
 	result.command_bytes = 1024;
@@ -394,9 +397,12 @@ struct Cluster {
 		return std::find(commands.begin(), commands.end(), command) != commands.end();
 	}
 	// Proposes `command` through whichever voter leads until each voter in `on` applied it.
-	asio::awaitable<bool> commit(std::string command, std::vector<unsigned> on, Clock::duration limit) {
+	// `spent`, when given, ends the wait early as a failure (a bound on work rather than time).
+	asio::awaitable<bool> commit(std::string command, std::vector<unsigned> on, Clock::duration limit,
+								 std::function<bool()> spent = {}) {
 		std::optional<std::pair<unsigned, Term>> proposed;
-		co_return co_await until(
+		bool applied = false;
+		const bool stopped = co_await until(
 			[&] {
 				// A new leader or term may have lost the proposal: propose again.
 				if (auto current = leader()) {
@@ -405,12 +411,15 @@ struct Cluster {
 						nodes[*current]->worker().try_submit(Propose{++request, command}) == SubmitResult::Accepted)
 						proposed = at;
 				}
+				applied = true;
 				for (auto i : on)
-					if (!has(i, command))
-						return false;
-				return true;
+					applied = applied && has(i, command);
+				return applied || (spent && spent());
 			},
 			limit);
+		if (stopped && !applied && verbose)
+			report();
+		co_return applied;
 	}
 	// A voter's authenticated connections: two lanes per connected peer.
 	std::size_t connections(unsigned i) const {
@@ -1326,11 +1335,13 @@ asio::awaitable<void> fetch_hung_peer(asio::io_context &io, const Certificates &
 	CHECK(co_await cluster.stop_all(2s));
 }
 
-// The executor burns 5 ms each cycle, so append round trips outlast compact's 40 ms
-// rpc_timeout and every flight is re-sent: the late responses still match the followers' logs,
-// and each command commits within 2 s.
+// The executor burns 5 ms each cycle, so append round trips outlast the 40 ms rpc_timeout and
+// every flight is re-sent: the late responses still match the followers' logs, and each command
+// commits within `late_append_budget` appends sent. The bound counts work, which a loaded host
+// does more slowly but not more of; the 20 s wall limit only ends a hang.
+constexpr std::uint64_t late_append_budget = 100;
 asio::awaitable<void> late_append(asio::io_context &io, const Certificates &certificates) {
-	Cluster cluster(io, certificates);
+	Cluster cluster(io, certificates, patient);
 	serving(cluster, io);
 	for (unsigned i = 0; i != 3; ++i)
 		cluster.start(i);
@@ -1353,18 +1364,27 @@ asio::awaitable<void> late_append(asio::io_context &io, const Certificates &cert
 			count += cluster.peers[i]->stats().append.superseded.snapshot().count;
 		return count;
 	};
+	const auto attempts = [&] {
+		std::uint64_t count = 0;
+		for (unsigned i = 0; i != 3; ++i)
+			count += cluster.peers[i]->stats().append.attempts.get();
+		return count;
+	};
 	const auto before = superseded();
 	bool committed = true;
-	long long slowest = 0;
+	std::uint64_t most = 0;
 	for (int k = 0; k != 3 && committed; ++k) {
-		const auto begun = Clock::now();
-		committed = co_await cluster.commit("late " + std::to_string(k), {0, 1, 2}, 2s);
-		slowest = std::max(slowest, ms(Clock::now() - begun));
+		const auto sent = attempts();
+		committed = co_await cluster.commit("late " + std::to_string(k), {0, 1, 2}, 20s,
+											[&] { return attempts() - sent > late_append_budget; });
+		most = std::max(most, attempts() - sent);
 	}
 	*stop = true;
-	std::printf("  5 ms hog: commits %s, slowest %lld ms, %llu appends superseded\n", committed ? "ok" : "FAILED", slowest,
-				static_cast<unsigned long long>(superseded() - before));
+	const auto late = superseded() - before;
+	std::printf("  5 ms hog: commits %s, at most %llu appends sent for one, %llu appends superseded\n", committed ? "ok" : "FAILED",
+				static_cast<unsigned long long>(most), static_cast<unsigned long long>(late));
 	CHECK(committed);
+	CHECK(late > 0); // the hog did make flights late
 	CHECK(co_await cluster.stop_all(5s));
 }
 

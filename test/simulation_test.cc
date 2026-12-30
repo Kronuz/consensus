@@ -57,6 +57,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -234,6 +235,7 @@ private:
 	// The committed membership: the newest configuration at or below the node's durable commit
 	// index, its base's below the first (counted at the base index). Its index never decreases
 	// for a node, across restarts, and a configuration's value is the one every node committed.
+	// A node at its base holds the group's configuration at that index, which no node's own log can show.
 	void check_committed_memberships();
 	void toggle_partition(NodeId id);
 	void deliver_one();
@@ -1149,6 +1151,12 @@ inline void Simulation::check_committed_memberships() {
 		const auto where = "node " + std::to_string(id) + " at commit " + std::to_string(commit) + ": ";
 		if (!same(n.core->committed_membership(), m)) { fail(where + "its committed membership is not its durable log's at " + std::to_string(at)); }
 		if (auto agreed = memberships_.find(at); at > d.base && agreed != memberships_.end() && !same(agreed->second, m)) { fail(where + "the configuration at " + std::to_string(at) + " differs from the one applied"); }
+		// The group's configuration at a base: the newest one applied at or below it (the founding one below the first); a joiner without a base has none.
+		if (at == d.base && (d.base || !n.joiner)) {
+			auto newer = memberships_.upper_bound(at);
+			const Membership& group = newer == memberships_.begin() ? founding_ : std::prev(newer)->second;
+			if (!same(n.core->committed_membership(), group)) { fail(where + "its committed membership is not the group's at " + std::to_string(at)); }
+		}
 		auto [seen, fresh] = committed_seen_.try_emplace(id, at, m);
 		if (!fresh && (at < seen->second.first || (at == seen->second.first && !same(m, seen->second.second)))) {
 			fail(where + "its committed membership moved back from " + std::to_string(seen->second.first) + " to " + std::to_string(at));

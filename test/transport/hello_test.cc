@@ -318,11 +318,40 @@ bool short_hello() {
 				(unsigned long long)took, (unsigned long long)count, ok ? "ok" : "FAILED");
 	return ok;
 }
+
+// A dialer whose wire range is disjoint from the listener's names the refusal: the listener
+// answers once with its refusing hello and the dialer counts one version_refused, so each end
+// counts exactly one and no link is made. Host 1 only listens; host 2 dials once.
+bool disjoint() {
+	Host one(1, 1), two(2, 1);
+	HostTransportOptions newer;
+	newer.links.wire_min = newer.links.wire_max = 2;
+	one.open({});
+	two.open(addresses({&one}), newer);
+	const GroupId g = 1000;
+	one.stores({g});
+	two.stores({g});
+	one.start();
+	two.start();
+	two.post(0, [&] { two.transport->send(0, LinkLane::Control, FrameKind::control, {g, 2, 1}, 1, "vote"); });
+	const auto dialer = [&] { return two.loops[0]->at([&] { return two.transport->link_stats(0); }); };
+	const auto listener = [&] { return one.loops[0]->at([&] { return one.transport->link_stats(0); }); };
+	const bool reached = until([&] { return dialer().version_refused >= 1 && listener().version_refused >= 1; }, 10'000);
+	const auto d = dialer();
+	const auto l = listener();
+	one.stop();
+	two.stop();
+	const bool ok = reached && d.version_refused == 1 && l.version_refused == 1 && !d.established && !l.established;
+	std::printf("disjoint: a wire 2-2 dialer against a 1-1 listener counted %llu version_refused, the listener %llu; links established %llu and %llu %s\n",
+				(unsigned long long)d.version_refused, (unsigned long long)l.version_refused, (unsigned long long)d.established,
+				(unsigned long long)l.established, ok ? "ok" : "FAILED");
+	return ok;
+}
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> codec|leader|version\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> codec|leader|version|disjoint\n", argv[0]);
 		return 2;
 	}
 	fixture = argv[1];
@@ -335,6 +364,8 @@ int main(int argc, char **argv) {
 	else if (which == "version")
 		ok = version() && short_hello();
 
+	else if (which == "disjoint")
+		ok = disjoint();
 	else
 		return 2;
 	std::fflush(stdout);

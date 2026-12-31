@@ -351,7 +351,7 @@ bool disjoint() {
 
 int main(int argc, char **argv) {
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <fixture dir> codec|leader|version|disjoint\n", argv[0]);
+		std::fprintf(stderr, "usage: %s <fixture dir> codec|leader|version\n", argv[0]);
 		return 2;
 	}
 	fixture = argv[1];
@@ -362,10 +362,8 @@ int main(int argc, char **argv) {
 	else if (which == "leader")
 		ok = leader();
 	else if (which == "version")
-		ok = version() && short_hello();
+		ok = version() && short_hello() && disjoint();
 
-	else if (which == "disjoint")
-		ok = disjoint();
 	else
 		return 2;
 	std::fflush(stdout);

@@ -336,7 +336,7 @@ bool disjoint() {
 	two.post(0, [&] { two.transport->send(0, LinkLane::Control, FrameKind::control, {g, 2, 1}, 1, "vote"); });
 	const auto dialer = [&] { return two.loops[0]->at([&] { return two.transport->link_stats(0); }); };
 	const auto listener = [&] { return one.loops[0]->at([&] { return one.transport->link_stats(0); }); };
-	const bool reached = until([&] { return dialer().version_refused >= 1 && listener().version_refused >= 1; }, 10'000);
+	const bool reached = until([&] { return dialer().version_refused >= 1 && listener().version_refused >= 1; }, 10s);
 	const auto d = dialer();
 	const auto l = listener();
 	one.stop();

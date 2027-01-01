@@ -67,7 +67,7 @@ constexpr GroupId group = 43;
 constexpr std::uint64_t flight = Timing{}.snapshot_timeout;  // the default flight length
 constexpr Timing timing{20, 40, 100, 200, flight};
 constexpr std::uint64_t uptime = 3'600'000;  // the loops' clock at boot, in ms
-constexpr std::uint64_t resend = Timing{}.rpc_timeout;  // the Driver channel's Begin resend
+constexpr std::uint64_t resend = timing.rpc_timeout;  // the group's Begin resend, not the default's
 const j::TurnLogOptions turn_options{64 * 1024, 1024, 1, 4, 4096};
 const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
 constexpr std::uint32_t format = 7;

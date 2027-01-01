@@ -69,7 +69,7 @@ inline void Driver<Sink>::abandon_capture(Group& g, std::string reason) {
 
 template <class Sink>
 inline auto Driver<Sink>::installing(Group& g) -> Install& {
-	if (!g.install) { g.install = std::make_unique<Install>(*g.worker, g.timing.snapshot_timeout); }
+	if (!g.install) { g.install = std::make_unique<Install>(*g.worker, g.timing); }
 	return *g.install;
 }
 

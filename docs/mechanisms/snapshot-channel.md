@@ -39,7 +39,7 @@ Begin again, the same frame under the same key:
 
 | | |
 |---|---|
-| When | at the first `run_one` tick `resend` (the constructor's, `Timing::rpc_timeout` by default) after the last Begin was queued, its control slot empty and its session open |
+| When | at the first `run_one` tick `resend` (the constructor's: a Driver passes its group's `Timing::rpc_timeout`) after the last Begin was queued, its control slot empty and its session open |
 | How often | once each `resend` at most; a tick sees it, so a Driver sends it on its group's next step past that time |
 | Until | the flight's Accepted arrives, or the flight ends: its source released (a Cancel follows), its session closed, the Worker closing or fenced |
 | Cost | a lost Begin or Accepted costs about one `resend`; a receiver that holds the Begin (Busy, another transfer in progress) holds the repeats behind it, at most `snapshot_timeout / resend` of them per flight |
@@ -78,5 +78,6 @@ after its last progress (a Credit, or past the final Credit a repeated Accepted)
 `test/snapshot_first_flight_test.cc` runs both at the default flight length on a loop clock an
 hour past zero: `first` installs on the first flight, `gone` and `corrupt` end their first flight
 at the flight length and install on the second, and `lost` and `unanswered`, whose first Begin or
-its Accepted is lost, install on the first flight within a few resend intervals.
+its Accepted is lost, install on the first flight within four of the group's 40 ms `rpc_timeout`, which a channel
+resending at the default 500 ms would miss.
 `test/snapshot_begin_repeat_test.cc` checks the receiver's answers to a repeat.

@@ -308,7 +308,7 @@ private:
 
 	// A group's install state, from its first transfer to its close (docs/DRIVER.md, Install).
 	struct Install {
-		Install(Worker& worker, std::uint64_t timeout) : channel(worker, timeout) {}
+		Install(Worker& worker, const Timing& timing) : channel(worker, timing.snapshot_timeout, timing.rpc_timeout) {}
 		SnapshotChannel channel;
 		std::deque<std::pair<NodeId, std::string>> frames;  // received, not yet taken by the channel
 		std::uint64_t active = 0;  // when the channel last took a frame, in scheduler ns

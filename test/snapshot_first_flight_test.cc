@@ -31,6 +31,11 @@
 //            snapshot_timeout and the leader's second flight installs (A3)
 //   corrupt  the first flight's first Chunk reaches node 3 with a foreign envelope: node 3 closes
 //            the session, the flight ends at snapshot_timeout and the second installs (A3)
+//   lost     the flight's first Begin is lost: the leader sends it again a resend interval later
+//            and the first flight installs
+//   unanswered  node 3's Accepted to the first Begin is lost: the repeat is answered Accepted,
+//            one reservation installs once; the Begin replayed after the install is answered with
+//            the Result again
 #include "consensus/driver.h"
 #include "faultlab/faultfs.h"
 
@@ -62,6 +67,7 @@ constexpr GroupId group = 43;
 constexpr std::uint64_t flight = Timing{}.snapshot_timeout;  // the default flight length
 constexpr Timing timing{20, 40, 100, 200, flight};
 constexpr std::uint64_t uptime = 3'600'000;  // the loops' clock at boot, in ms
+constexpr std::uint64_t resend = Timing{}.rpc_timeout;  // the Driver channel's Begin resend
 const j::TurnLogOptions turn_options{64 * 1024, 1024, 1, 4, 4096};
 const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
 constexpr std::uint32_t format = 7;
@@ -371,6 +377,47 @@ void failed(const std::string& name, std::function<bool(Packet&, int)> tamper) {
 }
 
 void gone() { failed("gone", [](Packet&, int frame) { return frame > 2; }); }  // Begin and the first Chunk arrive
+
+// A first flight that loses one transfer frame, `drops` of kind `lost` to or from node 3: the Begin
+// goes again each resend interval until Accepted, so the first flight installs within a few.
+void resent(const std::string& name, TransferKind lost, bool to_three) {
+	Cluster c;
+	const Index boundary = lag(c);
+	auto& three = c.nodes.at(3);
+	int dropped = 0; std::optional<Packet> begin;
+	c.tamper = [&](Packet& p) {
+		auto* frame = std::get_if<std::string>(&p.body); if (!frame) { return false; }
+		if (p.to == 3 && kind(*frame) == TransferKind::Begin && !begin) { begin = p; }
+		if ((to_three ? p.to : p.from) != 3 || kind(*frame) != lost || dropped) { return false; }
+		++dropped; return true;
+	};
+	c.isolated.clear();
+	const auto healed = c.now;
+	const bool installed = c.until([&] { return three.activations > 0; }, flight / 2);
+	const auto took = c.now - healed;
+	c.until([&] { return c.flights.size() == 1 && c.flights[0].released; }, 1000);  // the Result follows the activation
+	std::cerr << name << ": " << c.flights.size() << " flight(s), Begin " << c.to_three[TransferKind::Begin] << ", Accepted " << c.from_three[TransferKind::Accepted]
+		<< " (" << c.accepted_by_last_credit << " by the last Credit), Result " << c.from_three[TransferKind::Result] << ", installed " << installed << " after " << took << " ms\n";
+	check(dropped == 1, name + ": one frame is lost");
+	check(installed && took <= 4 * resend, name + ": node 3 installs within four resend intervals of the heal, not a flight: " + std::to_string(took) + " ms");
+	check(c.flights.size() == 1 && c.flights[0].released == SnapshotReleaseReason::Installed, name + ": one flight, released Installed");
+	// Each Begin that arrives is answered Accepted once; the leader stops once one reaches it.
+	const int begins = c.to_three[TransferKind::Begin] + (lost == TransferKind::Begin);
+	check(begins == 2, name + ": the Begin goes twice: " + std::to_string(begins));
+	check(c.accepted_by_last_credit + (lost == TransferKind::Accepted) == c.to_three[TransferKind::Begin], name + ": an Accepted for each Begin node 3 took, until its final Credit: " + std::to_string(c.accepted_by_last_credit));
+	check(c.from_three[TransferKind::Result] == 1, name + ": one Result");
+	if (lost == TransferKind::Accepted && begin) {
+		// The first Begin replayed after the install: its key completed, node 3 answers the Result again.
+		c.tamper = nullptr; c.network.push_back(*begin);
+		c.until([&] { return c.from_three[TransferKind::Result] > 1; }, 1000);
+		check(c.from_three[TransferKind::Result] == 2 && c.to_three[TransferKind::Begin] == 3, name + ": the replayed Begin is answered with the Result again: " + std::to_string(c.from_three[TransferKind::Result]));
+	}
+	installed_state(c, boundary, name);
+	check(c.flights.size() == 1, name + ": still one flight");
+}
+
+void lost() { resent("lost", TransferKind::Begin, true); }
+void unanswered() { resent("unanswered", TransferKind::Accepted, false); }
 void corrupt() {
 	failed("corrupt", [](Packet& p, int) {
 		auto& frame = std::get<std::string>(p.body);
@@ -379,7 +426,7 @@ void corrupt() {
 	});
 }
 
-const std::map<std::string, void (*)()> cases{{"first", &first}, {"gone", &gone}, {"corrupt", &corrupt}};
+const std::map<std::string, void (*)()> cases{{"first", &first}, {"gone", &gone}, {"corrupt", &corrupt}, {"lost", &lost}, {"unanswered", &unanswered}};
 
 }  // namespace
 

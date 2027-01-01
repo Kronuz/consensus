@@ -27,7 +27,37 @@ peer, and which the channel calls itself:
 
 A transfer canceled with its session sends no Result; the sender learns of it only from its
 own timeout. A frame that arrives after its session closed opens a new one through the host,
-and a Chunk on it closes that one too (it owns no transfer). Nothing in the channel retransmits.
+and a Chunk on it closes that one too (it owns no transfer). The Begin is the one frame the
+channel sends again (below).
+
+## The Begin resend
+
+The host transport may drop a frame (transport/host_transport_send.h), and until the receiver's
+Accepted the sender has no frame of its flight in progress to show the loss: a lost Begin, or
+its lost Accepted, would cost the whole flight (`snapshot_timeout`). So the sender sends its
+Begin again, the same frame under the same key:
+
+| | |
+|---|---|
+| When | at the first `run_one` tick `resend` (the constructor's, `Timing::rpc_timeout` by default) after the last Begin was queued, its control slot empty and its session open |
+| How often | once each `resend` at most; a tick sees it, so a Driver sends it on its group's next step past that time |
+| Until | the flight's Accepted arrives, or the flight ends: its source released (a Cancel follows), its session closed, the Worker closing or fenced |
+| Cost | a lost Begin or Accepted costs about one `resend`; a receiver that holds the Begin (Busy, another transfer in progress) holds the repeats behind it, at most `snapshot_timeout / resend` of them per flight |
+
+A repeated Begin is safe because the receiver answers it from the state the first one left,
+never reserving twice:
+
+| The receiver holds | A repeat of the same key and descriptor |
+|---|---|
+| this transfer, in progress | Accepted again on the same reservation (held while its control slot is busy) |
+| this transfer, canceling | taken, unanswered; the Result follows the cancel |
+| the key's completed Result | the Result again |
+| another transfer | held (Busy) until that one ends, then as above |
+
+A repeat with another descriptor closes the session, as any conflicting Begin does. The sender
+takes a repeated Accepted as it takes the first while it sends Chunks; after its final Credit
+an Accepted counts as install progress (snapshot-progress.md). On an ordered session a repeat's
+Accepted arrives before any Credit, since the receiver answers a Begin before the Chunks behind it.
 
 ## The receive timeout and its clock
 
@@ -47,4 +77,6 @@ after its last progress (a Credit, or past the final Credit a repeated Accepted)
 
 `test/snapshot_first_flight_test.cc` runs both at the default flight length on a loop clock an
 hour past zero: `first` installs on the first flight, `gone` and `corrupt` end their first flight
-at the flight length and install on the second.
+at the flight length and install on the second, and `lost` and `unanswered`, whose first Begin or
+its Accepted is lost, install on the first flight within a few resend intervals.
+`test/snapshot_begin_repeat_test.cc` checks the receiver's answers to a repeat.

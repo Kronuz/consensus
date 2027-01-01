@@ -39,8 +39,9 @@ struct TransferOutput { TrustedSession session; Token token; std::span<const cha
 
 class SnapshotChannel {
 public:
-	explicit SnapshotChannel(Worker& worker, std::uint64_t timeout = 60000) : worker_(worker), timeout_(timeout) {
-		if (!timeout) { throw std::invalid_argument("invalid transfer timeout"); }
+	// `resend`: how often an outgoing Begin goes again until Accepted (docs/mechanisms/snapshot-channel.md).
+	explicit SnapshotChannel(Worker& worker, std::uint64_t timeout = 60000, std::uint64_t resend = Timing{}.rpc_timeout) : worker_(worker), timeout_(timeout), resend_(resend) {
+		if (!timeout || !resend) { throw std::invalid_argument("invalid transfer timeout"); }
 		channels_.reserve(worker.configuration().voters.empty() ? 0 : worker.configuration().voters.size() - 1);
 		for (auto peer : worker.configuration().voters) { if (peer != worker.configuration().local) { channels_.emplace_back(peer); } }
 	}
@@ -164,8 +165,13 @@ public:
 		if (!sending_ && source) {
 			auto channel = find(source->peer); if (!channel->session) { worker_.source_failed(source->source); return; }
 			if (channel->control) { return; }
-			auto policy = worker_.snapshot_policy(); if (!policy) { throw std::logic_error("source without snapshot policy"); }
-			control(*channel, TransferKind::Begin, source->key, encode_snapshot(source->descriptor, *policy)); sending_ = std::make_unique<Sending>(*source); return;
+			begin(*channel, *source); sending_ = std::make_unique<Sending>(*source); sending_->begun = now_; return;
+		}
+		// Until Accepted the Begin goes again each `resend`: the receiver answers a repeat as the first.
+		if (sending_ && !sending_->accepted && now_ - sending_->begun >= resend_) {
+			auto channel = find(sending_->info.peer);
+			if (channel->session && !channel->control) { begin(*channel, sending_->info); sending_->begun = now_; }
+			return;
 		}
 		// Up to the window's chunks in flight; each Credit retires the oldest (D18).
 		if (sending_ && sending_->accepted && !sending_->final && !data_ && sending_->flights.size() < worker_.snapshot_window()) {
@@ -197,7 +203,7 @@ private:
 		NodeId peer; std::optional<TrustedSession> session; std::array<char, 12> prefix{}; std::unique_ptr<char[]> input; std::size_t used = 0; std::unique_ptr<Output> control; std::unique_ptr<Completed> completed;
 	};
 	struct Flight { Token chunk, output; std::uint64_t next; bool final; };
-	struct Sending { explicit Sending(SourceInfo source) : info(std::move(source)) {} SourceInfo info; bool accepted = false, final = false; std::deque<Flight> flights; };
+	struct Sending { explicit Sending(SourceInfo source) : info(std::move(source)) {} SourceInfo info; std::uint64_t begun = 0; bool accepted = false, final = false; std::deque<Flight> flights; };
 	struct Receiving { TrustedSession session; SnapshotId id; SnapshotKey key; SnapshotDescriptor descriptor; std::uint64_t offset, active; bool connected = true, final = false, canceling = false, heard = true; std::optional<std::uint64_t> position{}; };
 	void cancel_receiving() {
 		auto result = worker_.cancel_snapshot(receiving_->id);
@@ -222,6 +228,10 @@ private:
 		if (next_output_ == std::numeric_limits<Token>::max()) { throw std::length_error("transfer output token exhausted"); }
 		auto& configuration = worker_.configuration(); auto& session = *channel.session;
 		return {channel.peer, ++next_output_, encode_transfer(kind, {configuration.cluster, configuration.configuration, session.local, session.remote, configuration.local, channel.peer, key}, body), 0, kind};
+	}
+	void begin(Channel& channel, const SourceInfo& source) {
+		auto policy = worker_.snapshot_policy(); if (!policy) { throw std::logic_error("source without snapshot policy"); }
+		control(channel, TransferKind::Begin, source.key, encode_snapshot(source.descriptor, *policy));
 	}
 	void control(Channel& channel, TransferKind kind, SnapshotKey key, std::string_view body) { if (channel.control) { throw std::logic_error("transfer control output occupied"); } channel.control = std::make_unique<Output>(make_frame(channel, kind, key, body)); }
 	Output* selected_frame() { if (data_ && data_->token == selected_) { return &*data_; } for (auto& channel : channels_) { if (channel.control && channel.control->token == selected_) { return &*channel.control; } } return nullptr; }
@@ -291,7 +301,7 @@ private:
 			if (receiving_ && receiving_->session == session && receiving_->key == key) { cancel_receiving(); } return true;
 		} throw Corruption("unsupported frame");
 	}
-	Worker& worker_; std::uint64_t timeout_, now_ = 0; Token next_output_ = 0, selected_ = 0;
+	Worker& worker_; std::uint64_t timeout_, resend_, now_ = 0; Token next_output_ = 0, selected_ = 0;
 	// D9: a transfer's state, its frames and a peer's last result exist only while in use.
 	std::vector<Channel> channels_; std::unique_ptr<Output> data_; std::unique_ptr<Sending> sending_; std::unique_ptr<Receiving> receiving_;
 };

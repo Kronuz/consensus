@@ -153,10 +153,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	# A learner's first snapshot flight installs (docs/mechanisms/snapshot-channel.md), a ctest entry per case.
 	add_executable(consensus_snapshot_first_flight_test test/snapshot_first_flight_test.cc)
 	target_link_libraries(consensus_snapshot_first_flight_test PRIVATE consensus::consensus)
-	foreach(c first gone corrupt)
+	foreach(c first gone corrupt lost unanswered)
 		add_test(NAME consensus_snapshot_first_flight_${c} COMMAND consensus_snapshot_first_flight_test ${c})
 		set_tests_properties(consensus_snapshot_first_flight_${c} PROPERTIES TIMEOUT 300)
 	endforeach()
+	# A repeated Begin at the receiver (docs/mechanisms/snapshot-channel.md, Begin resend).
+	add_executable(consensus_snapshot_begin_repeat_test test/snapshot_begin_repeat_test.cc)
+	target_link_libraries(consensus_snapshot_begin_repeat_test PRIVATE consensus::consensus)
+	add_test(NAME consensus_snapshot_begin_repeat COMMAND consensus_snapshot_begin_repeat_test)
+	set_tests_properties(consensus_snapshot_begin_repeat PROPERTIES TIMEOUT 60)
 	# A flight's timeout measures lack of progress (docs/mechanisms/snapshot-progress.md), a ctest entry per case.
 	add_executable(consensus_snapshot_progress_test test/snapshot_progress_test.cc)
 	target_link_libraries(consensus_snapshot_progress_test PRIVATE consensus::consensus)
@@ -370,7 +375,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	endif()
 
 	# The tests that build a journal run it on faultfs.
-	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight snapshot_progress append_overlap)
+	foreach(t simulation shared_worker shared_cluster wave_open waiter blocking_entry driver driver_close driver_replace driver_install driver_install_request driver_leave driver_found driver_pressure driver_pipeline recovered_over_limit worker snapshot_first_flight snapshot_begin_repeat snapshot_progress append_overlap)
 		target_link_libraries(consensus_${t}_test PRIVATE faultlab::faultlab)
 	endforeach()
 
